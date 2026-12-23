@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use pipishrimp_core::compaction::STOPPED_NOTE;
 use pipishrimp_core::mock::{call, MockLlm, MockStep, MockTools};
 use pipishrimp_core::*;
 use pipishrimp_protocol::{
@@ -178,6 +179,34 @@ async fn reasoning_deltas_are_forwarded() {
         kinds(&collect_turn(&mut rx, &r.session).await),
         vec!["reasoning", "text", "turn_complete"]
     );
+}
+
+#[tokio::test]
+async fn the_reasoning_of_a_tool_round_goes_into_the_next_request() {
+    let steps = vec![
+        MockStep::Chunks(vec![
+            LlmChunk::Reasoning("dropped".into()),
+            LlmChunk::Restart("again".into()),
+            LlmChunk::Reasoning("I should ".into()),
+            LlmChunk::Reasoning("echo.".into()),
+            LlmChunk::ToolCall(call("c1", "echo", "{}")),
+        ]),
+        MockStep::text("finished"),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let reqs = r.llm.requests();
+    let asked = reqs[1]
+        .messages
+        .iter()
+        .find(|m| m.role == Role::Assistant)
+        .unwrap();
+    assert_eq!(asked.reasoning.as_deref(), Some("I should echo."));
+    assert_eq!(asked.content, "");
 }
 
 /// Runs one turn calling write (high), peek (read-only, medium) and echo
@@ -643,7 +672,9 @@ async fn cancel_during_model_stream_keeps_partial_text() {
     let ev = collect_turn(&mut rx, &r.session).await;
     assert_eq!(kinds(&ev), vec!["status", "turn_complete"]);
     let stored = r.store.load_messages(&r.session).await.unwrap();
-    assert_eq!(stored.last().unwrap().content, "partial");
+    let n = stored.len();
+    assert_eq!(stored[n - 2].content, "partial");
+    assert_eq!(stored[n - 1].content, STOPPED_NOTE);
     wait_idle(&r.rt, &r.session).await;
     assert!(
         !r.rt.cancel_turn(&r.session, None),
@@ -833,6 +864,7 @@ async fn the_round_note_follows_all_results_of_a_parallel_batch_and_is_not_taken
         id: id.into(),
         name: name.into(),
         arguments: "{}".into(),
+        extra_content: None,
     };
     for max_tool_rounds in [1u32, 3] {
         let steps = vec![
@@ -1358,6 +1390,29 @@ mod completion {
         }
     }
 
+    /// Without a delivery contract the model never lists its files: that is not a stall.
+    #[tokio::test]
+    async fn a_failed_check_after_tool_rounds_is_not_called_no_file_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = vec![
+            MockStep::tool("c1", "echo", "{}"),
+            MockStep::tool("c2", "echo", "{}"),
+            MockStep::text("fixed it"),
+        ];
+        let r = dir_rig(steps, echo_tools(), dir.path()).await;
+        let mut rx = r.rt.subscribe();
+        let mut c = contract("false");
+        c.max_repair_turns = 0;
+        r.rt.send_turn(&r.session, "go", opts(c)).await.unwrap();
+        let ev = collect_turn(&mut rx, &r.session).await;
+        let states = completion_states(&ev);
+        assert!(!states.contains(&CompletionState::Stalled), "{states:?}");
+        match &ev.last().unwrap().event {
+            Event::Error { error, .. } => assert!(!error.contains("no_file_progress"), "{error}"),
+            e => panic!("{e:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn missing_work_dir_blocks_acceptance() {
         let r = rig(vec![MockStep::text("a"), MockStep::text("b")], echo_tools()).await;
@@ -1472,7 +1527,7 @@ mod completion {
             .filter(|m| m.role == Role::User)
             .map(|m| m.content.clone())
             .collect();
-        assert_eq!(users, ["go", "next"]);
+        assert_eq!(users, ["go", STOPPED_NOTE, "next"]);
     }
 
     #[tokio::test]
@@ -3062,4 +3117,291 @@ async fn the_next_turn_may_be_sent_the_moment_a_turn_completes() {
             .unwrap_or_else(|e| panic!("turn {i}: {e}"));
         while !matches!(rx.recv().await.unwrap().event, Event::TurnComplete { .. }) {}
     }
+}
+
+/// A reply that never ends; like the real client it hands the reported usage over when dropped.
+struct AbandonedLlm;
+
+struct LeaveUsage(Arc<std::sync::Mutex<Option<TokenUsage>>>);
+
+impl Drop for LeaveUsage {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = Some(TokenUsage {
+            input_tokens: 500,
+            output_tokens: 3,
+            model: Some("m".into()),
+            ..Default::default()
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmClient for AbandonedLlm {
+    async fn stream_chat(&self, _: ChatRequest) -> anyhow::Result<LlmStream> {
+        use futures::StreamExt;
+        let guard = LeaveUsage(ABANDONED_USAGE.try_with(Arc::clone)?);
+        Ok(
+            futures::stream::iter([Ok(LlmChunk::Text("partial".into()))])
+                .chain(futures::stream::pending())
+                .map(move |c| {
+                    let _ = &guard;
+                    c
+                })
+                .boxed(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_request_still_counts_its_reported_usage() {
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: Arc::new(AbandonedLlm),
+            tools: Arc::new(echo_tools()),
+            store: Arc::new(pipishrimp_core::mock::MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig::default(),
+    );
+    let sid = rt
+        .create_session(pipishrimp_protocol::SessionCreateParams {
+            title: None,
+            project_folder: None,
+            model: None,
+        })
+        .await
+        .unwrap()
+        .id;
+    let mut rx = rt.subscribe();
+    rt.send_turn(&sid, "go", allow_all()).await.unwrap();
+    wait_for(&mut rx, &sid, |e| matches!(e, Event::TextDelta { .. })).await;
+    assert!(rt.cancel_turn(&sid, None));
+    let ev = collect_turn(&mut rx, &sid).await;
+    match &ev.last().unwrap().event {
+        Event::TurnComplete {
+            token_usage: Some(u),
+        } => assert_eq!((u.input_tokens, u.output_tokens), (500, 3)),
+        e => panic!("{e:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_empty_reply_is_not_stored() {
+    let r = rig(vec![MockStep::text("  ")], echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "hi", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert!(
+        stored.iter().all(|m| m.role != Role::Assistant),
+        "{stored:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cut_tool_call_is_explained_to_the_model() {
+    let steps = vec![
+        MockStep::Chunks(vec![LlmChunk::Stop(StopReason::CutToolCall)]),
+        MockStep::Chunks(vec![
+            LlmChunk::Text("half an ans".into()),
+            LlmChunk::Stop(StopReason::Cut),
+        ]),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "write it", TurnOptions::default())
+        .await
+        .unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    let said = |status: &str| {
+        ev.iter().any(
+            |e| matches!(&e.event, Event::StatusUpdate { message } if message.as_str() == status),
+        )
+    };
+    assert!(
+        said(CUT_TOOL_CALL_STATUS) && said(REPLY_CUT_STATUS),
+        "{ev:?}"
+    );
+    let reqs = r.llm.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1]
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .contains("smaller parts"));
+}
+
+fn cut_call() -> MockStep {
+    MockStep::Chunks(vec![LlmChunk::Stop(StopReason::CutToolCall)])
+}
+
+#[tokio::test]
+async fn cut_tool_calls_that_were_recovered_from_do_not_add_up() {
+    let steps = vec![
+        cut_call(),
+        MockStep::tool("c1", "echo", r#"{"n":1}"#),
+        cut_call(),
+        MockStep::tool("c2", "echo", r#"{"n":2}"#),
+        cut_call(),
+        MockStep::text("finished"),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", allow_all()).await.unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    assert!(
+        matches!(ev.last().unwrap().event, Event::TurnComplete { .. }),
+        "{ev:?}"
+    );
+    assert_eq!(r.llm.requests().len(), 6);
+}
+
+#[tokio::test]
+async fn a_cut_tool_call_uses_no_tool_round() {
+    let steps = vec![
+        cut_call(),
+        MockStep::tool("c1", "echo", "{}"),
+        MockStep::text("finished"),
+    ];
+    let r = rig(steps, echo_tools()).await;
+    let mut rx = r.rt.subscribe();
+    let options = TurnOptions {
+        max_tool_rounds: Some(1),
+        ..allow_all()
+    };
+    r.rt.send_turn(&r.session, "go", options).await.unwrap();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    // The smaller call ran, and the model was then told it had no rounds left.
+    assert!(ev
+        .iter()
+        .any(|e| matches!(&e.event, Event::ToolResult { id, .. } if id == "c1")));
+    let last = r.llm.requests()[2].messages.last().unwrap().content.clone();
+    assert!(last.contains("No more tools"), "{last}");
+}
+
+#[tokio::test]
+async fn an_untouched_session_removed_by_another_process_is_stored_again() {
+    let r = rig(vec![MockStep::text("ok")], echo_tools()).await;
+    // What a second chat's sweep of empty sessions does.
+    r.store.delete_session(&r.session).await.unwrap();
+    r.rt.send_turn(&r.session, "hi", allow_all()).await.unwrap();
+    wait_idle(&r.rt, &r.session).await;
+    assert!(r.store.get_session(&r.session).await.unwrap().is_some());
+    assert_eq!(r.store.load_messages(&r.session).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_used_session_deleted_by_another_process_says_so() {
+    let r = rig(vec![MockStep::text("ok")], echo_tools()).await;
+    r.rt.send_turn(&r.session, "hi", allow_all()).await.unwrap();
+    wait_idle(&r.rt, &r.session).await;
+    r.store.delete_session(&r.session).await.unwrap();
+
+    let err =
+        r.rt.send_turn(&r.session, "again", allow_all())
+            .await
+            .unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionDeleted(_)), "{err}");
+    assert!(err.to_string().contains("/new"), "{err}");
+    assert!(r.store.get_session(&r.session).await.unwrap().is_none());
+    // The cached state went with it.
+    let err =
+        r.rt.send_turn(&r.session, "again", allow_all())
+            .await
+            .unwrap_err();
+    assert!(matches!(err, RuntimeError::SessionNotFound(_)), "{err}");
+}
+
+/// The user messages of a request, oldest first.
+fn user_texts(request: &ChatRequest) -> Vec<&str> {
+    request
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.content.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stop_before_any_output_is_told_to_the_next_request_and_not_shown() {
+    let r = rig(
+        vec![MockStep::HangAfter(vec![]), MockStep::text("a table")],
+        echo_tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "count to 300", TurnOptions::default())
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if !r.llm.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(r.rt.cancel_turn(&r.session, None));
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.send_turn(&r.session, "a table", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+
+    let reqs = r.llm.requests();
+    assert_eq!(
+        user_texts(&reqs[1]),
+        ["count to 300", STOPPED_NOTE, "a table"]
+    );
+    // None after the completed turn, and the user sees only their own words.
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert_eq!(
+        stored.iter().filter(|m| m.content == STOPPED_NOTE).count(),
+        1
+    );
+    let history = r.rt.history(&r.session).await.unwrap();
+    let shown: Vec<&str> = history.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(shown, ["count to 300", "a table", "a table"]);
+    let recent = r.rt.recent_messages(&r.session, 10, 200).await.unwrap();
+    assert!(recent.iter().all(|(_, text)| text != STOPPED_NOTE));
+    assert_eq!(r.rt.resume_session(&r.session).await.unwrap().1, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_note_follows_the_results_of_the_cancelled_tools() {
+    let tools = MockTools::new().hanging("slow", false, RiskLevel::Low);
+    let steps = vec![MockStep::tool("c1", "slow", "{}"), MockStep::text("ok")];
+    let r = rig(steps, tools).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", allow_all()).await.unwrap();
+    for _ in 0..200 {
+        if !r.tools.executed().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(r.rt.cancel_turn(&r.session, None));
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.send_turn(&r.session, "continue", allow_all())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+
+    let next = &r.llm.requests()[1].messages;
+    let roles: Vec<_> = next.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::User,
+            Role::User
+        ]
+    );
+    assert_eq!(next[3].content, STOPPED_NOTE);
 }

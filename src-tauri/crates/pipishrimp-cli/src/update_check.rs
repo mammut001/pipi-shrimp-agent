@@ -93,10 +93,18 @@ pub fn status(current: &str) -> String {
     if disabled() {
         return "update check off".into();
     }
-    let c = read_cache();
-    match (notice_for(&c, current), c.checked_at) {
+    status_for(&read_cache(), current)
+}
+
+fn status_for(cache: &Cache, current: &str) -> String {
+    let read_a_list = cache
+        .latest
+        .as_deref()
+        .is_some_and(|v| semver::Version::parse(v).is_ok());
+    match (notice_for(cache, current), cache.checked_at) {
         (Some(n), _) => n,
         (None, 0) => "not checked yet (checked once a day when the chat starts)".into(),
+        (None, _) if !read_a_list => "the last check could not read the release list".into(),
         (None, _) => format!("{current} is the newest release"),
     }
 }
@@ -153,6 +161,23 @@ mod tests {
         ]"#;
         assert_eq!(latest_from_releases(json).unwrap().to_string(), "0.1.6");
         assert_eq!(latest_from_releases("not json"), None);
+    }
+
+    #[test]
+    fn a_failed_check_does_not_claim_to_be_up_to_date() {
+        let c = |latest: Option<&str>| Cache {
+            checked_at: 1,
+            latest: latest.map(String::from),
+        };
+        assert_eq!(
+            status_for(&c(None), "0.1.5"),
+            "the last check could not read the release list"
+        );
+        assert_eq!(
+            status_for(&c(Some("0.1.5")), "0.1.5"),
+            "0.1.5 is the newest release"
+        );
+        assert!(status_for(&Cache::default(), "0.1.5").starts_with("not checked yet"));
     }
 
     #[test]

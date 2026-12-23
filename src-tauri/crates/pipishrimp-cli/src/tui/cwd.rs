@@ -4,7 +4,6 @@
 //! temp dirs and never touches the real home.
 
 use std::path::{Component, Path, PathBuf};
-use unicode_width::UnicodeWidthChar;
 
 /// Shown once at startup, only when the working folder is exactly the home folder.
 pub const HOME_HINT: &str = "You are in your home folder. /cd <folder> to work somewhere else, /cd --new <name> to start a new project.";
@@ -39,7 +38,7 @@ pub fn parse_cd_args(args: &str) -> Option<CdRequest> {
     })
 }
 
-fn unquote(s: &str) -> &str {
+pub(super) fn unquote(s: &str) -> &str {
     for q in ['"', '\''] {
         if let Some(inner) = s.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
             return inner.trim();
@@ -50,7 +49,7 @@ fn unquote(s: &str) -> &str {
 
 /// Lexically join `arg` onto `base`: `~` and `~/x` use `home`, absolute paths stand alone,
 /// anything else is relative to `base`. `.` and `..` are resolved by the caller via canonicalize.
-fn join(arg: &str, base: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
+pub(super) fn join(arg: &str, base: &Path, home: Option<&Path>) -> Result<PathBuf, String> {
     if arg == "~" || arg.starts_with("~/") || arg.starts_with("~\\") {
         let h = home.ok_or("cannot expand ~: the home folder is unknown")?;
         return Ok(h.join(arg[1..].trim_start_matches(['/', '\\'])));
@@ -137,7 +136,7 @@ pub fn display_path(p: &Path, home: Option<&Path>) -> String {
 
 /// Terminal columns of `s` (CJK and other wide characters count 2).
 pub fn width(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+    super::width::width(s)
 }
 
 /// Fit a path into `max` columns by cutting from the left: `…/projects/app`. Whole trailing
@@ -167,18 +166,17 @@ pub fn shorten_left(path: &str, max: usize) -> String {
     }
     // Not even the last component fits: keep its tail.
     let last = comps.last().copied().unwrap_or(path);
-    let mut tail: Vec<char> = Vec::new();
+    let mut tail: Vec<&str> = Vec::new();
     let mut w = 1; // the leading …
-    for ch in last.chars().rev() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw > max {
+    for (g, gw) in super::width::clusters(last).into_iter().rev() {
+        if w + gw > max {
             break;
         }
-        w += cw;
-        tail.push(ch);
+        w += gw;
+        tail.push(g);
     }
     tail.reverse();
-    format!("…{}", tail.into_iter().collect::<String>())
+    format!("…{}", tail.concat())
 }
 
 #[cfg(test)]

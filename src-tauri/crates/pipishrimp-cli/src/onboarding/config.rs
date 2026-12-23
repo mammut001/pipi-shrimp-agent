@@ -288,8 +288,16 @@ pub fn write_atomic(path: &Path, body: &[u8], private: bool) -> anyhow::Result<(
     result
 }
 
+/// Write `cfg` into the file at `path`, keeping its comments and the keys this build does not
+/// know. A file that cannot be read or parsed is left as it is.
 pub fn save_to(path: &Path, cfg: &Config) -> anyhow::Result<()> {
-    write_atomic(path, toml::to_string_pretty(cfg)?.as_bytes(), false)
+    let plain = toml::to_string_pretty(cfg)?;
+    let body = match std::fs::read_to_string(path) {
+        Ok(old) => super::merge::merge(&old, &plain, cfg)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => plain,
+        Err(e) => return Err(e.into()),
+    };
+    write_atomic(path, body.as_bytes(), false)
 }
 
 pub fn load() -> anyhow::Result<Option<Config>> {

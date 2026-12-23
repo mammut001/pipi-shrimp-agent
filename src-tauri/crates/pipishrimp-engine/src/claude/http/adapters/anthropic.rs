@@ -3,7 +3,10 @@ use crate::claude::provider::{ApiFormat, ProviderId, ResolvedProviderConfig};
 use crate::utils::{AppError, AppResult};
 
 use super::super::request_builder;
-use super::{detect_artifacts, ProviderAdapter, StreamContext, StreamEvent};
+use super::{
+    default_empty_tool_arguments, detect_artifacts, is_output_limit, output_limit_error,
+    ProviderAdapter, StreamContext, StreamEvent,
+};
 
 pub struct AnthropicAdapter;
 
@@ -99,6 +102,7 @@ impl ProviderAdapter for AnthropicAdapter {
                         tool_call_id: block["id"].as_str().unwrap_or("").to_string(),
                         name: block["name"].as_str().unwrap_or("").to_string(),
                         arguments: serde_json::to_string(&block["input"]).unwrap_or_default(),
+                        extra_content: None,
                     });
                 }
             }
@@ -151,6 +155,8 @@ impl ProviderAdapter for AnthropicAdapter {
                     ctx.usage.cache_read_tokens = cache_read_tokens(usage);
                     ctx.usage.cache_write_tokens = cache_write_tokens(usage);
                     ctx.usage.cache_write_1h_tokens = cache_write_1h_tokens(usage);
+                    // Reported now too: a cancel during the reply leaves no later chance.
+                    ctx.emit_usage();
                 }
             }
             "content_block_delta" => {
@@ -183,6 +189,7 @@ impl ProviderAdapter for AnthropicAdapter {
                 }
             }
             "content_block_start" => {
+                ctx.blank_call = false;
                 if let Some(content_block) = json.get("content_block") {
                     if content_block["type"] == "tool_use" {
                         let id = content_block["id"].as_str().unwrap_or("").to_string();
@@ -192,13 +199,26 @@ impl ProviderAdapter for AnthropicAdapter {
                             tool_call_id: id,
                             name,
                             arguments: initial_tool_arguments(content_block.get("input")),
+                            extra_content: None,
                         });
                     }
                 }
             }
             "content_block_stop" => {
-                default_empty_tool_arguments(ctx);
-                events.extend(ctx.emit_pending_tool_calls()?);
+                let pending = &ctx.tool_calls[ctx.emitted_tool_calls..];
+                // Half-written JSON is judged later: `message_delta` says whether the output
+                // limit cut it.
+                let garbled = pending.iter().any(|c| {
+                    !c.arguments.trim().is_empty()
+                        && serde_json::from_str::<serde_json::Value>(&c.arguments).is_err()
+                });
+                if garbled {
+                    ctx.garbled_call = true;
+                } else {
+                    ctx.blank_call |= pending.iter().any(|c| c.arguments.trim().is_empty());
+                    default_empty_tool_arguments(ctx);
+                    events.extend(ctx.emit_pending_tool_calls()?);
+                }
             }
             "message_delta" => {
                 if let Some(usage) = json.get("usage") {
@@ -225,7 +245,9 @@ impl ProviderAdapter for AnthropicAdapter {
                 }
             }
             "message_stop" => {
-                if ctx.has_unfinalized_tool_calls() {
+                if ctx.has_unfinalized_tool_calls()
+                    && !is_output_limit(ctx.finish_reason.as_deref())
+                {
                     default_empty_tool_arguments(ctx);
                     events.extend(ctx.emit_pending_tool_calls()?);
                 }
@@ -255,13 +277,22 @@ impl ProviderAdapter for AnthropicAdapter {
         mut ctx: StreamContext,
         _config: &ResolvedProviderConfig,
     ) -> AppResult<ChatResponse> {
+        if is_output_limit(ctx.finish_reason.as_deref())
+            && (ctx.blank_call || ctx.has_unfinalized_tool_calls())
+        {
+            ctx.emit_usage_on_failure();
+            return Err(output_limit_error());
+        }
         default_empty_tool_arguments(&mut ctx);
-        let _ = ctx.emit_pending_tool_calls();
+        let emitted = ctx.emit_pending_tool_calls();
+        // A finished block with broken JSON is asked for again, also when the stream then ends early.
+        if ctx.finish_reason.is_some() || ctx.garbled_call {
+            emitted?;
+        }
         let artifacts = detect_artifacts(&ctx.content);
 
         if ctx.finish_reason.is_none() {
-            // `message_start` does not emit usage on its own; send any provider-reported
-            // total before filling in estimates below.
+            // Send the latest provider-reported total before filling in estimates below.
             ctx.emit_usage_on_failure();
         }
 
@@ -353,17 +384,6 @@ fn initial_tool_arguments(input: Option<&serde_json::Value>) -> String {
         }
         Some(serde_json::Value::String(text)) => text.clone(),
         _ => String::new(),
-    }
-}
-
-/// A tool that takes no arguments may stream no `input_json_delta` at all;
-/// its arguments are the empty object.
-fn default_empty_tool_arguments(ctx: &mut StreamContext) {
-    let start = ctx.emitted_tool_calls;
-    for tool_call in ctx.tool_calls.iter_mut().skip(start) {
-        if tool_call.arguments.trim().is_empty() {
-            tool_call.arguments = "{}".to_string();
-        }
     }
 }
 

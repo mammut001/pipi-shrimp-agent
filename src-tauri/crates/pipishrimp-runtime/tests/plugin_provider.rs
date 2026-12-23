@@ -218,6 +218,7 @@ impl Rig {
                     id: "c1".into(),
                     name: format!("echo-provider__{tool}"),
                     arguments: args.to_string(),
+                    extra_content: None,
                 },
                 &self.ctx(cancel),
             )
@@ -445,6 +446,7 @@ async fn calls_are_routed_with_scrubbed_env_and_the_session_dir_as_cwd() {
                 id: "x".into(),
                 name: "echo".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             &r.ctx(CancellationToken::new()),
         )
@@ -459,6 +461,7 @@ async fn calls_are_routed_with_scrubbed_env_and_the_session_dir_as_cwd() {
                 id: "x".into(),
                 name: "echo-provider__echo".into(),
                 arguments: "[1]".into(),
+                extra_content: None,
             },
             &r.ctx(CancellationToken::new()),
         )
@@ -473,6 +476,7 @@ async fn calls_are_routed_with_scrubbed_env_and_the_session_dir_as_cwd() {
                 id: "x".into(),
                 name: "echo-provider__nonexistent".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             &r.ctx(CancellationToken::new()),
         )
@@ -607,6 +611,7 @@ async fn repeated_crashes_end_in_failed_with_exactly_one_notice() {
                 id: "x".into(),
                 name: "echo-provider__echo".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             &r.ctx(CancellationToken::new()),
         )

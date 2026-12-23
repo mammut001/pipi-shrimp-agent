@@ -6,6 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::config::Config;
 use super::providers::{self, ProviderInfo};
+use super::resolve::{pick_key, KeySource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -58,7 +59,8 @@ pub enum Action {
 
 pub type EnvFn = Box<dyn Fn(&str) -> Option<String> + Send>;
 /// Looks up an already-saved API key by provider id (OS keychain in production).
-pub type SavedKeyFn = Box<dyn Fn(&str) -> Option<String> + Send>;
+/// `Err` = the store could not be read (not the same as "no key").
+pub type SavedKeyFn = Box<dyn Fn(&str) -> Result<Option<String>, String> + Send>;
 
 pub struct Outcome {
     pub config: Config,
@@ -149,8 +151,12 @@ pub struct OnboardState {
     pub configured: Option<String>,
     /// Base URL saved in config.toml for `configured` (kept when the same provider is chosen again).
     configured_base_url: Option<String>,
+    /// Default model saved in config.toml for `configured` (likewise kept).
+    configured_model: Option<String>,
     pub base_url: String,
     pub model: String,
+    /// `model` is the prefilled or list-picked value, not edited: a paste replaces it.
+    model_prefilled: bool,
     pub validation: Validation,
     pub error: Option<String>,
     pub saved_note: Option<String>,
@@ -176,8 +182,10 @@ impl OnboardState {
             key_from_saved: false,
             configured: None,
             configured_base_url: None,
+            configured_model: None,
             base_url: String::new(),
             model: String::new(),
+            model_prefilled: false,
             validation: Validation::Idle,
             error: None,
             saved_note: None,
@@ -186,7 +194,7 @@ impl OnboardState {
             live_models: None,
             fetch_sig: None,
             env,
-            saved: Box::new(|_| None),
+            saved: Box::new(|_| Ok(None)),
         }
     }
 
@@ -202,6 +210,11 @@ impl OnboardState {
 
     pub fn with_configured_base_url(mut self, url: Option<String>) -> Self {
         self.configured_base_url = url;
+        self
+    }
+
+    pub fn with_configured_model(mut self, model: Option<String>) -> Self {
+        self.configured_model = model;
         self
     }
 
@@ -222,14 +235,16 @@ impl OnboardState {
         let saved = super::config::load().ok().flatten();
         let mut s = Self::new(Box::new(|k| std::env::var(k).ok()))
             .with_saved_keys(Box::new(|id| {
-                super::secrets::default_store()
-                    .get(&super::secrets::account_for(id))
-                    .ok()
-                    .flatten()
-                    .filter(|k| !k.is_empty())
+                match super::secrets::default_store().get(&super::secrets::account_for(id)) {
+                    Err(e) if super::secrets::is_no_keychain(&e) => Ok(None),
+                    k => k
+                        .map(|k| k.filter(|k| !k.is_empty()))
+                        .map_err(|e| e.to_string()),
+                }
             }))
             .with_configured(saved.as_ref().and_then(|c| c.provider.clone()))
-            .with_configured_base_url(saved.and_then(|c| c.base_url));
+            .with_configured_base_url(saved.as_ref().and_then(|c| c.base_url.clone()))
+            .with_configured_model(saved.and_then(|c| c.model));
         if let Some(id) = START_PROVIDER.get() {
             s.start_at_provider(id);
         }
@@ -320,8 +335,32 @@ impl OnboardState {
             },
             api_key: self.api_key.clone(),
             provider,
-            key_unchanged: self.key_from_saved
-                && self.saved_key.as_deref() == Some(self.api_key.as_str()),
+            // A key that only comes from the variable stays there: the user may be using it
+            // so that no key is stored.
+            key_unchanged: self.key_from_env
+                || (self.key_from_saved
+                    && self.saved_key.as_deref() == Some(self.api_key.as_str())),
+        })
+    }
+
+    /// For the Done screen: the key came from a variable and was not saved.
+    pub fn env_key_note(&self) -> Option<String> {
+        let p = self.provider.filter(|_| self.key_from_env)?;
+        Some(format!(
+            "The key stays in ${} and was not saved.\nA desktop app started from Finder or the Dock may not see it and needs a saved key.",
+            p.env_var
+        ))
+    }
+
+    /// For the Done screen: the typed key will lose to an exported variable.
+    pub fn env_override_note(&self) -> Option<String> {
+        let p = self.provider.filter(|p| !p.needs_base_url())?;
+        let env = (self.env)(p.env_var).filter(|k| !k.is_empty())?;
+        (env != self.api_key).then(|| {
+            format!(
+                "${} is set: it is used instead of this key while it is set",
+                p.env_var
+            )
         })
     }
 
@@ -358,8 +397,19 @@ impl OnboardState {
                 self.replace_prefilled_key();
                 self.api_key.push_str(clean.trim());
             }
-            Step::BaseUrl => self.base_url.push_str(clean.trim()),
-            Step::Model => self.model.push_str(clean.trim()),
+            Step::BaseUrl => {
+                // A whole URL takes the place of what is there; a fragment is added to it.
+                if has_http_scheme(clean.trim()) {
+                    self.base_url.clear();
+                }
+                self.base_url.push_str(clean.trim());
+            }
+            Step::Model if !clean.trim().is_empty() => {
+                if std::mem::take(&mut self.model_prefilled) {
+                    self.model.clear();
+                }
+                self.model.push_str(clean.trim());
+            }
             Step::Provider => {
                 self.filter.push_str(&clean);
                 self.selected = 0;
@@ -426,6 +476,16 @@ impl OnboardState {
                             .configured_base_url
                             .as_deref()
                             .is_some_and(|b| key_glued_to(&u, b));
+                        // A second URL typed or pasted straight after a prefilled one (a
+                        // terminal without bracketed paste). A pass-through proxy path such as
+                        // `https://proxy/https://...` has a slash in between.
+                        let second = self.provider.and_then(|p| {
+                            std::iter::once(p.base_url)
+                                .chain(p.regions.iter().map(|r| r.base_url))
+                                .chain(self.configured_base_url.as_deref())
+                                .filter(|b| !b.is_empty() && !b.ends_with('/'))
+                                .find_map(|b| u.strip_prefix(b).filter(|r| has_http_scheme(r)))
+                        });
                         if looks_like_api_key(&u) || glued {
                             self.base_url = self
                                 .provider
@@ -433,6 +493,12 @@ impl OnboardState {
                                 .unwrap_or_default();
                             self.error = Some(
                                 "that looked like an API key and was removed; the key goes in the next step"
+                                    .into(),
+                            );
+                        } else if let Some(second) = second {
+                            self.base_url = second.to_string();
+                            self.error = Some(
+                                "two URLs were joined; kept the second: press Enter to use it"
                                     .into(),
                             );
                         } else if !has_http_scheme(&u) {
@@ -475,11 +541,16 @@ impl OnboardState {
                             _ => n - 1,
                         };
                         self.model = models[next].clone();
+                        self.model_prefilled = true;
                     }
                     KeyCode::Backspace => {
                         self.model.pop();
+                        self.model_prefilled = false;
                     }
-                    KeyCode::Char(c) if !ctrl => self.model.push(c),
+                    KeyCode::Char(c) if !ctrl => {
+                        self.model.push(c);
+                        self.model_prefilled = false;
+                    }
                     _ => {}
                 }
                 Action::None
@@ -571,20 +642,31 @@ impl OnboardState {
                 (Some(id), Some(url)) if id == p.id => url.clone(),
                 _ => p.base_url.to_string(),
             };
-            self.model = p.models.first().map(|m| m.to_string()).unwrap_or_default();
+            self.model = match (&self.configured, &self.configured_model) {
+                (Some(id), Some(model)) if id == p.id && !model.is_empty() => model.clone(),
+                _ => p.models.first().map(|m| m.to_string()).unwrap_or_default(),
+            };
+            self.model_prefilled = true;
             self.api_key.clear();
             self.key_from_env = false;
             self.key_from_saved = false;
             self.live_models = None;
             self.fetch_sig = None;
             self.models_loading = false;
-            self.saved_key = (self.saved)(p.id);
-            if let Some(k) = (self.env)(p.env_var).filter(|k| !k.is_empty()) {
-                self.api_key = k;
-                self.key_from_env = true;
-            } else if let Some(k) = self.saved_key.clone() {
-                self.api_key = k;
-                self.key_from_saved = true;
+            let saved = (self.saved)(p.id);
+            self.saved_key = saved.clone().ok().flatten();
+            match pick_key(p, (self.env)(p.env_var), || saved) {
+                Ok(Some((k, source))) => {
+                    self.api_key = k;
+                    self.key_from_env = source == KeySource::Env;
+                    self.key_from_saved = source == KeySource::Store;
+                }
+                Ok(None) => {}
+                // Short: the footer does not wrap.
+                Err(_) => {
+                    self.error =
+                        Some("could not read the saved key; allow access or type a key".into())
+                }
             }
         }
         self.step = Step::BaseUrl;
@@ -770,7 +852,7 @@ mod tests {
 
     fn with_saved(provider: &'static str, key: &'static str) -> OnboardState {
         OnboardState::new(Box::new(|_| None)).with_saved_keys(Box::new(move |id| {
-            (id == provider).then(|| key.to_string())
+            Ok((id == provider).then(|| key.to_string()))
         }))
     }
 
@@ -830,11 +912,40 @@ mod tests {
         let mut s = OnboardState::new(Box::new(|k| {
             (k == "ANTHROPIC_API_KEY").then(|| "env".to_string())
         }))
-        .with_saved_keys(Box::new(|_| Some("saved".into())));
+        .with_saved_keys(Box::new(|_| Ok(Some("saved".into()))));
         s.on_key(k(KeyCode::Enter));
         s.on_key(k(KeyCode::Enter));
         assert!(s.key_from_env && !s.key_from_saved);
         assert_eq!(s.api_key, "env");
+    }
+
+    #[test]
+    fn a_custom_endpoint_is_not_prefilled_with_the_shared_env_key() {
+        let env = || -> EnvFn { Box::new(|_| Some("sk-official".to_string())) };
+        let mut s =
+            OnboardState::new(env()).with_saved_keys(Box::new(|_| Ok(Some("sk-proxy".into()))));
+        assert!(s.start_at_provider("openai-compatible"));
+        assert_eq!(s.api_key, "sk-proxy");
+        assert!(s.key_from_saved && !s.key_from_env);
+        let mut s =
+            OnboardState::new(env()).with_saved_keys(Box::new(|_| Err("denied".to_string())));
+        assert!(s.start_at_provider("anthropic-compatible"));
+        assert!(s.api_key.is_empty() && !s.key_from_env);
+        assert!(s.error.is_some());
+    }
+
+    #[test]
+    fn a_typed_key_that_loses_to_the_env_variable_is_noted() {
+        let mut s = OnboardState::new(Box::new(|_| Some("sk-env".to_string())));
+        assert!(s.start_at_provider("anthropic"));
+        assert_eq!(s.env_override_note(), None);
+        s.api_key = "sk-typed".into();
+        let note = s.env_override_note().unwrap();
+        assert!(note.contains("$ANTHROPIC_API_KEY"), "{note}");
+        assert!(!note.contains("sk-"), "{note}");
+        assert!(s.start_at_provider("openai-compatible"));
+        s.api_key = "sk-typed".into();
+        assert_eq!(s.env_override_note(), None);
     }
 
     #[test]
@@ -951,6 +1062,83 @@ mod tests {
             .with_configured_base_url(Some("https://api.minimax.io/v1".into()));
         assert!(t.start_at_provider("moonshot"));
         assert_eq!(t.base_url, "https://api.moonshot.cn/v1");
+    }
+
+    #[test]
+    fn choosing_the_configured_provider_again_keeps_its_saved_model() {
+        let saved = || {
+            state()
+                .with_configured(Some("minimax".into()))
+                .with_configured_model(Some("my-model".into()))
+        };
+        let mut s = saved();
+        assert!(s.start_at_provider("minimax"));
+        assert_eq!(s.model, "my-model");
+        let mut t = saved();
+        assert!(t.start_at_provider("moonshot"));
+        assert_ne!(t.model, "my-model");
+    }
+
+    #[test]
+    fn a_pasted_url_replaces_the_prefilled_endpoint() {
+        let mut s = state();
+        assert!(s.start_at_provider("openai"));
+        s.on_paste("https://gw.example.com/v1\n");
+        assert_eq!(s.base_url, "https://gw.example.com/v1");
+        s.on_paste("/extra");
+        assert_eq!(s.base_url, "https://gw.example.com/v1/extra");
+    }
+
+    #[test]
+    fn a_url_typed_onto_the_prefilled_endpoint_is_refused() {
+        let mut s = state();
+        assert!(s.start_at_provider("openai"));
+        type_str(&mut s, "https://gw.example.com/v1");
+        s.on_key(k(KeyCode::Enter));
+        assert_eq!(s.step, Step::BaseUrl);
+        assert!(s.error.is_some());
+        assert_eq!(s.base_url, "https://gw.example.com/v1");
+        // a pass-through proxy is a valid endpoint
+        s.base_url = "https://proxy.example/https://api.openai.com/v1".into();
+        s.on_key(k(KeyCode::Enter));
+        assert_eq!(s.step, Step::ApiKey);
+    }
+
+    #[test]
+    fn a_pasted_model_replaces_the_prefilled_or_picked_one() {
+        let mut s = state();
+        assert!(s.start_at_provider("anthropic"));
+        s.step = Step::Model;
+        s.on_paste("my-model");
+        assert_eq!(s.model, "my-model");
+        s.on_paste("-v2");
+        assert_eq!(s.model, "my-model-v2");
+        s.on_key(k(KeyCode::Down));
+        s.on_paste("other");
+        assert_eq!(s.model, "other");
+    }
+
+    #[test]
+    fn a_key_from_the_variable_is_not_saved() {
+        let mut s = OnboardState::new(Box::new(|_| Some("sk-env".to_string())));
+        assert!(s.start_at_provider("anthropic"));
+        let o = s.outcome().unwrap();
+        assert!(o.key_unchanged);
+        let note = s.env_key_note().unwrap();
+        assert!(note.contains("$ANTHROPIC_API_KEY"), "{note}");
+        assert!(!note.contains("sk-"), "{note}");
+        let store = crate::onboarding::secrets::MemorySecretStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR
+            .with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        crate::onboarding::persist(&o, &store).unwrap();
+        crate::onboarding::config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        assert_eq!(store.get("provider-api-key:anthropic").unwrap(), None);
+        // a typed key is saved as before
+        s.step = Step::ApiKey;
+        s.on_key(k(KeyCode::Char('n')));
+        assert!(!s.outcome().unwrap().key_unchanged);
+        assert_eq!(s.env_key_note(), None);
     }
 
     #[test]

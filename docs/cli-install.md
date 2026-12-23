@@ -11,7 +11,7 @@ database (see [Files, data and uninstall](#files-data-and-uninstall)).
 
 1. Download `pipishrimp-<version>-<target>.tar.gz` and its `.sha256` from the
    [releases page](https://github.com/mammut001/pipi-shrimp-agent/releases)
-   (tags starting with `cli-v`; the CLI release is not marked "Latest").
+   (tags starting with `cli-v`; the newest `cli-v*` release is the one marked "Latest").
    Targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`,
    `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`.
 2. Verify, extract and put the binary on your `PATH`. The archive is flat: the
@@ -34,7 +34,21 @@ API key is kept in the OS keychain (secret service). Without a secret-service
 daemon (typical on servers and containers) pipishrimp falls back to a `0600` file
 `secrets.toml` in the config dir. To avoid storing a key at all, set the
 provider's environment variable instead (for example `ANTHROPIC_API_KEY` or
-`OPENAI_API_KEY`; `pipishrimp doctor` names the right one).
+`OPENAI_API_KEY`; `pipishrimp doctor` names the right one). Setup offers a key it
+finds in the variable and does not save it. A desktop app started from Finder or
+the Dock may not see a shell variable and needs a saved key (run
+`pipishrimp login` and type or paste it).
+
+**Which key is used.** For a provider with a built-in endpoint, a set environment
+variable wins over the saved key. The two custom endpoints (`openai-compatible`,
+`anthropic-compatible`) share `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` with the
+official providers, so there the saved key wins and the variable is used only
+when no key is saved. If the keychain cannot be read (access denied, locked) and `secrets.toml`
+has no key either, the error says so, and a custom endpoint then does not use the
+variable: run `pipishrimp login` to save its key. A Linux host without a secret
+service has no keychain to fail: there the key in `secrets.toml` is used, and
+without one the variable is (also for a custom endpoint). With neither, the setup
+screens open. A `secrets.toml` that cannot be read or parsed is reported as such.
 
 **Windows:** the release workflow does not build Windows binaries. Build from
 source.
@@ -82,6 +96,8 @@ pipishrimp doctor          # check config, keychain, provider reachability and d
 pipishrimp serve           # serve the core protocol over stdio for other front ends
 pipishrimp --help          # authoritative list of commands and flags
 ```
+
+`serve` stops the commands it is running when its input ends or it gets `SIGINT` / `SIGTERM` / `SIGHUP`.
 
 Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
 `context`, `plugin`, `completions`.
@@ -132,12 +148,13 @@ the options of each command; this document may lag behind it.
   `exitCode` `130` / `143` / `129`, `isError` `true`, `error` `interrupted (<SIGNAL>)`, and the
   usage, cost, `filesChanged` and `toolCalls` known so far (`sessionId` is `null` if interrupted
   before a session existed).
-- **`-c` / `--continue`** continues this folder's most recent session, **`--session <id>`** a given one (the id is
+- **`-c` / `--continue`** continues this folder's most recent session that has been used, **`--session <id>`** a given one (the id is
   in the `--json` record and in `/sessions`): `pipishrimp run "add a parser"` then `pipishrimp run -c "now add
   tests for it"`.
 - **`-C <dir>`** runs in another folder (its AGENTS.md, tools and session), like `git -C`;
   **`--append-system-prompt "<text>"`** adds instructions for this run (the main agent's, not orchestrator workers').
-- **`--model <id>`** picks the model for this run; **`--effort low|medium|high|xhigh|max`** its thinking
+- **`--model <id>`** picks the model for this run (also over a main-agent model saved with `/orchestrate`, without
+  changing what is saved); **`--effort low|medium|high|xhigh|max`** its thinking
   effort (Claude models with adaptive thinking; others ignore it). Without it: `PIPISHRIMP_EFFORT`, then
   `effort = "..."` in `config.toml`, then pipishrimp's default for the model (`medium` for Sonnet 5.5, which costs about
   half of `high` for the same results). In the chat, `/effort` shows it, `/effort <level>` sets and saves it,
@@ -166,9 +183,24 @@ you are on ("step 3 of 5"):
    `dashscope-intl.aliyuncs.com`) and SiliconFlow (`api.siliconflow.cn` / `api.siliconflow.com`) offer **Up/Down** to pick the region; any URL can also be typed. Choosing the
    provider you already use keeps the endpoint saved in `config.toml`.
 3. **API key**: the endpoint is shown right above the key field.
-4. **Model**: the provider's live model list.
+4. **Model**: the provider's live model list (built-in suggestions if it cannot be fetched).
 5. **Check**: an optional test request. If it fails on a two-region provider the screen reminds you to try the other
    endpoint.
+
+You can edit `config.toml` by hand. When pipishrimp saves a setting it changes that line and keeps your comments
+and any keys it does not know.
+
+A `config.toml` that cannot be read (a typo from a hand edit) does not open these screens: the chat shows the
+error; fix the file and type `/retry`. `pipishrimp logout` reports it too.
+
+## Provider differences
+
+- **Output limit.** Requests ask for up to 32768 output tokens (less for providers with a known lower limit, and no
+  limit for `gpt-3` / `gpt-4` ids). If an OpenAI-style server refuses that as too large for the model or its context,
+  the request is sent once more without a limit, so the server's default applies.
+- **Moonshot / Kimi** require the reasoning of earlier tool calls. It is saved with the session and sent back only to
+  Moonshot / Kimi endpoints and models (never to Groq); older history gets a short placeholder.
+- A `<think>` block counts as reasoning only before the answer's text starts; later mentions stay in the answer.
 
 ## Permission modes
 
@@ -183,8 +215,11 @@ desktop app keeps path checks only for the commands its webview can call, such a
 the terminal folder and database export.) The
 main guard is that **destructive calls are confirmed every single time**, in
 every mode including turbo: `rm`/`rmdir`/`unlink`/`shred`, `find -delete`,
-`git clean`, `git reset --hard`, force pushes, `git branch -D`, discarding
-checkouts, `dd`, `rsync --remove-source-files`, scripting one-liners that call a deletion API
+`git clean`, `git reset --hard`, force pushes and remote branch deletion (`git push -d`), `git branch -D`,
+discarding checkouts, `dd`, `rsync --delete` / `--remove-source-files`, container and cluster deletes
+(including `docker compose down -v` / `--rmi` and `docker compose rm`), these deletions run through
+`ssh`, `docker exec` or `kubectl exec`, a download piped into a shell (also through filters such as
+`tee` or `gunzip`), scripting one-liners that call a deletion API
 (`shutil.rmtree`, `os.remove`, `fs.rmSync`, `FileUtils.rm_rf`, ...), and tools whose name says
 delete/remove/drop. The check is a best-effort scan of the command text (a false alarm costs one
 confirmation; deliberately obfuscated commands are not caught). The prompt is
@@ -208,6 +243,13 @@ after the call returns. The call then fails and the model reads the reason in th
 for example `pipishrimp stopped this command: it was using 18.2 GB of this machine's 24.0 GB and
 growing 2.1 GB/s with 1.3 GB left. If it builds a huge structure or reads an infinite iterator,
 bound it (islice, a limit, a smaller input).`
+
+On Linux, a command that would **kill pipishrimp itself** is not run. `pkill -f <text>` matches whole
+command lines, and pipishrimp's own often contains that text (the prompt, `--accept`); unlike macOS,
+`pkill` there does not leave its ancestors out. The agent's `pkill`, and `pgrep -f` feeding `kill`, are
+checked against the command lines of pipishrimp and the processes above it, and the model is told to
+use the process id or the port instead. This is a best-effort reading of the command text: patterns
+held in variables, and scripts in files, are not checked.
 
 In the chat, **Shift-Tab** cycles the mode for the next messages (also `/mode <name>`); the status
 line shows a tag for anything but turbo:
@@ -236,8 +278,9 @@ field) can still restrict a run:
 - `!command` runs a shell command in the working folder right away (your command, not the agent's: no
   confirmation). Its output is shown and goes with your next message as context, so
   `!cargo test` then "fix what fails" works.
-- `@shot.png` (png, jpg, gif, webp, up to 5 MB) sends the image itself to models that read images;
-  `pipishrimp run "what is wrong on this page?" --image shot.png` does the same headless.
+- `@shot.png` (png, jpg, gif, webp, up to 2.6 MB) sends the image itself to models that read images;
+  `pipishrimp run "what is wrong on this page?" --image shot.png` does the same headless. A larger one is
+  refused (scale it down); in the chat the message still goes, saying the image was not attached.
 - `@path` in a message attaches that file (up to 40,000 characters) or a folder listing: "explain
   @src/main.rs". Only words that start with `@` and name an existing path count, so `me@example.com` stays text.
 - `/init` has the agent look at the project and write an `AGENTS.md` (build and test commands, layout,
@@ -245,13 +288,19 @@ field) can still restrict a run:
   `pipishrimp run "/init"` does the same headless.
 - `/undo` puts back the files the last turn changed with `write_file` / `edit_file` (files it created are deleted);
   `/undo` again goes one more turn back. A file changed again since that turn (by you, a command or a later turn)
-  is left alone and named. Edits by orchestrator workers count as the main session's. The agent is told what was
+  is left alone and named. A file that something else (you, a formatter) changed between two of the turn's writes is
+  put back too, after its last version is copied to the `checkpoints/` folder; `/undo` names the copy. Edits by orchestrator workers count as the main session's. The agent is told what was
   undone (the note is kept in the session). Changes made by shell commands are not tracked: use git for those
   (`/diff` shows them). Checkpoints live in the data folder under
   `checkpoints/` and are deleted after 14 days or with the session.
 - `/diff` lists the files changed since the last commit with their line counts; `/diff <path>` or `/diff all`
-  shows the diff.
+  shows the diff. The path may contain spaces or start with `~/`.
+- Prose in the chat (answers, thinking, notices, errors, plan steps) wraps between words; tool output, diffs,
+  code and your own messages are cut at the edge of the pane, never reflowed. A Markdown table in an answer is
+  drawn in aligned columns, wrapping inside the cells when the pane is narrow, or as `header: value` lines when
+  it is too narrow for columns.
 - `/export [file]` saves the conversation as Markdown (default `pipishrimp-<session>.md` in the working folder).
+  The name may contain spaces or start with `~/`.
 - When a turn that took 15 seconds or more ends, or a permission prompt appears, the terminal bell rings
   (`PIPISHRIMP_BELL=0` turns it off).
 - Enter while the agent is working hands the message to it at its next step (after the current tool round, or
@@ -259,11 +308,14 @@ field) can still restrict a run:
   message is queued and sent next; Up takes a queued message back.
 - Ctrl-C cancels a running turn; when idle it clears the input, and twice on an empty input quits. Esc on an
   empty input also cancels.
+- Up/Down recall earlier messages and keep what you had typed: Down brings it back. If you edit a recalled
+  message instead, your draft becomes the newest entry (slash commands and secret-looking text are not kept).
 
 ## Sessions
 
 Every chat is saved (the same database the desktop app uses). `pipishrimp -c` (`--continue`) picks up the
-most recent session of the folder you start it in and shows where the conversation stopped. In the chat:
+most recent session of the folder you start it in (sessions nothing was ever written to are passed over) and
+shows where the conversation stopped. In the chat:
 `/sessions` lists this folder's sessions (newest first, with their age), `/sessions all` lists every folder,
 `/resume <id>` switches to one (Tab completes ids), `/new` starts a fresh one. A new session is named after
 its first message; `/rename <title>` changes the name. `/delete <id>` removes a saved session and its messages
@@ -271,7 +323,12 @@ for good: it describes what it will delete and only does so when you repeat the 
 session and running ones cannot be deleted).
 Opening and closing the chat leaves nothing behind: the session a chat created on its own is deleted again when
 nothing was sent, and the next chat in the same folder removes untouched `CLI session` leftovers of killed chats
-(older than an hour).
+(older than an hour). Neither ever deletes a session that has messages, for example one that `pipishrimp run -c`
+in another terminal has used meanwhile.
+
+`/compact` summarises the older conversation with the model in use. You can keep typing while it runs (the
+message is sent when it is done); Esc or Ctrl-C stops it and puts such a message back in the input.
+Orchestrator workers that are still running are not affected.
 
 ## Working folder
 
@@ -289,9 +346,12 @@ orchestrator settings stay as they are. `/cd` is refused while a turn is running
 `/goal <condition>` keeps the agent working until a condition holds. The agent checks the condition itself
 (it can run the tests or read a file) and ends every turn with `GOAL MET`, `GOAL NOT MET: <what remains>` or
 `GOAL BLOCKED: <what it needs from you>`; the CLI sends the next turn until it is met, blocked or 20 turns
-have passed. `/goal` shows the current goal, `/goal clear` drops it (Ctrl-C and errors drop it too). Headless:
+have passed. `/goal` shows the current goal, `/goal clear` drops it (Ctrl-C and errors drop it too; `clear`,
+`off`, `stop` and `cancel` mean this only on their own, so `/goal stop the flaky test` is a goal). Headless:
 `pipishrimp run "<task>" --goal "<condition>"` exits 0 only when the goal was met. For unattended runs also
 pass `--accept "<command>"`: a failing acceptance command rejects the run, which a goal alone cannot do.
+When an `--accept` command ends, however it ends, what it left running in the background (`server & ...`) is
+stopped, so the next run of the check starts clean; start and use a server within the same command.
 
 ## Usage and cost
 
@@ -333,11 +393,11 @@ pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --a
 ```
 
 The first agent works in a new git worktree on a branch `relay/...` (started from your last commit; your own
-checkout is never touched). From 0.1.13, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
-work. `claude` does not yet, so the idle limit below does not apply to it. When the agent stops, pipishrimp itself
+checkout is never touched). `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
+work. When the agent stops, pipishrimp itself
 runs the `--accept` command; what the agent says about its own work is not the result. If it passes, the relay
 ends. If not, the next agent in the chain gets the task plus a handoff made of facts: the files the previous agent
-changed (from git), the real acceptance output, and the previous agent's last words labelled as an unverified claim
+changed (from git; a long list is cut short), the real acceptance output, and the previous agent's last words labelled as an unverified claim
 (left out when it crashed or hit `--stage-timeout`). At the end you get the branch to review (`git diff`) and keep
 (`git merge`). A doubtful pass is printed as `Accepted, but check these first:` (the check already passed before any
 agent, the agent was cut off while still working, or no file changed).
@@ -356,13 +416,17 @@ nobody can approve) is treated like a silent one. On that stop, the next agent t
 the chain is tried once more, only when the acceptance check does not already pass. A stage marked as a usage
 limit is not retried. When the work could not be taken from the worktree (the agent switched to your branch,
 deleted the worktree, left a commit that does not come from where it started, or the commit was refused), nothing
-is handed to the next agent and the chain stops. `--stage-timeout` (default
+is handed to the next agent and the chain stops. Relay's own commit of what an agent left runs none of your git
+hooks and is not signed. `--stage-timeout` (default
 900 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
-what each agent is doing, how long it has been quiet, and files changed so far. While relay commits and runs the
+what each agent is doing, how long it has been quiet, and files changed so far. Runs of the current repository
+come first (`--here`, also on `relay-log`, shows only those), and with more than 4 the others get one line each. While relay commits and runs the
 acceptance command it says "checking the result". On 30 real runs, 29 chains named one agent and 8 acceptance
 commands already passed before any work: put a second agent in `--chain` when one is installed, and make
 `--accept` require something only the finished task makes true (a new name with `grep`, a new test) beside the
 build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium feature.
+`--accept-timeout <seconds>` (default 600) limits each run of `--accept`; raise it for a long test suite.
+`--accept` gets no input (stdin is `/dev/null`), and its stderr is merged into stdout in the order printed.
 
 **Run records.** Every relay is recorded in `relay-runs/<id>/` under the data directory (`PIPI_SHRIMP_DATA_DIR`, else
 the user data directory): `run.json` (task, chain, acceptance command, base commit, branch, a top-level `cautions`
@@ -396,13 +460,20 @@ The logs contain your task text and whatever the agents printed, so they stay on
   relay branch. The agent works on your real copy of them.
 - Started from a subdirectory, the agent and `--accept` run in the same subdirectory of the worktree (if that
   directory does not exist there, relay uses the worktree root and says so).
-- On Ctrl-C (`SIGINT`) or `SIGTERM`, relay kills the running agent or acceptance command group, keeps the worktree
-  and branch, marks the run interrupted, prints where the work is, and exits 130 or 143 (a second signal quits at
-  once).
+- On Ctrl-C (`SIGINT`), `SIGTERM` or a terminal hangup (`SIGHUP`), relay kills the running agent or acceptance
+  command group, keeps the worktree and branch, marks the run interrupted, prints where the work is, and exits 130,
+  143 or 129 (a second `SIGINT` or `SIGTERM` quits at once). Under `nohup` a hangup stays ignored.
+- An agent that has given its final answer but does not exit is stopped after 12 seconds without output, and its
+  answer counts.
+- Files that `--accept` changes (a lockfile, formatting) are not committed: relay names them, and adds a caution to
+  a pass. Changes made by the first run on the untouched checkout are restored, as are a failed stage's before the
+  next agent starts.
+- Edits inside a submodule or a nested repository are not on the relay branch; relay says so and adds a caution.
 - Before any agent starts, `--accept` is run once on the untouched checkout; a note says if it already passes (it then
   cannot show the task was done) or cannot run (exit 126/127).
 - Notes after a stage: files the agent made that `.gitignore` hides are not on the relay branch; an agent that made its
-  own branch has its commits moved onto the relay branch; a pass with no file changed is one of the cautions above.
+  own branch has its commits moved onto the relay branch (in a later stage, a branch that does not build on the
+  earlier stages' work is named and not taken); a pass with no file changed is one of the cautions above.
 - When no stage passes, the end of the acceptance output is printed.
 - `pipishrimp relay-clean [--days 3] [--yes]` previews (or with `--yes` does) removing worktrees of runs older
   than that many days (finished, or interrupted and the process is dead) and the branches that hold nothing the
@@ -430,6 +501,11 @@ choose its model from the list your key can use, **Enter** applies and saves at 
 inherit, typing filters the list, **Esc** closes. The choices are saved in the `[orchestrator]` config table
 and shared with `run --orchestrate` and the desktop app.
 
+A saved `main` model wins over the chat's `/model`, which says so; `/orchestrate main none` (or **Delete** on
+`main` in the panel) makes the main agent follow `/model` again. `run --model` overrides it for that run.
+`run --provider <other than the saved one>` leaves out the saved main model and a worker model that was only
+suggested; worker and profile models you chose stay.
+
 Sub-agents can be named: `/orchestrate profile add tester review [model]` creates a profile (a name, one of
 the four roles, an optional model and an optional prompt: `/orchestrate profile prompt tester <text>`); the
 main agent is told which profiles exist and can start one with `spawn_agent profile=tester`. `profile list`,
@@ -445,7 +521,8 @@ can also type any model id). In the config this is `workerModels.code = "agent:c
 are not limited by the role), which is why it always works in its own worktree.
 
 When the main agent spawns such a worker, pipishrimp starts that tool with your own login, in a new git worktree of
-the working folder, and stops it on cancel or timeout. Its report has two parts kept apart: what the tool said (its
+the working folder, and stops it on cancel or timeout, and when pipishrimp itself is ended by a signal (a closed
+terminal, `kill`). Its report has two parts kept apart: what the tool said (its
 own words, not checked) and what pipishrimp checked afterwards (how it ended, which files it changed, and the branch
 they are committed on, with the `git diff` to review and the `git merge` to keep them); your own checkout is not
 touched, and nothing is left behind when it changed no file. Its cost is not known (it may be your subscription),

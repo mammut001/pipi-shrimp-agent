@@ -26,10 +26,9 @@ cd <git checkout>
 pipishrimp relay - --chain agy,grok:grok-4.7 --stage-timeout 2400 \
   --accept '<shell command that exits 0 when the work is right>' < prompt.md > relay.log 2>&1
 ```
-Run it in the background. `agy`, `cursor-agent` and `grok` print one JSON event per line while they work, so a
-live run shows what the agent is doing. `claude` prints nothing until it finishes, so the idle limit does not apply
-to it. `pipishrimp relay-status` (a run id, or none for every current relay; `--json`) shows what each agent is
-doing, how long it has been quiet, and files changed so far. After the agent stops, status says "checking the
+Run it in the background. `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
+work, so a live run shows what the agent is doing. `pipishrimp relay-status` (a run id, or none for every current relay; `--json`) shows what each agent is
+doing, how long it has been quiet, and files changed so far (`--here`: only this repository's runs). After the agent stops, status says "checking the
 result" while relay commits and runs `--accept`. relay makes its own worktree and branch `relay/<id>`,
 runs each agent in turn, runs `--accept` after every stage, and commits what the agent left. Your own branch is
 never touched. The log ends with `Accepted. Review: git diff <base>..<branch>` and `Keep it: git merge <branch>`,
@@ -43,7 +42,8 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   runs in the same subdirectory of the worktree (or at the top, with a note, if missing there). `--accept` runs once before any
   agent: if it already passes, or cannot run, fix the command first. In 30 real runs, 8 checks passed before any
   work. Include something only the finished task makes true (a new name with `grep`, a new test) next to the build.
-- **Time limits.** `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
+- **Time limits.** `--accept-timeout` (default 600 s) limits each run of `--accept`; raise it for a long test suite.
+  `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
   turns it off) stops an agent that prints events when no event arrives for that long and no command it started is
   still running. A long build the agent started keeps the stage alive. Stderr does not count as activity. An agent
   that ends without a final answer (for example it asked for a command nobody can approve) is treated like a silent

@@ -517,6 +517,9 @@ pub struct McpServerEntry {
     pub version: String,
     /// Installed package directory.
     pub root: PathBuf,
+    /// The package checksum, so a reinstall of the same version with other files is not the
+    /// same entry.
+    pub sha256: String,
     pub decl: McpServerDecl,
     /// Parent environment variables the manifest asks to pass through (`permissions.env`).
     pub permissions_env: Vec<String>,

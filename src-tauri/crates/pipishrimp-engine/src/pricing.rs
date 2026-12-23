@@ -191,8 +191,35 @@ pub fn load_pricing_table_from(path: &Path) -> PricingTable {
         .unwrap_or_else(bundled_snapshot)
 }
 
+/// Whether this version's snapshot was taken after the saved table (false if a date is unreadable).
+pub fn bundled_is_newer(saved: &PricingTable) -> bool {
+    let date = |t: &PricingTable| {
+        chrono::DateTime::parse_from_str(&t.meta.updated_at, "%Y-%m-%d %H:%M:%S%z").ok()
+    };
+    matches!((date(saved), date(&bundled_snapshot())), (Some(s), Some(b)) if b > s)
+}
+
+/// The prices in use: the newer of the saved table and the bundled snapshot, plus the models only
+/// the other one knows. An old `pricing update` must not hide what a later version ships.
+pub fn effective_pricing_table(path: &Path) -> PricingTable {
+    let saved = load_pricing_table_from(path);
+    let bundled = bundled_snapshot();
+    let (mut table, other) = if bundled_is_newer(&saved) {
+        (bundled, saved)
+    } else {
+        (saved, bundled)
+    };
+    for (id, price) in other.models {
+        table.models.entry(id).or_insert(price);
+    }
+    table.meta.count = table.models.len();
+    table.meta.retained_count = table.models.values().filter(|m| m.retired).count();
+    table.meta.active_count = table.meta.count - table.meta.retained_count;
+    table
+}
+
 pub fn load_pricing_table() -> PricingTable {
-    load_pricing_table_from(&pricing_file_path())
+    effective_pricing_table(&pricing_file_path())
 }
 
 /// Write via a temp file + rename so a crash mid-write never leaves a
@@ -244,7 +271,7 @@ pub async fn fetch_openrouter_catalog() -> Result<String, String> {
 pub async fn refresh_pricing_table() -> Result<PricingTable, String> {
     let body = fetch_openrouter_catalog().await?;
     let path = pricing_file_path();
-    let previous = load_pricing_table_from(&path);
+    let previous = effective_pricing_table(&path);
     let updated_at = chrono::Local::now()
         .format("%Y-%m-%d %H:%M:%S%z")
         .to_string();

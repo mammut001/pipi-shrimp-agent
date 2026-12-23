@@ -13,7 +13,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
 
 use super::agents::{
     first_line, fmt_elapsed, fmt_usage, fmt_usd, role_name, short_model, Hit, Sel, Worker,
@@ -70,7 +69,7 @@ fn status_word(s: AgentStatus) -> &'static str {
 }
 
 fn cw(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+    super::width::width(s)
 }
 
 fn pad_right(s: &str, w: usize) -> String {
@@ -96,16 +95,7 @@ pub fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
             left -= w;
             spans.push(sp);
         } else {
-            let mut t = String::new();
-            let mut used = 0;
-            for c in sp.content.chars() {
-                let n = c.width().unwrap_or(0);
-                if used + n > left {
-                    break;
-                }
-                t.push(c);
-                used += n;
-            }
+            let t = super::width::prefix(&sp.content, left).0.to_string();
             spans.push(Span::styled(t, sp.style));
             break;
         }

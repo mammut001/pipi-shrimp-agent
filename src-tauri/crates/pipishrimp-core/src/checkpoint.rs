@@ -1,7 +1,9 @@
 //! File checkpoints for `/undo`: before a turn's first write to a file (write_file, edit_file),
 //! its content (or that it did not exist) is saved, and after the write how the turn left it.
 //! Undoing a turn puts every file it touched back, except files changed again since (those are
-//! left alone and reported). Changes made by shell commands are not tracked.
+//! left alone and reported). Changes made by shell commands are not tracked. A file that
+//! something else changed between two of the turn's writes is still put back, and its last
+//! content is first copied to `<root>/<session>/<millis>-<n>-<name>.before-undo`.
 //!
 //! Layout: `<root>/<session>/<millis>-<turn>/manifest.json` plus one blob per file. Turns are
 //! ordered by the time of their first checkpoint; at most [`KEEP_TURNS`] per session, and turns
@@ -32,6 +34,10 @@ struct Entry {
     /// touches a file that still looks like this, so later edits are never overwritten.
     #[serde(default)]
     after: Option<String>,
+    /// Something else changed the file between two of the turn's writes, so `after` holds that
+    /// change too: undo saves a copy of the file before putting the old one back.
+    #[serde(default)]
+    mixed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -56,6 +62,9 @@ pub struct Undone {
     pub failed: Vec<(PathBuf, String)>,
     /// Files changed again after that turn (by you, a command or a later turn): left alone.
     pub changed_since: Vec<PathBuf>,
+    /// `(file, copy)`: restored or removed files that something else had also changed during the
+    /// turn, and where their content from before the undo was saved.
+    pub saved: Vec<(PathBuf, PathBuf)>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,7 +86,7 @@ fn safe(id: &str) -> String {
 }
 
 /// Length plus an FNV-1a hash of the content; `None` for a missing or unreadable file.
-fn fingerprint(path: &Path) -> Option<String> {
+pub(crate) fn fingerprint(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).ok()?;
     let mut h: u64 = 0xcbf29ce484222325;
     for b in &bytes {
@@ -168,6 +177,7 @@ impl Checkpoints {
             blob,
             before: None,
             after: None,
+            mixed: false,
         };
         // Through symlinks: the content is what matters (a copy writes through a link too).
         let e = match std::fs::metadata(file) {
@@ -210,7 +220,11 @@ impl Checkpoints {
     /// or one whose content still equals the saved copy (a failed `edit_file`). Otherwise a turn
     /// that changed nothing would be the newest checkpoint, and `/undo` would undo it instead of
     /// the turn that did change the file.
-    pub fn written(&self, session: &str, turn: &str, file: &Path) {
+    ///
+    /// `before` is the [`fingerprint`] taken just before this write: when the write changed
+    /// nothing, what the turn left stays as noted, so someone else's edit in between is not
+    /// taken for the turn's.
+    pub fn written(&self, session: &str, turn: &str, file: &Path, before: Option<&str>) {
         let Some(dir) = self.existing_turn_dir(session, turn) else {
             return;
         };
@@ -232,8 +246,12 @@ impl Checkpoints {
             }
         }
         m.entries = kept;
-        for e in m.entries.iter_mut().filter(|e| e.path == file) {
-            e.after = now.clone();
+        if now.as_deref() != before {
+            for e in m.entries.iter_mut().filter(|e| e.path == file) {
+                // Not what the turn last left: someone else changed it in between.
+                e.mixed |= e.after.is_some() && e.after.as_deref() != before;
+                e.after = now.clone();
+            }
         }
         if m.entries.is_empty() {
             let _ = std::fs::remove_dir_all(&dir);
@@ -278,6 +296,27 @@ impl Checkpoints {
                 }
                 continue;
             }
+            if e.existed && e.blob.is_none() {
+                out.failed.push((
+                    e.path.clone(),
+                    "it could not be saved (too large or not a regular file)".into(),
+                ));
+                continue;
+            }
+            if e.mixed {
+                match self.save_before_undo(session, &e.path) {
+                    Ok(copy) => out.saved.push((e.path.clone(), copy)),
+                    // Without the copy the other change would be lost: leave the file.
+                    Err(err) => {
+                        out.failed.push((
+                            e.path.clone(),
+                            format!("a copy of it could not be saved first: {err}"),
+                        ));
+                        retry.push(e.clone());
+                        continue;
+                    }
+                }
+            }
             if !e.existed {
                 match std::fs::remove_file(&e.path) {
                     Ok(()) => out.removed.push(e.path.clone()),
@@ -290,10 +329,6 @@ impl Checkpoints {
                 continue;
             }
             let Some(blob) = &e.blob else {
-                out.failed.push((
-                    e.path.clone(),
-                    "it could not be saved (too large or not a regular file)".into(),
-                ));
                 continue;
             };
             let mut in_place = false;
@@ -336,6 +371,23 @@ impl Checkpoints {
         Some(out)
     }
 
+    /// Copy `file` next to the session's turn folders, where it outlives the turn's (and is
+    /// pruned by age like them).
+    fn save_before_undo(&self, session: &str, file: &Path) -> std::io::Result<PathBuf> {
+        let name: String = file
+            .file_name()
+            .map(|n| n.to_string_lossy().chars().take(60).collect())
+            .unwrap_or_default();
+        let dir = self.session_dir(session);
+        let now = now_millis();
+        let copy = (0..)
+            .map(|n| dir.join(format!("{now:015}-{n}-{name}.before-undo")))
+            .find(|p| !p.exists())
+            .expect("a free copy name");
+        std::fs::copy(file, &copy)?;
+        Ok(copy)
+    }
+
     /// Forget a session's checkpoints (the session was deleted).
     pub fn forget(&self, session: &str) {
         let _ = std::fs::remove_dir_all(self.session_dir(session));
@@ -356,7 +408,9 @@ impl Checkpoints {
                 let name = t.file_name().to_string_lossy().into_owned();
                 let born: Option<u128> = name.split('-').next().and_then(|n| n.parse().ok());
                 if born.is_some_and(|b| now.saturating_sub(b) > older_than.as_millis()) {
-                    let _ = std::fs::remove_dir_all(t.path());
+                    // A turn's folder, or a `.before-undo` copy.
+                    let _ = std::fs::remove_dir_all(t.path())
+                        .or_else(|_| std::fs::remove_file(t.path()));
                 } else {
                     left += 1;
                 }
@@ -572,11 +626,12 @@ mod tests {
 
     fn write(cp: &Checkpoints, s: &str, t: &str, f: &Path, text: &str) {
         cp.record(s, t, f).unwrap();
+        let before = fingerprint(f);
         if let Some(p) = f.parent() {
             std::fs::create_dir_all(p).unwrap();
         }
         std::fs::write(f, text).unwrap();
-        cp.written(s, t, f);
+        cp.written(s, t, f, before.as_deref());
     }
 
     #[test]
@@ -633,7 +688,7 @@ mod tests {
         // a write that failed: the file it would have created does not exist
         let ghost = work.path().join("ghost.txt");
         cp.record("s", "t", &ghost).unwrap();
-        cp.written("s", "t", &ghost);
+        cp.written("s", "t", &ghost, None);
         // the user edits the file afterwards
         std::fs::write(&f, "user work").unwrap();
         let u = cp.undo_last("s").unwrap();
@@ -672,6 +727,46 @@ mod tests {
     }
 
     #[test]
+    fn a_change_between_two_writes_of_a_turn_survives_undo_in_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let (a, made, plain) = (
+            work.path().join("a.rs"),
+            work.path().join("made.rs"),
+            work.path().join("plain.rs"),
+        );
+        std::fs::write(&a, "original").unwrap();
+        std::fs::write(&plain, "original").unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t", &a, "v1");
+        write(&cp, "s", "t", &made, "v1");
+        write(&cp, "s", "t", &plain, "v1");
+        std::fs::write(&a, "v1 + user").unwrap();
+        std::fs::write(&made, "v1 + user").unwrap();
+        write(&cp, "s", "t", &a, "v2 + user");
+        write(&cp, "s", "t", &made, "v2 + user");
+        write(&cp, "s", "t", &plain, "v2");
+
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "original");
+        assert!(!made.exists());
+        assert_eq!(u.restored.len(), 2);
+        assert_eq!(u.removed, std::slice::from_ref(&made));
+        assert_eq!(u.saved.len(), 2, "{:?}", u.saved);
+        for (file, copy) in &u.saved {
+            assert!(file == &a || file == &made);
+            assert_eq!(std::fs::read_to_string(copy).unwrap(), "v2 + user");
+        }
+        // The copies are not turns, and stay after the checkpoint is gone.
+        assert!(cp.undo_last("s").is_none());
+        assert!(u.saved.iter().all(|(_, copy)| copy.exists()));
+        // Old ones go with the other checkpoints.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cp.prune(std::time::Duration::ZERO);
+        assert!(u.saved.iter().all(|(_, copy)| !copy.exists()));
+    }
+
+    #[test]
     fn a_failed_edit_of_an_existing_file_leaves_no_checkpoint() {
         let root = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
@@ -682,7 +777,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         // turn 2: edit_file fails (old text not found), the file stays as it is
         cp.record("s", "t2", &f).unwrap();
-        cp.written("s", "t2", &f);
+        cp.written("s", "t2", &f, fingerprint(&f).as_deref());
         // /undo reverts turn 1, the one that changed the file
         let u = cp.undo_last("s").unwrap();
         assert_eq!(u.turn_id, "t1");
@@ -690,11 +785,34 @@ mod tests {
         assert!(cp.undo_last("s").is_none());
         // A turn that changed the file and changed it back also leaves nothing to undo.
         cp.record("s", "t3", &f).unwrap();
+        let before = fingerprint(&f);
         std::fs::write(&f, "tmp").unwrap();
-        cp.written("s", "t3", &f);
+        cp.written("s", "t3", &f, before.as_deref());
+        let before = fingerprint(&f);
         std::fs::write(&f, "v1").unwrap();
-        cp.written("s", "t3", &f);
+        cp.written("s", "t3", &f, before.as_deref());
         assert!(cp.undo_last("s").is_none());
+    }
+
+    #[test]
+    fn a_failed_edit_after_the_user_changed_the_file_keeps_their_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let f = work.path().join("a.rs");
+        std::fs::write(&f, "v0").unwrap();
+        let cp = Checkpoints::open(root.path().to_path_buf());
+        write(&cp, "s", "t", &f, "v1");
+        std::fs::write(&f, "v1 and the user's work").unwrap();
+        // the agent's next edit_file fails: its old text is gone
+        cp.record("s", "t", &f).unwrap();
+        cp.written("s", "t", &f, fingerprint(&f).as_deref());
+        let u = cp.undo_last("s").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "v1 and the user's work"
+        );
+        assert_eq!(u.changed_since, std::slice::from_ref(&f));
+        assert!(u.restored.is_empty());
     }
 
     #[test]
@@ -733,7 +851,7 @@ mod tests {
         write(&cp, "s", "t1", &small, "v2");
         std::thread::sleep(std::time::Duration::from_millis(5));
         cp.record("s", "t2", &big).unwrap();
-        cp.written("s", "t2", &big);
+        cp.written("s", "t2", &big, fingerprint(&big).as_deref());
         assert_eq!(cp.undo_last("s").unwrap().turn_id, "t1");
         assert_eq!(std::fs::read_to_string(&small).unwrap(), "v1");
     }
@@ -798,17 +916,17 @@ mod tests {
         // Turn 2: write under a regular file (ENOTDIR), never succeeds.
         let under_file = f.join("b.rs");
         cp.record("s", "t2", &under_file).unwrap();
-        cp.written("s", "t2", &under_file);
+        cp.written("s", "t2", &under_file, fingerprint(&under_file).as_deref());
         // Turn 3: write on a folder.
         cp.record("s", "t3", &dir).unwrap();
-        cp.written("s", "t3", &dir);
+        cp.written("s", "t3", &dir, fingerprint(&dir).as_deref());
         // Turn 4 (unix): dangling symlink recorded but never written.
         #[cfg(unix)]
         {
             let link = work.path().join("dangling.txt");
             std::os::unix::fs::symlink(work.path().join("missing.txt"), &link).unwrap();
             cp.record("s", "t4", &link).unwrap();
-            cp.written("s", "t4", &link);
+            cp.written("s", "t4", &link, fingerprint(&link).as_deref());
         }
 
         let u = cp.undo_last("s").unwrap();
@@ -828,8 +946,9 @@ mod tests {
         let cp = Checkpoints::open(root.path().to_path_buf());
         write(&cp, "s", "t1", &small, "v2");
         cp.record("s", "t2", &big).unwrap();
+        let before = fingerprint(&big);
         std::fs::remove_file(&big).unwrap();
-        cp.written("s", "t2", &big);
+        cp.written("s", "t2", &big, before.as_deref());
 
         let u = cp.undo_last("s").unwrap();
         assert_eq!(u.turn_id, "t2");

@@ -65,6 +65,53 @@ pub const LOG_KEEP: usize = 2;
 /// Longest line read from a plugin's stdout.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
+/// One line from [`PluginProcess::recv_line_or_skip`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    Text(String),
+    /// Longer than the limit: discarded up to its newline, keeping both ends (enough to tell
+    /// which request it answers).
+    TooLong {
+        head: String,
+        tail: String,
+    },
+}
+
+/// Bytes kept from each end of a discarded line.
+const SKIPPED_KEEP: usize = 4096;
+
+struct Skipped {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+impl Skipped {
+    fn new(seen: Vec<u8>) -> Self {
+        Self {
+            head: seen[..seen.len().min(SKIPPED_KEEP)].to_vec(),
+            tail: seen[seen.len().saturating_sub(SKIPPED_KEEP)..].to_vec(),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let room = SKIPPED_KEEP.saturating_sub(self.head.len());
+        self.head.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        self.tail
+            .extend_from_slice(&chunk[chunk.len().saturating_sub(SKIPPED_KEEP)..]);
+        let extra = self.tail.len().saturating_sub(SKIPPED_KEEP);
+        self.tail.drain(..extra);
+    }
+
+    fn finish(self) -> Line {
+        Line::TooLong {
+            head: String::from_utf8_lossy(&self.head).into_owned(),
+            tail: String::from_utf8_lossy(&self.tail)
+                .trim_end_matches('\r')
+                .to_string(),
+        }
+    }
+}
+
 /// `<data dir>/plugins/<plugin>/logs/<name>.log`
 pub fn log_path(paths: &Paths, plugin: &str, name: &str) -> PathBuf {
     paths
@@ -118,7 +165,7 @@ impl Default for RestartPolicy {
 
 /// The limit in [`RestartPolicy::default`], in the words `plugin info` and a mid-call error both use.
 pub const RESTART_POLICY: &str =
-    "at most 3 times in 5 minutes, then it stays failed until a new session";
+    "at most 3 times in 5 minutes, then it stays failed until pipishrimp (or the desktop app) is restarted or the installed plugins change";
 
 /// Sentence after a tool call whose server stopped. A crash is restarted on the next call until
 /// the budget is spent; `record_crash` then marks the server failed and the next call does not
@@ -127,7 +174,7 @@ pub fn restart_followup(will_restart: bool) -> String {
     if will_restart {
         format!("It will be restarted on the next call, {RESTART_POLICY}.")
     } else {
-        "It will not be restarted until a new session (it stopped too many times in 5 minutes)."
+        "It will not be restarted until pipishrimp (or the desktop app) is restarted or the installed plugins change (it stopped too many times in 5 minutes)."
             .to_string()
     }
 }
@@ -226,6 +273,8 @@ fn scrubbed_env_for(
             env.insert((*k).to_string(), v);
         }
     }
+    // Bytecode Python writes next to a packaged module would fail the next checksum.
+    env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
     // Explicit opt-in through the manifest's `permissions.env`.
     for k in &spec.pass_env {
         let ok = !k.is_empty()
@@ -243,6 +292,27 @@ fn scrubbed_env_for(
         env.insert(k.clone(), v.clone());
     }
     env
+}
+
+/// Credential-like `permissions.env` names with no value from `plugin env`, the manifest or the
+/// parent. Other unset names are usually optional settings.
+pub fn missing_secrets(
+    spec: &PluginProcessSpec,
+    parent: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    spec.pass_env
+        .iter()
+        .filter(|k| is_secret_name(k) && !spec.env.contains_key(*k) && parent(k).is_none())
+        .cloned()
+        .collect()
+}
+
+fn missing_secrets_text(plugin: &str, names: &[String]) -> String {
+    format!(
+        "{} not set in pipishrimp's environment (the desktop app does not read your shell profile); store it with `pipishrimp plugin env {plugin} {}=...`",
+        names.join(", "),
+        names[0]
+    )
 }
 
 // ------------------------------------------------------------ log rotation
@@ -379,6 +449,8 @@ pub struct PluginProcess {
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     partial: Vec<u8>,
+    /// An oversized line being discarded; like `partial`, kept across cancelled reads.
+    skipped: Option<Skipped>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
     tail: Arc<Mutex<VecDeque<String>>>,
 }
@@ -390,6 +462,7 @@ impl PluginProcess {
         parent_env: &dyn Fn(&str) -> Option<String>,
     ) -> std::io::Result<Self> {
         let env = scrubbed_env(spec, parent_env);
+        let missing = missing_secrets(spec, parent_env);
         let mut cmd = Command::new(&spec.command);
         cmd.args(&spec.args)
             .env_clear()
@@ -428,6 +501,10 @@ impl PluginProcess {
                     )
                     .as_bytes(),
                 );
+                if !missing.is_empty() {
+                    let text = missing_secrets_text(&spec.plugin, &missing);
+                    let _ = l.write(format!("--- {text} ---\n").as_bytes());
+                }
             }
             tokio::spawn(pump_stderr(e, log, tail.clone()))
         });
@@ -437,6 +514,7 @@ impl PluginProcess {
             stdin,
             stdout,
             partial: Vec::new(),
+            skipped: None,
             stderr_task,
             tail,
         })
@@ -497,6 +575,49 @@ impl PluginProcess {
                     }
                 }
             }
+        }
+    }
+
+    /// Like [`recv_line`](Self::recv_line), but a line longer than `max` bytes is discarded
+    /// through its newline and reported as [`Line::TooLong`], so the stream stays usable.
+    /// Cancel-safe.
+    pub async fn recv_line_or_skip(&mut self, max: usize) -> std::io::Result<Option<Line>> {
+        let Self {
+            stdout,
+            partial,
+            skipped,
+            ..
+        } = self;
+        loop {
+            // The only await: everything taken from the buffer is stored before the next one.
+            let avail = stdout.fill_buf().await?;
+            let eof = avail.is_empty();
+            let newline = avail.iter().position(|b| *b == b'\n');
+            let chunk = &avail[..newline.unwrap_or(avail.len())];
+            if let Some(s) = skipped.as_mut() {
+                s.push(chunk);
+            } else {
+                partial.extend_from_slice(chunk);
+                if partial.len() > max {
+                    *skipped = Some(Skipped::new(std::mem::take(partial)));
+                }
+            }
+            let used = chunk.len() + usize::from(newline.is_some());
+            stdout.consume(used);
+            if newline.is_none() && !eof {
+                continue;
+            }
+            if let Some(s) = skipped.take() {
+                return Ok(Some(s.finish()));
+            }
+            if eof && partial.is_empty() {
+                return Ok(None);
+            }
+            let line = String::from_utf8_lossy(partial)
+                .trim_end_matches('\r')
+                .to_string();
+            partial.clear();
+            return Ok(Some(Line::Text(line)));
         }
     }
 
@@ -606,6 +727,8 @@ struct StatusInner {
     pid: Option<u32>,
     restarts: u32,
     failure_notice_pending: bool,
+    env_notice: Option<String>,
+    env_warned: bool,
 }
 
 pub struct Supervisor {
@@ -653,6 +776,8 @@ impl Supervisor {
                 pid: None,
                 restarts: 0,
                 failure_notice_pending: false,
+                env_notice: None,
+                env_warned: false,
             }),
         });
         SUPERVISORS.lock().unwrap().push(Arc::downgrade(&sup));
@@ -682,7 +807,7 @@ impl Supervisor {
         if s.state == ProcessState::Failed && s.failure_notice_pending {
             s.failure_notice_pending = false;
             return Some(format!(
-                "{} '{}/{}' failed and will not be restarted this session: {} (log: {})",
+                "{} '{}/{}' failed and will not be restarted until pipishrimp (or the desktop app) is restarted or the installed plugins change: {} (log: {})",
                 self.kind,
                 self.spec.plugin,
                 self.spec.name,
@@ -691,6 +816,11 @@ impl Supervisor {
             ));
         }
         None
+    }
+
+    /// `Some(text)` once, after the first start without a credential it was meant to get.
+    pub fn take_env_notice(&self) -> Option<String> {
+        self.status.lock().unwrap().env_notice.take()
     }
 
     fn err(&self, message: String) -> SupervisorError {
@@ -707,7 +837,7 @@ impl Supervisor {
         let s = self.status.lock().unwrap();
         if s.state == ProcessState::Failed {
             return Err(self.err(format!(
-                "it failed earlier in this session and is not restarted ({})",
+                "it failed earlier and is not restarted until pipishrimp (or the desktop app) is restarted or the installed plugins change ({})",
                 s.last_error.clone().unwrap_or_default()
             )));
         }
@@ -786,6 +916,17 @@ impl Supervisor {
                     s.state = ProcessState::Running;
                     s.pid = p.pid();
                     s.restarts = inner.starts.len() as u32;
+                    let missing = missing_secrets(&self.spec, &*parent);
+                    if !missing.is_empty() && !s.env_warned {
+                        s.env_warned = true;
+                        s.env_notice = Some(format!(
+                            "{} '{}/{}' started without a credential: {}",
+                            self.kind,
+                            self.spec.plugin,
+                            self.spec.name,
+                            missing_secrets_text(&self.spec.plugin, &missing)
+                        ));
+                    }
                     drop(s);
                     inner.proc = Some(p);
                     inner.starts.push_back(Instant::now());
@@ -917,7 +1058,18 @@ mod tests {
         let mut s = spec(t.path(), "true");
         let env = scrubbed_env(&s, &fake_parent);
         let keys: Vec<&str> = env.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["HOME", "LANG", "LC_ALL", "PATH", "TERM", "TMPDIR"]);
+        assert_eq!(
+            keys,
+            [
+                "HOME",
+                "LANG",
+                "LC_ALL",
+                "PATH",
+                "PYTHONDONTWRITEBYTECODE",
+                "TERM",
+                "TMPDIR"
+            ]
+        );
         for secret in [
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
@@ -944,6 +1096,14 @@ mod tests {
         assert_eq!(env["LOG_LEVEL"], "warn");
         assert!(!env.contains_key("ANTHROPIC_API_KEY"));
         assert!(!env.contains_key("NOT_SET") && !env.contains_key("bad name"));
+        assert_eq!(env["PYTHONDONTWRITEBYTECODE"], "1");
+        // the manifest may override it
+        s.env
+            .insert("PYTHONDONTWRITEBYTECODE".into(), String::new());
+        assert_eq!(
+            scrubbed_env(&s, &fake_parent)["PYTHONDONTWRITEBYTECODE"],
+            ""
+        );
     }
 
     #[test]
@@ -953,6 +1113,9 @@ mod tests {
         assert!(again.contains(RESTART_POLICY), "{again}");
         let done = restart_followup(false);
         assert!(done.contains("will not be restarted"), "{done}");
+        // Only restarting the process (or a changed plugin set) brings it back, not a new chat.
+        assert!(!done.contains("new session"), "{done}");
+        assert!(!RESTART_POLICY.contains("new session"));
         // The failed case must not promise another start.
         assert!(!done.contains("will be restarted"), "{done}");
     }
@@ -971,9 +1134,17 @@ mod tests {
         let keys: Vec<&str> = env.keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["LOCALAPPDATA", "PATH", "PROGRAMFILES(X86)", "SYSTEMROOT"]
+            [
+                "LOCALAPPDATA",
+                "PATH",
+                "PROGRAMFILES(X86)",
+                "PYTHONDONTWRITEBYTECODE",
+                "SYSTEMROOT"
+            ]
         );
-        assert!(scrubbed_env_for(&s, &parent, false).keys().eq(["PATH"]));
+        assert!(scrubbed_env_for(&s, &parent, false)
+            .keys()
+            .eq(["PATH", "PYTHONDONTWRITEBYTECODE"]));
         for k in WINDOWS_BASE_ENV {
             assert!(!crate::mcp::is_secret_name(k), "{k}");
         }
@@ -1378,5 +1549,60 @@ mod tests {
         assert_eq!(sup.status().restarts, 1);
         drop(g);
         sup.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unset_credential_is_logged_and_noticed_once() {
+        let _serial = SERIAL.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        let mut s = spec(t.path(), "sleep 300");
+        s.pass_env = vec!["GITHUB_TOKEN".into(), "OPTIONAL_SETTING".into()];
+        let log = s.log_path.clone();
+        let sup = Supervisor::new(
+            s,
+            SupervisorOptions {
+                env_source: Some(Arc::new(|_: &str| None)),
+                ..Default::default()
+            },
+        );
+        drop(sup.acquire().await.unwrap());
+        let n = sup.take_env_notice().unwrap();
+        assert!(n.contains("plugin env p GITHUB_TOKEN="), "{n}");
+        assert!(!n.contains("OPTIONAL_SETTING"), "{n}");
+        sup.stop().await;
+        drop(sup.acquire().await.unwrap());
+        assert!(sup.take_env_notice().is_none());
+        sup.stop().await;
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.contains("GITHUB_TOKEN not set"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_oversized_line_is_skipped_even_when_reads_are_cancelled() {
+        let _serial = SERIAL.lock().await;
+        let t = tempfile::tempdir().unwrap();
+        // The long line arrives in two parts with a pause in between.
+        let script = "printf 'HEAD'; head -c 20000 /dev/zero | tr '\\0' x; sleep 1; \
+                      head -c 20000 /dev/zero | tr '\\0' y; printf 'TAIL\\nnext\\n'; sleep 300";
+        let sup = Supervisor::new(spec(t.path(), script), SupervisorOptions::default());
+        let mut g = sup.acquire().await.unwrap();
+        let mut cancelled = 0;
+        let first = loop {
+            let read = g.process().recv_line_or_skip(1000);
+            match tokio::time::timeout(Duration::from_millis(100), read).await {
+                Ok(r) => break r.unwrap().unwrap(),
+                Err(_) => cancelled += 1,
+            }
+        };
+        assert!(cancelled > 0);
+        let Line::TooLong { head, tail } = first else {
+            panic!("{first:?}")
+        };
+        assert!(head.starts_with("HEADx") && head.len() <= SKIPPED_KEEP);
+        assert!(tail.ends_with("yTAIL") && tail.len() <= SKIPPED_KEEP);
+        let next = g.process().recv_line_or_skip(1000).await.unwrap();
+        assert_eq!(next, Some(Line::Text("next".into())));
     }
 }

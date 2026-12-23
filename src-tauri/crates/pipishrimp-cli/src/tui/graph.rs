@@ -12,7 +12,6 @@
 use pipishrimp_protocol::{AgentRole, AgentStatus};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
 
 use super::panel::{clip_line, role_color};
 use super::render::spinner;
@@ -51,7 +50,7 @@ fn dim() -> Style {
 }
 
 fn cw(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
+    super::width::width(s)
 }
 
 fn clean(s: &str) -> String {

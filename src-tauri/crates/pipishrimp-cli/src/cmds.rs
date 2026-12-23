@@ -8,7 +8,8 @@ use std::path::Path;
 
 use crate::onboarding::config::{self, Config};
 use crate::onboarding::providers;
-use crate::onboarding::secrets::{account_for, SecretStore};
+use crate::onboarding::resolve::{find_key, key_read_error, KeySource};
+use crate::onboarding::secrets::{account_for, is_no_keychain, SecretStore};
 use crate::onboarding::validate::{fetch_models, validate_key};
 
 const OK: &str = "\u{2713}";
@@ -88,7 +89,26 @@ pub fn config_show(
             format!(" ({how})")
         }
     );
-    let key = match store.get(&account_for(&id)) {
+    let saved = store.get(&account_for(&id));
+    let env_note = info
+        .and_then(|p| {
+            env(p.env_var).filter(|k| !k.is_empty()).map(|_| {
+                let var = p.env_var;
+                match &saved {
+                    _ if !p.needs_base_url() => format!("; ${var} is set and takes precedence"),
+                    Ok(Some(k)) if !k.is_empty() => {
+                        format!("; ${var} is set, but the saved key is used")
+                    }
+                    Ok(_) => format!("; ${var} is set and is used"),
+                    Err(e) if is_no_keychain(e) => format!("; ${var} is set and is used"),
+                    Err(_) => format!(
+                        "; ${var} is set, but is not used while the saved key cannot be read"
+                    ),
+                }
+            })
+        })
+        .unwrap_or_default();
+    let key = match saved {
         Ok(Some(_)) => match store.file_location(&account_for(&id)) {
             Some(p) => format!("stored in {} (no OS keychain available)", p.display()),
             None => "stored (OS keychain)".to_string(),
@@ -96,13 +116,6 @@ pub fn config_show(
         Ok(None) => "not stored".to_string(),
         Err(e) => format!("unknown ({e})"),
     };
-    let env_note = info
-        .and_then(|p| {
-            env(p.env_var)
-                .filter(|k| !k.is_empty())
-                .map(|_| format!("; ${} is set and takes precedence", p.env_var))
-        })
-        .unwrap_or_default();
     let _ = writeln!(out, "api key:     {key}{env_note}");
     crate::orchestrator::write_block(cfg.orchestrator.as_ref(), out);
     0
@@ -201,7 +214,12 @@ pub fn logout(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> i32 {
-    let (cfg, _) = load_cfg(cfg_path);
+    let (cfg, load_error) = load_cfg(cfg_path);
+    let load_error = load_error.map(|e| format!("cannot read {}: {e}", cfg_path.display()));
+    if let (None, Some(e)) = (provider, &load_error) {
+        let _ = writeln!(out, "error: {e}");
+        return 1;
+    }
     let Some(id) = provider
         .map(String::from)
         .or_else(|| cfg.as_ref().and_then(|c| c.provider.clone()))
@@ -235,6 +253,9 @@ pub fn logout(
         return 1;
     }
     let _ = writeln!(out, "{OK} removed the saved API key for {}", info.name);
+    if let Some(e) = &load_error {
+        let _ = writeln!(out, "the config entry could not be checked: {e}");
+    }
     if cfg.as_ref().and_then(|c| c.provider.as_deref()) == Some(info.id) {
         match config::save_to(
             cfg_path,
@@ -266,19 +287,16 @@ pub fn logout(
     0
 }
 
-/// API key for `info`: env var first, then the secret store. Err = readable reason
+/// API key for `info`, in the order of [`find_key`]. Err = readable reason
 /// (e.g. keychain timeout); Ok(None) = no key anywhere.
 fn lookup_key(
     info: &'static providers::ProviderInfo,
     env: EnvLookup,
     store: &dyn SecretStore,
 ) -> Result<Option<String>, String> {
-    if let Some(k) = env(info.env_var).filter(|k| !k.is_empty()) {
-        return Ok(Some(k));
-    }
-    match store.get(&account_for(info.id)) {
-        Ok(v) => Ok(v.filter(|k| !k.is_empty())),
-        Err(e) => Err(e.to_string().replace("<PROVIDER>_API_KEY", info.env_var)),
+    match find_key(info, env, store) {
+        Ok(v) => Ok(v.map(|(k, _)| k)),
+        Err(e) => Err(key_read_error(info, &e)),
     }
 }
 
@@ -526,7 +544,7 @@ fn doctor_tools(c: &mut Check<'_>) {
 
 fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
     use crate::plugin_cmds::{reserved_commands, CLI_VERSION};
-    use pipishrimp_plugins::{inspect_all, LoadOptions, PluginRegistry, ProblemKind};
+    use pipishrimp_plugins::{inspect_all, LoadOptions, PluginRegistry};
     let list = match inspect_all(paths, CLI_VERSION) {
         Ok(l) => l,
         Err(e) => {
@@ -540,29 +558,10 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
     };
     if list.is_empty() {
         c.skip("plugins", "none installed");
-        return;
+    } else {
+        doctor_installed_plugins(c, &list);
     }
-    let enabled = list.iter().filter(|s| s.enabled).count();
-    c.pass(
-        "plugins",
-        &format!("{} installed, {enabled} enabled", list.len()),
-    );
-    for s in &list {
-        let Some(p) = &s.problem else { continue };
-        let (label, fix) = match p.kind {
-            ProblemKind::Invalid => ("manifest invalid", "fix plugin.toml and reinstall with --force, or `pipishrimp plugin remove`"),
-            ProblemKind::Checksum => ("checksum mismatch", "files changed after install: reinstall with --force, or `pipishrimp plugin remove`"),
-            ProblemKind::Compat => ("not compatible", "upgrade pipishrimp or install a compatible plugin version"),
-            ProblemKind::Missing => ("package missing", "reinstall the plugin or `pipishrimp plugin remove`"),
-        };
-        c.fail(
-            label,
-            &format!("{} {}: {}", s.name, s.version, p.message),
-            fix,
-        );
-    }
-    doctor_mcp(c, &list);
-    doctor_providers(c, &list);
+    // Command files are loaded (and can be skipped) without any installed plugin.
     let mut o = LoadOptions::new(CLI_VERSION, reserved_commands());
     o.paths = Some(paths.clone());
     let reg = PluginRegistry::load(o);
@@ -576,13 +575,51 @@ fn doctor_plugins(c: &mut Check<'_>, paths: &pipishrimp_plugins::Paths) {
             ),
         );
     }
-    for w in reg.warnings().iter().filter(|w| w.contains("shadow")) {
+    // Plugins with a problem were reported above.
+    let reported: Vec<String> = list
+        .iter()
+        .filter(|s| s.problem.is_some())
+        .map(|s| format!("plugin {} {} skipped:", s.name, s.version))
+        .collect();
+    for w in reg.warnings() {
+        if reported.iter().any(|r| w.starts_with(r)) {
+            continue;
+        }
+        if w.contains("shadow") {
+            c.fail(
+                "reserved command",
+                w,
+                "the command was skipped; rename it (or ask the plugin's author to)",
+            );
+        } else {
+            c.warn("plugin warning", w, "fix or remove what it names");
+        }
+    }
+}
+
+fn doctor_installed_plugins(c: &mut Check<'_>, list: &[pipishrimp_plugins::PluginStatus]) {
+    use pipishrimp_plugins::ProblemKind;
+    let enabled = list.iter().filter(|s| s.enabled).count();
+    c.pass(
+        "plugins",
+        &format!("{} installed, {enabled} enabled", list.len()),
+    );
+    for s in list {
+        let Some(p) = &s.problem else { continue };
+        let (label, fix) = match p.kind {
+            ProblemKind::Invalid => ("manifest invalid", "fix plugin.toml and reinstall with --force, or `pipishrimp plugin remove`"),
+            ProblemKind::Checksum => ("checksum mismatch", "files changed after install: reinstall with --force, or `pipishrimp plugin remove`"),
+            ProblemKind::Compat => ("not compatible", "upgrade pipishrimp or install a compatible plugin version"),
+            ProblemKind::Missing => ("package missing", "reinstall the plugin or `pipishrimp plugin remove`"),
+        };
         c.fail(
-            "reserved command",
-            w,
-            "the plugin's command was skipped; ask the author to rename it",
+            label,
+            &format!("{} {}: {}", s.name, s.version, p.message),
+            fix,
         );
     }
+    doctor_mcp(c, list);
+    doctor_providers(c, list);
 }
 
 /// Signature policy, trusted keys and installed registry plugins without a verified signature.
@@ -847,42 +884,73 @@ pub async fn doctor(
         }
     }
 
-    // 2+3. api key. An env var wins and the keychain is never read then (a read can
-    // pop a macOS prompt); with no provider there is nothing to look up.
+    // 2+3. api key. Where an env var wins, the keychain is never read (a read can pop a macOS
+    // prompt); with no provider there is nothing to look up.
     let env_key = info.and_then(|p| env(p.env_var)).filter(|k| !k.is_empty());
-    let mut key = env_key.clone();
+    let mut key = None;
     if let Some(p) = info {
-        if env_key.is_some() {
+        let from_env = format!("from ${}", p.env_var);
+        if env_key.is_some() && !p.needs_base_url() {
+            key = env_key;
             c.skip(
                 "keychain access",
                 "not needed, the key comes from the environment",
             );
-            c.pass("api key", &format!("from ${}", p.env_var));
+            c.pass("api key", &from_env);
         } else {
-            match store.get(&account_for(p.id)) {
-                Ok(v) => {
-                    c.pass("keychain access", "readable");
-                    key = v.filter(|k| !k.is_empty());
+            let none_fix = format!("run `pipishrimp login` or export {}", p.env_var);
+            match find_key(p, env, store) {
+                Ok(Some((k, KeySource::Env))) => {
+                    key = Some(k);
+                    c.skip("keychain access", "no saved key");
+                    c.pass("api key", &from_env);
+                }
+                Ok(Some((k, KeySource::Store))) => {
+                    key = Some(k);
+                    match store.file_location(&account_for(p.id)) {
+                        // The keychain may have failed: do not call it readable.
+                        Some(f) => {
+                            c.skip("keychain access", "not used, the key is in secrets.toml");
+                            c.pass(
+                                "api key",
+                                &format!("saved in {} (no OS keychain available)", f.display()),
+                            );
+                        }
+                        None => {
+                            c.pass("keychain access", "readable");
+                            c.pass("api key", "saved in the OS keychain");
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let saved = store.get(&account_for(p.id));
+                    if saved.is_err_and(|e| is_no_keychain(&e)) {
+                        c.skip(
+                            "keychain access",
+                            "no OS keychain; keys are kept in secrets.toml",
+                        );
+                        c.fail("api key", "none found", "run `pipishrimp login`");
+                    } else {
+                        c.pass("keychain access", "readable");
+                        c.fail("api key", "none found", &none_fix);
+                    }
                 }
                 Err(e) => {
-                    let e = e.to_string().replace("<PROVIDER>_API_KEY", p.env_var);
-                    c.fail("keychain access", &e, "unlock the OS keychain / allow access, or set the provider's API key env var instead");
+                    let e = key_read_error(p, &e);
+                    let fix = if p.needs_base_url() {
+                        "unlock the OS keychain / allow access, or run `pipishrimp login`"
+                    } else {
+                        "unlock the OS keychain / allow access, or set the provider's API key env var instead"
+                    };
+                    c.fail("keychain access", &e, fix);
+                    // The variable does not reach a custom endpoint now.
+                    let key_fix = if p.needs_base_url() {
+                        "run `pipishrimp login`"
+                    } else {
+                        &none_fix
+                    };
+                    c.fail("api key", "could not be read", key_fix);
                 }
-            }
-            if key.is_some() {
-                match store.file_location(&account_for(p.id)) {
-                    Some(f) => c.pass(
-                        "api key",
-                        &format!("saved in {} (no OS keychain available)", f.display()),
-                    ),
-                    None => c.pass("api key", "saved in the OS keychain"),
-                }
-            } else {
-                c.fail(
-                    "api key",
-                    "none found",
-                    &format!("run `pipishrimp login` or export {}", p.env_var),
-                );
             }
         }
     } else {
@@ -991,19 +1059,24 @@ pub async fn doctor(
 
 /// `pipishrimp pricing status`: which price table the cost estimates use.
 pub fn pricing_status<W: Write>(w: &mut W, path: &Path) -> i32 {
-    use pipishrimp_engine::pricing::{bundled_snapshot, PricingTable};
+    use pipishrimp_engine::pricing::{bundled_is_newer, effective_pricing_table, PricingTable};
     let saved = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<PricingTable>(&text).ok())
         .filter(|table| !table.models.is_empty());
-    let (what, from, table) = match saved {
-        Some(t) => ("saved table", path.display().to_string(), t),
-        None => (
+    let (what, from) = match &saved {
+        Some(t) if bundled_is_newer(t) => (
             "bundled snapshot",
-            "built into this version".to_string(),
-            bundled_snapshot(),
+            format!(
+                "built into this version, newer than the saved table of {} at {}",
+                t.meta.updated_at,
+                path.display()
+            ),
         ),
+        Some(_) => ("saved table", path.display().to_string()),
+        None => ("bundled snapshot", "built into this version".to_string()),
     };
+    let table = effective_pricing_table(path);
     let _ = writeln!(w, "price table: {what} ({from})");
     let _ = writeln!(
         w,
@@ -1061,6 +1134,23 @@ mod tests {
     use crate::onboarding::secrets::MemorySecretStore;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn pricing_status_says_when_the_built_in_table_is_newer() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("model_pricing.json");
+        let mut t = pipishrimp_engine::pricing::bundled_snapshot();
+        t.meta.updated_at = "2000-01-01 00:00:00+0000".into();
+        pipishrimp_engine::pricing::save_pricing_table_to(&path, &t).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(pricing_status(&mut out, &path), 0);
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("newer than the saved table of 2000-01-01"),
+            "{out}"
+        );
+        assert!(out.contains("pricing update"), "{out}");
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -1261,6 +1351,98 @@ mod tests {
         let mut out = Vec::new();
         config_show(&p, &no_env, &MemorySecretStore::default(), &mut out);
         assert!(String::from_utf8(out).unwrap().contains("not stored"));
+    }
+
+    #[tokio::test]
+    async fn a_custom_endpoint_is_sent_the_saved_key_not_the_env_key() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer sk-proxy",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data":[{"id":"m1"}]})),
+            )
+            .mount(&s)
+            .await;
+        let (d, p) = setup("openai-compatible", Some(&format!("{}/v1", s.uri())));
+        let store = MemorySecretStore::default();
+        store
+            .set(&account_for("openai-compatible"), "sk-proxy")
+            .unwrap();
+        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "sk-official".to_string());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        models(&p, &env, &store, None, &mut out, &mut err).await;
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        let mut out = Vec::new();
+        let code = doctor(&p, &env, &store, &d.path().join("data"), &mut out).await;
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+        let mut out = Vec::new();
+        config_show(&p, &env, &store, &mut out);
+        let t = String::from_utf8(out).unwrap();
+        assert!(t.contains("the saved key is used"), "{t}");
+        assert!(!t.contains("takes precedence"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn doctor_does_not_call_a_failing_keychain_readable() {
+        use crate::onboarding::secrets::{FallbackStore, FileSecretStore};
+        struct Denied;
+        impl SecretStore for Denied {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                anyhow::bail!("OS keychain unavailable: denied")
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                anyhow::bail!("denied")
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                anyhow::bail!("denied")
+            }
+        }
+        let (d, p) = setup("openai", Some("http://127.0.0.1:1/v1"));
+        let store = FallbackStore {
+            primary: Box::new(Denied),
+            fallback: Box::new(FileSecretStore {
+                path: d.path().join("secrets.toml"),
+            }),
+        };
+        let mut out = Vec::new();
+        doctor(&p, &no_env, &store, &d.path().join("data"), &mut out).await;
+        let t = String::from_utf8(out).unwrap();
+        assert!(t.contains("denied") && !t.contains("readable"), "{t}");
+        store.set(&account_for("openai"), "sk-HIDDEN").unwrap();
+        let mut out = Vec::new();
+        doctor(&p, &no_env, &store, &d.path().join("data"), &mut out).await;
+        let t = String::from_utf8(out).unwrap();
+        assert!(t.contains("the key is in secrets.toml"), "{t}");
+        assert!(!t.contains("readable") && !t.contains("HIDDEN"), "{t}");
+    }
+
+    #[tokio::test]
+    async fn doctor_on_a_host_without_a_keychain_finds_no_key() {
+        struct NoService;
+        impl SecretStore for NoService {
+            fn get(&self, _: &str) -> anyhow::Result<Option<String>> {
+                Err(crate::onboarding::secrets::NoKeychain("no secret service".into()).into())
+            }
+            fn set(&self, _: &str, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete(&self, _: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let (d, p) = setup("openai", Some("http://127.0.0.1:1/v1"));
+        let mut out = Vec::new();
+        doctor(&p, &no_env, &NoService, &d.path().join("data"), &mut out).await;
+        let t = String::from_utf8(out).unwrap();
+        assert!(
+            t.contains("no OS keychain") && t.contains("none found"),
+            "{t}"
+        );
+        assert!(!t.contains("readable"), "{t}");
     }
 
     #[test]
@@ -1469,6 +1651,58 @@ mod tests {
                 &mut out
             ),
             2
+        );
+    }
+
+    #[test]
+    fn logout_with_an_unreadable_config_says_so() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config.toml");
+        std::fs::write(&p, "provider = [broken\n").unwrap();
+        let store = MemorySecretStore::default();
+        store.set(&account_for("openai"), "sk-x").unwrap();
+        let mut out = Vec::new();
+        let code = logout(&store, &p, None, true, &mut std::io::empty(), &mut out);
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1);
+        assert!(s.contains("cannot read"), "{s}");
+        assert!(store.get(&account_for("openai")).unwrap().is_some());
+
+        let mut out = Vec::new();
+        let code = logout(
+            &store,
+            &p,
+            Some("openai"),
+            true,
+            &mut std::io::empty(),
+            &mut out,
+        );
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0);
+        assert!(s.contains("could not be checked"), "{s}");
+        assert_eq!(store.get(&account_for("openai")).unwrap(), None);
+    }
+
+    #[test]
+    fn doctor_lists_skipped_command_files_without_any_plugin() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = pipishrimp_plugins::Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        };
+        std::fs::create_dir_all(paths.config_dir.join("commands")).unwrap();
+        std::fs::write(paths.config_dir.join("commands/Review.md"), "x").unwrap();
+        let mut out = Vec::new();
+        let mut c = Check {
+            out: &mut out,
+            failed: false,
+        };
+        doctor_plugins(&mut c, &paths);
+        assert!(!c.failed);
+        let s = String::from_utf8(out).unwrap();
+        assert!(
+            s.contains("none installed") && s.contains("Review.md"),
+            "{s}"
         );
     }
 

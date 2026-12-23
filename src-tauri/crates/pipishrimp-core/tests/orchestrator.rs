@@ -872,6 +872,46 @@ async fn orchestrator_tools_only_exist_when_the_turn_enables_them() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn results_of_workers_outlive_switching_the_mode_off() {
+    let r = rig(script(vec![
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"explore","task":"GATE find x"}),
+        )]),
+        text("spawned"),
+    ]))
+    .await;
+    let mut c = cfg();
+    c.auto_continue = true;
+    let mut rx = r.send("go", opts(c)).await;
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    // `/orchestrate off`, then the worker finishes: no turn starts by itself.
+    r.rt.stop_auto_continue();
+    r.open_gate();
+    finished(&mut rx, &r.session, 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.orch_requests().len(), 2);
+    let mut rx = r.send("next", TurnOptions::default()).await;
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    let requests = r.llm.requests.lock().unwrap();
+    let last = requests
+        .iter()
+        .rev()
+        .flat_map(|q| q.messages.iter().rev())
+        .find(|m| m.role == Role::User)
+        .unwrap();
+    assert!(
+        last.content.contains("<agent-result id=\"a1\""),
+        "{}",
+        last.content
+    );
+    assert!(last.content.ends_with("next"), "{}", last.content);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_agents_all_some_timeout_and_cancel() {
     let spawns = vec![
         spawn("s1", "explore", "quick"),
@@ -1038,6 +1078,21 @@ async fn cancelling_a_running_orchestrator_turn_cancels_its_workers() {
         None => finished(&mut rx, &r.session, 1).await[0].1,
     };
     assert_eq!(status, AgentStatus::Cancelled);
+    // The stop is noted for the orchestrator's next request, not in the worker's session.
+    wait_idle(&r.rt, &r.session).await;
+    let stopped = |stored: &[ChatMessage]| {
+        stored
+            .iter()
+            .filter(|m| m.content == pipishrimp_core::compaction::STOPPED_NOTE)
+            .count()
+    };
+    assert_eq!(
+        stopped(&r.store.load_messages(&r.session).await.unwrap()),
+        1
+    );
+    let worker = r.rt.agents(&r.session)[0].session_id.clone();
+    wait_idle(&r.rt, &worker).await;
+    assert_eq!(stopped(&r.store.load_messages(&worker).await.unwrap()), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2290,32 +2345,124 @@ async fn an_external_profile_runs_the_agent_in_a_worktree_and_reports_where_the_
     assert_eq!(agents[0].profile.as_deref(), Some("helper"));
 }
 
+struct CompactGateLlm {
+    inner: Arc<Router>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for CompactGateLlm {
+    async fn stream_chat(&self, request: ChatRequest) -> anyhow::Result<LlmStream> {
+        let is_compact = request
+            .messages
+            .first()
+            .is_some_and(|m| m.content.starts_with("Summarise the conversation below"));
+        if is_compact {
+            self.entered.notify_one();
+            self.release.notified().await;
+            return Ok(stream::iter(vec![Ok(LlmChunk::Text("SUMMARY".into()))]).boxed());
+        }
+        self.inner.stream_chat(request).await
+    }
+}
+
+/// An orchestrator session whose turn has ended, with one worker still running and a
+/// compaction waiting on the model. `conn`: the session belongs to that plugin connection.
+#[allow(clippy::type_complexity)]
+async fn compacting_beside_a_worker(
+    conn: Option<u64>,
+) -> (
+    SessionRuntime,
+    Arc<CompactGateLlm>,
+    String,
+    broadcast::Receiver<pipishrimp_protocol::EventEnvelope>,
+    tokio::task::JoinHandle<()>,
+) {
+    let router = Arc::new(Router {
+        orch: script(vec![
+            tools(&[(
+                "s1",
+                "spawn_agent",
+                json!({"role":"explore","task":"GATE find x"}),
+            )]),
+            text("spawned"),
+        ]),
+        worker: Box::new(default_worker),
+        requests: Mutex::new(vec![]),
+        gate: Arc::new(Semaphore::new(0)),
+        active: Arc::new(AtomicUsize::new(0)),
+        max_active: Arc::new(AtomicUsize::new(0)),
+    });
+    let llm = Arc::new(CompactGateLlm {
+        inner: router,
+        entered: Default::default(),
+        release: Default::default(),
+    });
+    let rt = SessionRuntime::new(
+        RuntimeDeps {
+            llm: llm.clone(),
+            tools: Arc::new(mock_tools()),
+            store: Arc::new(MemoryStore::new()),
+            permissions: Arc::new(PolicyGate),
+        },
+        RuntimeConfig::default(),
+    );
+    let params = pipishrimp_protocol::SessionCreateParams {
+        title: Some("orch".into()),
+        project_folder: None,
+        model: Some("orch-m".into()),
+    };
+    let meta = match conn {
+        Some(c) => rt.create_session_for_plugin(params, "p", c, 10).await,
+        None => rt.create_session(params).await,
+    };
+    let sid = meta.unwrap().id;
+    let mut rx = rt.subscribe();
+    rt.send_turn(&sid, &"x".repeat(4000), opts(cfg()))
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &sid).await;
+    wait_idle(&rt, &sid).await;
+    let (rt2, sid2) = (rt.clone(), sid.clone());
+    let task = tokio::spawn(async move {
+        let _ = rt2.compact_session(&sid2, None).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), llm.entered.notified())
+        .await
+        .expect("compaction never reached the model");
+    (rt, llm, sid, rx, task)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_compaction_leaves_the_workers_running() {
+    for turn_id in [None, Some("")] {
+        let (rt, llm, sid, mut rx, task) = compacting_beside_a_worker(None).await;
+        assert!(rt.cancel_turn(&sid, turn_id));
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("compaction not stopped")
+            .unwrap();
+        // A compaction's cancel that arrives after it ended matches nothing.
+        assert!(!rt.cancel_turn(&sid, Some("")));
+        llm.inner.gate.add_permits(1000);
+        assert_eq!(finished(&mut rx, &sid, 1).await[0].1, AgentStatus::Done);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disconnect_during_a_compaction_cancels_the_workers() {
+    let (rt, _llm, sid, mut rx, task) = compacting_beside_a_worker(Some(7)).await;
+    rt.detach_connection(7);
+    assert_eq!(
+        finished(&mut rx, &sid, 1).await[0].1,
+        AgentStatus::Cancelled
+    );
+    task.await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn worker_finished_during_compact_triggers_auto_continue() {
-    use tokio::sync::Notify;
-
-    struct CompactGateLlm {
-        inner: Arc<Router>,
-        entered: Notify,
-        release: Notify,
-    }
-
-    #[async_trait::async_trait]
-    impl LlmClient for CompactGateLlm {
-        async fn stream_chat(&self, request: ChatRequest) -> anyhow::Result<LlmStream> {
-            let is_compact = request
-                .messages
-                .first()
-                .is_some_and(|m| m.content.starts_with("Summarise the conversation below"));
-            if is_compact {
-                self.entered.notify_one();
-                self.release.notified().await;
-                return Ok(stream::iter(vec![Ok(LlmChunk::Text("SUMMARY".into()))]).boxed());
-            }
-            self.inner.stream_chat(request).await
-        }
-    }
-
     let router = Arc::new(Router {
         orch: script(vec![
             tools(&[(
@@ -2334,8 +2481,8 @@ async fn worker_finished_during_compact_triggers_auto_continue() {
     });
     let llm = Arc::new(CompactGateLlm {
         inner: router.clone(),
-        entered: Notify::new(),
-        release: Notify::new(),
+        entered: Default::default(),
+        release: Default::default(),
     });
     let store = Arc::new(MemoryStore::new());
     let rt = SessionRuntime::new(
@@ -2488,8 +2635,8 @@ async fn worker_finished_during_undo_triggers_auto_continue() {
     let store = Arc::new(PauseAppendStore {
         inner: MemoryStore::new(),
         pause_append: AtomicBool::new(false),
-        entered: Notify::new(),
-        release: Notify::new(),
+        entered: Default::default(),
+        release: Default::default(),
     });
     let rt = SessionRuntime::new(
         RuntimeDeps {
@@ -2819,5 +2966,133 @@ async fn an_agent_chosen_as_a_role_model_runs_that_agent_with_its_model() {
     assert_eq!(
         std::fs::read_to_string(repo.path().join("state.txt")).unwrap(),
         "broken\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acceptance_waits_for_workers_and_checks_after_their_results() {
+    use pipishrimp_core::completion::{AcceptanceCommand, CompletionContract};
+    use pipishrimp_protocol::CompletionState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = rig(script(vec![
+        tools(&[(
+            "s1",
+            "spawn_agent",
+            json!({"role":"code","task":"GATE job"}),
+        )]),
+        text("spawned, ending my turn"),
+    ]))
+    .await;
+    r.session =
+        r.rt.create_session(pipishrimp_protocol::SessionCreateParams {
+            title: Some("accept".into()),
+            project_folder: Some(dir.path().to_string_lossy().into_owned()),
+            model: Some("orch-m".into()),
+        })
+        .await
+        .unwrap()
+        .id;
+    let mut o = opts(cfg());
+    o.completion = Some(CompletionContract {
+        require_non_empty: true,
+        require_delivery_report: false,
+        acceptance_commands: vec![AcceptanceCommand::new("test -f done.txt")],
+        max_repair_turns: 0,
+    });
+    let mut rx = r.send("go", o).await;
+    for _ in 0..500 {
+        if r.orch_requests().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Room for a check that does not wait for the worker.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(dir.path().join("done.txt"), "x").unwrap();
+    r.open_gate();
+    let ev = collect_turn(&mut rx, &r.session).await;
+    let states: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::CompletionUpdate { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![CompletionState::Verifying, CompletionState::Accepted]
+    );
+    let k = kinds(&ev);
+    let done = ev
+        .iter()
+        .position(|e| matches!(e.event, Event::AgentFinished { .. }))
+        .expect("the worker finished inside the turn");
+    let check = k.iter().position(|k| *k == "completion");
+    assert!(check.is_none_or(|c| done < c), "{k:?}");
+    let requests = r.orch_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2]
+        .messages
+        .iter()
+        .any(|m| m.content.contains("report: GATE job")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_or_refused_worker_reply_is_marked_in_its_report() {
+    let worker: PlanFn = Box::new(|r| {
+        let task = first_user(r);
+        let said = |t: &str| LlmChunk::Text(t.into());
+        let told = r
+            .messages
+            .last()
+            .is_some_and(|m| m.content.contains("smaller parts"));
+        let chunks = if task.contains("HALF") {
+            vec![said("half a report"), LlmChunk::Stop(StopReason::Cut)]
+        } else if task.contains("REFUSED") {
+            vec![LlmChunk::Stop(StopReason::Blocked)]
+        } else if task.contains("RECOVER") && !told {
+            vec![
+                said("Now writing the file."),
+                LlmChunk::Stop(StopReason::CutToolCall),
+            ]
+        } else if task.contains("THENCALL") && !last_is_tool(r) {
+            vec![
+                LlmChunk::ToolCall(call("c1", "read_file", r#"{"path":"a"}"#)),
+                LlmChunk::Stop(StopReason::Cut),
+            ]
+        } else {
+            vec![said("the answer")]
+        };
+        Plan {
+            chunks,
+            ..Default::default()
+        }
+    });
+    let spawns = vec![
+        spawn("s1", "explore", "HALF"),
+        spawn("s2", "explore", "REFUSED"),
+        spawn("s3", "explore", "RECOVER"),
+        spawn("s4", "explore", "THENCALL"),
+    ];
+    let orch = script(vec![spawn_plan(&spawns), text("ok")]);
+    let r = rig_full(orch, worker, fast_config(), None).await;
+    let mut rx = r.send("go", opts(cfg())).await;
+    let mut done = finished(&mut rx, &r.session, 4).await;
+    done.sort_by(|a, b| a.0.cmp(&b.0));
+    let reports: Vec<&str> = done.iter().map(|d| d.2.as_str()).collect();
+    let note = |why: &str| format!("[pipishrimp: {why}]\n");
+    assert_eq!(
+        reports,
+        [
+            format!("{}half a report", note(REPLY_CUT_STATUS)),
+            format!(
+                "{}(the worker finished without a final message)",
+                note(REPLY_BLOCKED_STATUS)
+            ),
+            "the answer".to_string(),
+            "the answer".to_string(),
+        ]
     );
 }

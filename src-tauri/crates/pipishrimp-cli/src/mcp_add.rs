@@ -147,6 +147,28 @@ fn relative_file_args<'a>(command: &'a [String], cwd: &Path) -> Vec<&'a str> {
         .collect()
 }
 
+/// `--pass-env` credentials that have no value here: not exported, not given with `-e`, not
+/// stored with `plugin env`.
+fn unset_secrets<'a>(
+    a: &'a McpAdd,
+    stored: &std::collections::BTreeMap<String, String>,
+    is_set: &dyn Fn(&str) -> bool,
+) -> Vec<&'a str> {
+    a.pass_env
+        .iter()
+        .map(String::as_str)
+        .filter(|k| {
+            pipishrimp_plugins::mcp::is_secret_name(k)
+                && !is_set(k)
+                && !stored.contains_key(*k)
+                && !a
+                    .env
+                    .iter()
+                    .any(|e| e.split_once('=').is_some_and(|(n, _)| n == *k))
+        })
+        .collect()
+}
+
 /// Generate the package and install it (replacing an earlier `mcp add` of the same name).
 pub fn add(a: &McpAdd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let paths = match crate::plugin_cmds::paths_or_err(err) {
@@ -228,6 +250,17 @@ pub fn add(a: &McpAdd, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 cwd.join(f).display()
             );
         }
+        let stored = pipishrimp_plugins::state::load_state(&paths)
+            .ok()
+            .and_then(|s| s.plugins.get(&a.name).map(|p| p.env.clone()))
+            .unwrap_or_default();
+        for k in unset_secrets(a, &stored, &|k| std::env::var_os(k).is_some()) {
+            let _ = writeln!(
+                out,
+                "warning: {k} is not set, so the server starts without it. Export it, or store it with `pipishrimp plugin env {} {k}=...` (needed for the desktop app, which does not read your shell profile)",
+                a.name
+            );
+        }
         if !a.env.is_empty() {
             let _ = writeln!(
                 out,
@@ -295,6 +328,17 @@ mod tests {
         assert_eq!(relative_file_args(&a.command, d.path()), ["srv.py"]);
         let a = add_of(&["srv.py"]);
         assert!(relative_file_args(&a.command, d.path()).is_empty());
+    }
+
+    #[test]
+    fn unset_credentials_are_named() {
+        let mut a = add_of(&["npx"]);
+        a.pass_env = vec!["GITHUB_TOKEN".into(), "OPTIONAL_SETTING".into()];
+        let mut stored = std::collections::BTreeMap::new();
+        assert_eq!(unset_secrets(&a, &stored, &|_| false), ["GITHUB_TOKEN"]);
+        assert!(unset_secrets(&a, &stored, &|_| true).is_empty());
+        stored.insert("GITHUB_TOKEN".to_string(), "x".to_string());
+        assert!(unset_secrets(&a, &stored, &|_| false).is_empty());
     }
 
     #[test]

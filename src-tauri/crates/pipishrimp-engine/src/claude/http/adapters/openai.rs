@@ -3,7 +3,10 @@ use crate::claude::provider::{ApiFormat, ProviderId, ResolvedProviderConfig};
 use crate::utils::{AppError, AppResult};
 
 use super::super::{request_builder, stream::split_think_content};
-use super::{detect_artifacts, ProviderAdapter, StreamContext, StreamEvent};
+use super::{
+    default_empty_tool_arguments, detect_artifacts, is_output_limit, output_limit_error,
+    ProviderAdapter, StreamContext, StreamEvent, OFFERED_TOOLS,
+};
 
 /// Most tool calls accepted in one streamed answer (a provider's `index` above this is ignored).
 const MAX_STREAMED_TOOL_CALLS: usize = 256;
@@ -63,11 +66,59 @@ impl OpenAIAdapter {
     }
 }
 
-fn contains_xml_tool_call_text(content: &str) -> bool {
-    let lower = content.to_ascii_lowercase();
-    lower.contains("<tool_calls>")
-        || lower.contains("<invoke name=")
-        || lower.contains("<parameter name=")
+/// `<invoke name="X">` outside code, X being an offered tool. XML in an ordinary answer
+/// (`<parameter name=` in TestNG, the tags quoted as code) is not a call.
+fn contains_xml_tool_call_text(content: &str, offered: Option<&[String]>) -> bool {
+    let prose = strip_code(content).to_ascii_lowercase();
+    prose.split("<invoke name=").skip(1).any(|rest| {
+        let name = rest
+            .trim_start_matches(['"', '\''])
+            .split(['"', '\'', '>', '/', ' ', '\n'])
+            .next()
+            .unwrap_or_default();
+        !name.is_empty()
+            && offered.is_none_or(|tools| tools.iter().any(|t| t.eq_ignore_ascii_case(name)))
+    })
+}
+
+/// `content` without its fenced blocks and inline code.
+fn strip_code(content: &str) -> String {
+    let mut out = String::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        let mark = trimmed.chars().next().unwrap_or(' ');
+        let run = trimmed.chars().take_while(|c| *c == mark).count();
+        let is_fence = matches!(mark, '`' | '~') && run >= 3;
+        match fence {
+            Some((open, len)) => {
+                if is_fence && mark == open && run >= len {
+                    fence = None;
+                }
+            }
+            // "```x``` text" on one line is inline code, not a fence.
+            None if is_fence && !(mark == '`' && trimmed[run..].contains('`')) => {
+                fence = Some((mark, run));
+            }
+            None => push_without_inline_code(&mut out, line),
+        }
+    }
+    out
+}
+
+fn push_without_inline_code(out: &mut String, line: &str) {
+    let mut rest = line;
+    while let Some(start) = rest.find('`') {
+        let ticks = rest[start..].len() - rest[start..].trim_start_matches('`').len();
+        let after = &rest[start + ticks..];
+        out.push_str(&rest[..start]);
+        rest = match after.find(&rest[start..start + ticks]) {
+            Some(end) => &after[end + ticks..],
+            None => after,
+        };
+    }
+    out.push_str(rest);
+    out.push('\n');
 }
 
 fn validate_structured_tool_call_content(
@@ -75,13 +126,21 @@ fn validate_structured_tool_call_content(
     tool_calls: &[ToolCall],
     no_tools: bool,
 ) -> AppResult<()> {
-    if !no_tools && tool_calls.is_empty() && contains_xml_tool_call_text(content) {
+    let offered = OFFERED_TOOLS.try_with(Clone::clone).ok();
+    if !no_tools
+        && tool_calls.is_empty()
+        && contains_xml_tool_call_text(content, offered.as_deref())
+    {
         return Err(AppError::ProcessError(
             "malformed_tool_call: Assistant emitted text-form tool calls instead of structured tool_calls.".to_string(),
         ));
     }
 
     Ok(())
+}
+
+fn extra_content_of(call: &serde_json::Value) -> Option<serde_json::Value> {
+    call.get("extra_content").filter(|v| !v.is_null()).cloned()
 }
 
 impl ProviderAdapter for OpenAIAdapter {
@@ -183,6 +242,7 @@ impl ProviderAdapter for OpenAIAdapter {
                                     .and_then(|value| value.as_str())
                                     .unwrap_or("{}")
                                     .to_string(),
+                                extra_content: extra_content_of(call),
                             });
                         }
                     }
@@ -252,14 +312,16 @@ impl ProviderAdapter for OpenAIAdapter {
                     // Provider-native reasoning fields (e.g. DeepSeek reasoning_content)
                     // must be processed before visible content so reasoning events
                     // are not reordered behind token chunks in the same delta.
-                    if let Some(thinking) = delta
-                        .get("thinking")
-                        .and_then(|value| value.as_str())
-                        .or_else(|| {
-                            delta
-                                .get("reasoning_content")
-                                .and_then(|value| value.as_str())
-                        })
+                    // OpenRouter and Groq call the field `reasoning`.
+                    let field = |name: &str| {
+                        delta
+                            .get(name)
+                            .and_then(|value| value.as_str())
+                            .filter(|value| !value.is_empty())
+                    };
+                    if let Some(thinking) = field("thinking")
+                        .or_else(|| field("reasoning_content"))
+                        .or_else(|| field("reasoning"))
                     {
                         ctx.reasoning.push_str(thinking);
                         ctx.emit_reasoning(thinking);
@@ -267,8 +329,9 @@ impl ProviderAdapter for OpenAIAdapter {
                     }
 
                     if let Some(text) = delta.get("content").and_then(|value| value.as_str()) {
+                        let answered = !ctx.content.trim().is_empty();
                         for (segment, is_reasoning) in
-                            split_think_content(text, &mut ctx.in_think_tag)
+                            split_think_content(text, &mut ctx.in_think_tag, answered)
                         {
                             if segment.is_empty() {
                                 continue;
@@ -304,6 +367,8 @@ impl ProviderAdapter for OpenAIAdapter {
                                 .unwrap_or("")
                                 .to_string();
 
+                            let extra = extra_content_of(tool_call);
+
                             // The index is the provider's number: a huge one would make the loop below push
                             // billions of placeholders. No real answer has this many calls.
                             if index.is_some_and(|i| i >= MAX_STREAMED_TOOL_CALLS) {
@@ -329,6 +394,7 @@ impl ProviderAdapter for OpenAIAdapter {
                                         tool_call_id: String::new(),
                                         name: String::new(),
                                         arguments: String::new(),
+                                        extra_content: None,
                                     });
                                 }
 
@@ -340,6 +406,9 @@ impl ProviderAdapter for OpenAIAdapter {
                                     entry.name = name.clone();
                                 }
                                 entry.arguments.push_str(&args);
+                                if extra.is_some() {
+                                    entry.extra_content = extra;
+                                }
                                 continue;
                             }
 
@@ -349,6 +418,9 @@ impl ProviderAdapter for OpenAIAdapter {
                                         last.name = name.clone();
                                     }
                                     last.arguments.push_str(&args);
+                                    if extra.is_some() {
+                                        last.extra_content = extra;
+                                    }
                                     continue;
                                 }
                             }
@@ -357,6 +429,7 @@ impl ProviderAdapter for OpenAIAdapter {
                                 tool_call_id: id,
                                 name,
                                 arguments: args,
+                                extra_content: extra,
                             });
                         }
                     }
@@ -373,6 +446,9 @@ impl ProviderAdapter for OpenAIAdapter {
                         || finish_reason == "tool_use")
                         && ctx.has_unfinalized_tool_calls()
                     {
+                        // Some gateways send "" for a tool without parameters. Only here: after
+                        // `length` or a dropped stream, blank means the call was cut off.
+                        default_empty_tool_arguments(ctx);
                         events.extend(ctx.emit_pending_tool_calls()?);
                     }
                     // Emit Done so callers observe finish. stream_response keeps consuming
@@ -395,6 +471,9 @@ impl ProviderAdapter for OpenAIAdapter {
         if ctx.has_unfinalized_tool_calls() {
             // `ctx` is dropped with this error. Send the latest provider usage first.
             ctx.emit_usage_on_failure();
+            if is_output_limit(ctx.finish_reason.as_deref()) {
+                return Err(output_limit_error());
+            }
             return Err(AppError::ProcessError(
                 "malformed_tool_call: Stream ended before tool_calls were finalized by finish_reason.".to_string(),
             ));

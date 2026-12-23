@@ -37,6 +37,7 @@ fn formats_tool_calls_for_openai_and_anthropic() {
             tool_call_id: "tool-1".to_string(),
             name: "read_file".to_string(),
             arguments: "{\"path\":\"/tmp/a\"}".to_string(),
+            extra_content: None,
         }]),
         tool_call_id: None,
         reasoning: None,
@@ -187,6 +188,7 @@ fn preserves_assistant_reasoning_content_for_deepseek_tool_continuation() {
                 tool_call_id: "call_1".to_string(),
                 name: "execute_command".to_string(),
                 arguments: "{\"command\":\"ls -la\"}".to_string(),
+                extra_content: None,
             }]),
             tool_call_id: None,
             reasoning: Some("I should list the directory.".to_string()),
@@ -702,6 +704,7 @@ fn tool_round_with_screenshot() -> Vec<Message> {
         tool_call_id: id.to_string(),
         name: "browser_take_screenshot".to_string(),
         arguments: "{}".to_string(),
+        extra_content: None,
     };
     let result = |id: &str, images: bool| Message {
         tool_call_id: Some(id.to_string()),
@@ -800,4 +803,124 @@ fn mythos_takes_a_task_budget_like_fable() {
         assert!(supports_task_budget(m), "{m}");
     }
     assert!(!supports_task_budget("claude-mythos-6"));
+}
+
+fn config_for(base_url: &str, model: &str, hint: &str) -> ResolvedProviderConfig {
+    crate::claude::http::resolve_provider_config(
+        "test-key",
+        model,
+        Some(base_url),
+        Some(hint),
+        Some("openai"),
+        None,
+    )
+}
+
+#[test]
+fn openai_itself_takes_max_completion_tokens() {
+    let messages = [sample_message("user", "hi")];
+    let body = |base: &str, model: &str, hint: &str| {
+        build_openai_body(&config_for(base, model, hint), &messages, None, true, true)
+    };
+    for (base, hint) in [
+        ("https://api.openai.com/v1", "openai"),
+        ("https://api.openai.com/v1", "custom"),
+    ] {
+        let out = body(base, "gpt-6.2-sol", hint);
+        assert_eq!(out["max_completion_tokens"], 32_768, "{out}");
+        assert!(out.get("max_tokens").is_none(), "{out}");
+        // an older model keeps its own, lower limit
+        let out = body(base, "gpt-4o", hint);
+        assert!(out.get("max_tokens").is_none(), "{out}");
+        assert!(out.get("max_completion_tokens").is_none(), "{out}");
+    }
+    let out = body("https://proxy.example.com/v1", "gpt-6.2-sol", "custom");
+    assert_eq!(out["max_tokens"], 32_768, "{out}");
+}
+
+#[test]
+fn text_beside_a_tool_call_stays_in_the_history() {
+    let mut messages = tool_round_with_screenshot();
+    messages[1].content = "Let me look.".to_string();
+    assert_eq!(
+        format_messages_for_openai(&messages)[1]["content"],
+        "Let me look."
+    );
+    messages[1].content = " \n".to_string();
+    assert!(format_messages_for_openai(&messages)[1]["content"].is_null());
+    let anthropic = format_messages_for_anthropic(&messages);
+    assert_eq!(anthropic[1]["content"][0]["type"], "tool_use");
+}
+
+#[test]
+fn thought_signatures_go_back_to_gemini_only() {
+    let signed = serde_json::json!({ "google": { "thought_signature": "sig-1" } });
+    let gemini = config_for(
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "gemini-3.8-flash",
+        "gemini",
+    );
+    let calls = |config: &ResolvedProviderConfig, messages: &[Message]| {
+        let body = build_openai_body(config, messages, None, true, true);
+        body["messages"][2]["tool_calls"].clone()
+    };
+
+    let mut messages = tool_round_with_screenshot();
+    // none stored: the placeholder, on the first call of the step only
+    let out = calls(&gemini, &messages);
+    assert_eq!(
+        out[0]["extra_content"]["google"]["thought_signature"],
+        "skip_thought_signature_validator"
+    );
+    assert!(out[1].get("extra_content").is_none(), "{out}");
+
+    messages[1].tool_calls.as_mut().unwrap()[0].extra_content = Some(signed.clone());
+    assert_eq!(calls(&gemini, &messages)[0]["extra_content"], signed);
+    let other = config_for("https://api.deepseek.com", "deepseek-chat", "deepseek");
+    let out = calls(&other, &messages);
+    assert!(out[0].get("extra_content").is_none(), "{out}");
+}
+
+#[test]
+fn a_small_limit_model_behind_a_proxy_gets_no_output_limit() {
+    let messages = [sample_message("user", "hi")];
+    for model in ["gpt-4o", "openai/gpt-4o"] {
+        let config = config_for("https://proxy.example.com/v1", model, "custom");
+        let out = build_openai_body(&config, &messages, None, true, true);
+        assert!(out.get("max_tokens").is_none(), "{out}");
+        assert!(out.get("max_completion_tokens").is_none(), "{out}");
+    }
+}
+
+#[test]
+fn thinking_is_only_disabled_for_deepseek_like_requests() {
+    let messages = [sample_message("user", "hi")];
+    let disabled = |base: &str, model: &str| {
+        let config = config_for(base, model, "custom");
+        build_openai_body(&config, &messages, None, true, true)
+            .get("thinking")
+            .is_some()
+    };
+    let proxy = "https://proxy.example.com/v1";
+    for model in ["deepseek-v4-pro", "flash", "my-v4", "x-reasoner"] {
+        assert!(disabled(proxy, model), "{model}");
+    }
+    for model in [
+        "gemini-3.8-flash",
+        "google/gemini-3.8-flash",
+        "glm-5.3-flash",
+        "step-3.7-flash",
+        "qwen3.8-flash",
+    ] {
+        assert!(!disabled(proxy, model), "{model}");
+    }
+    for base in [
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "https://open.bigmodel.cn/api/paas/v4",
+        "https://api.z.ai/api/paas/v4",
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    ] {
+        assert!(!disabled(base, "renamed-flash"), "{base}");
+    }
+    assert!(disabled("https://api.deepseek.com/v1", "gpt-flash"));
 }

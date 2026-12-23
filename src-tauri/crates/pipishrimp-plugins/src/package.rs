@@ -9,6 +9,10 @@ use crate::{MAX_PACKAGE_BYTES, MAX_PACKAGE_FILES};
 
 /// Directory names never packaged (VCS metadata).
 const SKIP_DIRS: &[&str] = &[".git"];
+/// Files the desktop drops into any folder it shows. Not copied by new installs, and their
+/// appearing afterwards is not tampering. `__pycache__` is deliberately not here: Python would
+/// load bytecode from it that no checksum covers.
+const JUNK_FILES: &[&str] = &[".DS_Store"];
 
 #[derive(Debug, Clone)]
 pub struct PackageScan {
@@ -24,12 +28,23 @@ pub fn scan(root: &Path) -> Result<PackageScan> {
         files: vec![],
         total_bytes: 0,
     };
-    walk(root, "", &mut out)?;
+    walk(root, "", false, &mut out)?;
     out.files.sort();
     Ok(out)
 }
 
-fn walk(dir: &Path, prefix: &str, out: &mut PackageScan) -> Result<()> {
+/// [`scan`] without [`JUNK_FILES`].
+fn scan_without_junk(root: &Path) -> Result<PackageScan> {
+    let mut out = PackageScan {
+        files: vec![],
+        total_bytes: 0,
+    };
+    walk(root, "", true, &mut out)?;
+    out.files.sort();
+    Ok(out)
+}
+
+fn walk(dir: &Path, prefix: &str, skip_junk: bool, out: &mut PackageScan) -> Result<()> {
     let rd = fs::read_dir(dir).map_err(|e| anyhow!("cannot read {}: {e}", dir.display()))?;
     for entry in rd {
         let entry = entry.map_err(|e| anyhow!("cannot read {}: {e}", dir.display()))?;
@@ -50,8 +65,11 @@ fn walk(dir: &Path, prefix: &str, out: &mut PackageScan) -> Result<()> {
             if prefix.is_empty() && SKIP_DIRS.contains(&name.as_str()) {
                 continue;
             }
-            walk(&entry.path(), &rel, out)?;
+            walk(&entry.path(), &rel, skip_junk, out)?;
         } else if ft.is_file() {
+            if skip_junk && JUNK_FILES.contains(&name.as_str()) {
+                continue;
+            }
             if out.files.len() >= MAX_PACKAGE_FILES {
                 bail!("package has more than {MAX_PACKAGE_FILES} files");
             }
@@ -72,7 +90,15 @@ fn walk(dir: &Path, prefix: &str, out: &mut PackageScan) -> Result<()> {
 
 /// sha256 over (relative path, length, bytes) of every packaged file in sorted order.
 pub fn sha256_tree(root: &Path) -> Result<String> {
-    let s = scan(root)?;
+    hash_files(root, &scan(root)?)
+}
+
+/// [`sha256_tree`] leaving out [`JUNK_FILES`]: what a new install records.
+pub fn sha256_tree_without_junk(root: &Path) -> Result<String> {
+    hash_files(root, &scan_without_junk(root)?)
+}
+
+fn hash_files(root: &Path, s: &PackageScan) -> Result<String> {
     let mut h = Sha256::new();
     for rel in &s.files {
         let data = fs::read(root.join(rel)).map_err(|e| anyhow!("cannot read '{rel}': {e}"))?;
@@ -84,9 +110,9 @@ pub fn sha256_tree(root: &Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Copy exactly the files [`scan`] accepts into `dst` (created).
+/// Copy the files [`scan`] accepts, except [`JUNK_FILES`], into `dst` (created).
 pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    let s = scan(src)?;
+    let s = scan_without_junk(src)?;
     fs::create_dir_all(dst)?;
     for rel in &s.files {
         let to = dst.join(rel);
@@ -130,6 +156,22 @@ mod tests {
             sha256_tree(&t.path().join("src")).unwrap(),
             sha256_tree(&t.path().join("dst")).unwrap()
         );
+    }
+
+    #[test]
+    fn finder_files_are_not_copied_or_counted_by_the_filtered_hash() {
+        let t = tempfile::tempdir().unwrap();
+        w(&t.path().join("src/a/b.txt"), "x");
+        let clean = sha256_tree(&t.path().join("src")).unwrap();
+        w(&t.path().join("src/.DS_Store"), "finder");
+        w(&t.path().join("src/a/.DS_Store"), "finder");
+        assert_eq!(
+            sha256_tree_without_junk(&t.path().join("src")).unwrap(),
+            clean
+        );
+        assert_ne!(sha256_tree(&t.path().join("src")).unwrap(), clean);
+        copy_tree(&t.path().join("src"), &t.path().join("dst")).unwrap();
+        assert_eq!(sha256_tree(&t.path().join("dst")).unwrap(), clean);
     }
 
     #[test]

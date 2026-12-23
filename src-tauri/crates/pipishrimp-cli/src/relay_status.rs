@@ -1,7 +1,8 @@
 //! `pipishrimp relay-status`: what a relay run is doing right now.
 //!
 //! With no id, every unfinished run whose process is still alive (several relays often run at
-//! once), newest first. With an id, that run whatever its state.
+//! once), those of the current directory's repository first, then newest first. With an id, that
+//! run whatever its state.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -11,8 +12,12 @@ use pipishrimp_core::external::git as git_in_repo;
 use serde_json::{json, Value};
 
 use crate::relay_log::{
-    ago, alive, compact_duration, is_interrupted, now, one_line, pick_run, try_runs, RunPick,
+    ago, alive, compact_duration, is_interrupted, now, one_line, pick_run, repo_name, try_runs,
+    Here, RunPick,
 };
+
+/// With more runs than this to print, other repositories get one line each.
+const MAX_FULL_BLOCKS: usize = 4;
 
 /// Git in a worktree an agent may be using. `--no-optional-locks` is the first argument we pass
 /// (the shared helper puts its own `-c` name and email before that), still ahead of the
@@ -25,8 +30,16 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// `pipishrimp relay-status`. Exit 0 when the report was printed (including "nothing is running"),
-/// 1 when an id matches nothing or more than one run.
-pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: bool) -> i32 {
+/// 1 when an id matches nothing or more than one run, 2 when `here` is asked outside a git
+/// repository. `here` limits the runs without an id to the repository of `cwd`.
+pub fn show<W: Write>(
+    w: &mut W,
+    root: &Path,
+    cwd: &Path,
+    which: Option<&str>,
+    here: bool,
+    json_out: bool,
+) -> i32 {
     let all = match try_runs(root) {
         Ok(all) => all,
         Err(e) => {
@@ -34,7 +47,12 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
             return 2;
         }
     };
-    let chosen: Vec<&Value> = match which {
+    let mut this = Here::new(cwd);
+    if here && !this.in_git() {
+        eprintln!("relay-status: --here needs a git repository");
+        return 2;
+    }
+    let mut chosen: Vec<&Value> = match which {
         None => all
             .iter()
             .filter(|r| {
@@ -55,9 +73,30 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
             }
         },
     };
+    // How many of `chosen`, from the front, belong to this repository.
+    let mut own = 0;
+    let mut elsewhere = 0;
+    if which.is_none() {
+        let (mine, others): (Vec<&Value>, Vec<&Value>) =
+            chosen.into_iter().partition(|r| this.owns(r));
+        own = mine.len();
+        chosen = mine;
+        if here {
+            elsewhere = others.len();
+        } else {
+            chosen.extend(others);
+        }
+    }
     if chosen.is_empty() {
         if json_out {
             let _ = writeln!(w, "[]");
+        } else if here {
+            let more = if elsewhere > 0 {
+                format!(" ({elsewhere} elsewhere)")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(w, "no relay is running for this repository{more}");
         } else {
             let _ = writeln!(w, "no relay is running");
         }
@@ -72,11 +111,22 @@ pub fn show<W: Write>(w: &mut W, root: &Path, which: Option<&str>, json_out: boo
         );
         return 0;
     }
-    for (i, v) in views.iter().enumerate() {
+    let full = if which.is_none() && views.len() > MAX_FULL_BLOCKS {
+        own
+    } else {
+        views.len()
+    };
+    for (i, v) in views.iter().take(full).enumerate() {
         if i > 0 {
             let _ = writeln!(w);
         }
         write_text(w, v);
+    }
+    if full > 0 && full < views.len() {
+        let _ = writeln!(w);
+    }
+    for v in views.iter().skip(full) {
+        write_line(w, v);
     }
     0
 }
@@ -88,6 +138,10 @@ struct View {
     /// When `last_action` last changed (unix seconds). Absent before the first action.
     action_since: Option<u64>,
     checking: bool,
+    /// How long relay has been checking the result, when `checking.json` is there.
+    checking_secs: Option<u64>,
+    /// Name of the run's repository, already cleaned for printing.
+    repo: String,
     /// Acceptance command on the untouched checkout, before stage 1 exists.
     starting: bool,
     /// Stopped gracefully during the acceptance preflight, before stage 1 started.
@@ -240,6 +294,12 @@ fn view(root: &Path, run: &Value) -> View {
         && last_stage
             .and_then(|s| s["how"].as_str())
             .is_some_and(|h| h.contains("acceptance interrupted"));
+    // The file is written once, when the agent stops; its `last_event` can be much older.
+    let checking_secs = checking_note
+        .as_ref()
+        .filter(|_| !past && state != "finished")
+        .and_then(|_| file_mtime(&dir.join("checking.json")))
+        .map(|t| clock.saturating_sub(t));
     View {
         json: json!({
             "id": run["id"].as_str().unwrap_or(""),
@@ -262,6 +322,8 @@ fn view(root: &Path, run: &Value) -> View {
         stage_started,
         action_since,
         checking: live.is_none() && state != "finished",
+        checking_secs,
+        repo: repo_name(run),
         starting,
         stopped_preflight,
         stage_interrupted,
@@ -359,26 +421,62 @@ fn state_word(run: &Value) -> &'static str {
     }
 }
 
+/// `  in <repo>`, or nothing when the run recorded none.
+fn in_repo(v: &View) -> String {
+    if v.repo.is_empty() {
+        String::new()
+    } else {
+        format!("  in {}", v.repo)
+    }
+}
+
+fn stage_and_agent(v: &View) -> String {
+    let stage = v.json["stage"].as_u64().unwrap_or(0);
+    let stages = v.json["stages"].as_u64().unwrap_or(0);
+    let agent = one_line(v.json["agent"].as_str().unwrap_or("?"), usize::MAX);
+    format!("stage {stage}/{stages} {agent}")
+}
+
+/// One run on one line.
+fn write_line<W: Write>(w: &mut W, v: &View) {
+    let id = v.json["id"].as_str().unwrap_or("?");
+    let elapsed = compact_duration(v.json["elapsed_secs"].as_u64().unwrap_or(0));
+    let stage = if v.starting {
+        "starting".to_string()
+    } else {
+        stage_and_agent(v)
+    };
+    let repo = in_repo(v);
+    let files = v.json["files_changed"].as_u64().unwrap_or(0);
+    let quiet = v.json["quiet_secs"]
+        .as_u64()
+        .map(|q| format!("  quiet {}", compact_duration(q)))
+        .unwrap_or_default();
+    let _ = writeln!(
+        w,
+        "{id}  {elapsed}  {stage}{repo}  files changed {files}{quiet}"
+    );
+}
+
 fn write_text<W: Write>(w: &mut W, v: &View) {
     let id = v.json["id"].as_str().unwrap_or("?");
     let state = v.json["state"].as_str().unwrap_or("?");
     let elapsed = compact_duration(v.json["elapsed_secs"].as_u64().unwrap_or(0));
+    let repo = in_repo(v);
     if v.starting {
         // No stage yet: the relay is running `--accept` on the checkout it has not touched.
         let _ = writeln!(
             w,
-            "{id}  {state} {elapsed}  starting: checking the acceptance command"
+            "{id}  {state} {elapsed}  starting: checking the acceptance command{repo}"
         );
     } else if v.stopped_preflight {
         let _ = writeln!(
             w,
-            "{id}  {state} {elapsed}  stopped during the acceptance preflight"
+            "{id}  {state} {elapsed}  stopped during the acceptance preflight{repo}"
         );
     } else {
-        let stage = v.json["stage"].as_u64().unwrap_or(0);
-        let stages = v.json["stages"].as_u64().unwrap_or(0);
-        let agent = one_line(v.json["agent"].as_str().unwrap_or("?"), usize::MAX);
-        let _ = writeln!(w, "{id}  {state} {elapsed}  stage {stage}/{stages} {agent}");
+        let stage = stage_and_agent(v);
+        let _ = writeln!(w, "{id}  {state} {elapsed}  {stage}{repo}");
     }
     let _ = writeln!(
         w,
@@ -432,7 +530,10 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
                 }
             }
         } else {
-            "checking the result".to_string()
+            match v.checking_secs {
+                Some(secs) => format!("checking the result (for {})", compact_duration(secs)),
+                None => "checking the result".to_string(),
+            }
         }
     } else if let Some(action) = v.json["last_action"].as_str().filter(|s| !s.is_empty()) {
         // The age is when this action started, not when the stage did.
@@ -543,10 +644,16 @@ mod tests {
     fn nothing_running_is_a_quiet_success() {
         let root = tempfile::tempdir().unwrap();
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
         assert_eq!(String::from_utf8(out).unwrap(), "no relay is running\n");
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, true), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, true),
+            0
+        );
         assert_eq!(String::from_utf8(out).unwrap(), "[]\n");
     }
 
@@ -592,7 +699,10 @@ mod tests {
         done.finish(true);
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("relay-9-1-0"), "{text}");
         assert!(!text.contains("relay-9-0-0"), "{text}");
@@ -614,7 +724,10 @@ mod tests {
         assert!(text.contains("worktree /no/such/worktree"), "{text}");
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, true), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, true),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["id"], "relay-9-1-0");
@@ -636,7 +749,17 @@ mod tests {
         assert!((100..=120).contains(&action_secs), "{action_secs}");
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-9-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-9-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains("relay-9-0-0") && text.contains("interrupted"),
@@ -644,7 +767,17 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("last"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("last"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         // newest started time is the finished run
         assert!(text.starts_with("relay-8-0-0  finished"), "{text}");
@@ -658,7 +791,17 @@ mod tests {
             json!({"agent": "cursor-agent", "model": "gpt"}),
         );
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-9-1-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-9-1-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("doing    checking the result"), "{text}");
         assert!(text.contains("stage 1/2 cursor-agent"), "{text}");
@@ -674,13 +817,53 @@ mod tests {
         // exact id wins over a longer id that starts the same way
         let _exact = RunLog::create(root.path(), "relay/1", meta("exact", "/no/wt")).unwrap();
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("nope"), false), 1);
-        assert_eq!(show(&mut out, root.path(), Some("relay-1-"), false), 1);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("nope"),
+                false,
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-1-"),
+                false,
+                false
+            ),
+            1
+        );
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay/1"), true), 1);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay/1"),
+                false,
+                true
+            ),
+            1
+        );
         // ids are stored with `/` turned into `-`, so this exact id is `relay-1`
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-1"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-1"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["id"], "relay-1");
@@ -779,13 +962,33 @@ mod tests {
         std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-2-4-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-2-4-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         let thinking =
             (20..=40).any(|n| text.contains(&format!("doing    thinking (started {n}s ago)")));
         assert!(thinking, "{text}");
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-2-4-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-2-4-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert!(rows[0]["action_secs"].is_null(), "{rows:?}");
 
@@ -793,7 +996,17 @@ mod tests {
         body["action_since"] = json!(clock.saturating_sub(200));
         std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-2-4-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-2-4-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains("doing    shell: cargo test   (started 3m ago)"),
@@ -801,7 +1014,17 @@ mod tests {
         );
         assert!(!text.contains("started 20s ago"), "{text}");
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-2-4-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-2-4-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         let action_secs = rows[0]["action_secs"].as_u64().unwrap();
         assert!((200..=230).contains(&action_secs), "{action_secs}");
@@ -821,13 +1044,33 @@ mod tests {
         done.finish(true);
         done.set("ended", json!(clock.saturating_sub(8_000)));
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-3-0-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-3-0-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("finished 33m"), "{text}");
         assert!(text.contains("doing    finished"), "{text}");
         assert!(!text.contains("was doing"), "{text}");
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-3-0-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-3-0-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["elapsed_secs"], 2_000);
     }
@@ -854,7 +1097,17 @@ mod tests {
         body["action_since"] = json!(clock.saturating_sub(8_200));
         std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-3-1-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-3-1-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("interrupted 33m"), "{text}");
         assert!(text.contains("was doing shell: cargo test"), "{text}");
@@ -862,7 +1115,17 @@ mod tests {
         // Quiet is not "now minus the last event": that grows every time someone looks.
         assert!(text.contains("quiet    --"), "{text}");
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-3-1-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-3-1-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["state"], "interrupted");
         assert_eq!(rows[0]["elapsed_secs"], 2_000);
@@ -889,12 +1152,32 @@ mod tests {
         let mut stage = log.start_stage(2, "agy", None);
         stage.line("{}", Some("shell: cargo test"), 1);
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-6-0-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-6-0-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("stage 2/2 agy"), "{text}");
         assert!(!text.contains("stage 2/1"), "{text}");
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-6-0-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-6-0-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["stage"], 2);
         assert_eq!(rows[0]["stages"], 2);
@@ -910,7 +1193,17 @@ mod tests {
         )
         .unwrap();
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-6-1-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-6-1-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         // Unix can see this process. Elsewhere liveness is unknown and, with no live.json,
         // the run is already in the past.
@@ -944,7 +1237,17 @@ mod tests {
         let mut stage = log.start_stage(1, "agy\u{7}x", None);
         stage.line("{}", Some("shell:\u{1b}cargo\u{0}test"), 1);
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-4-1-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-4-1-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("fix the test"), "{text}");
         assert!(text.contains("agy x"), "{text}");
@@ -954,7 +1257,17 @@ mod tests {
             "{text:?}"
         );
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-4-1-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-4-1-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert!(rows[0]["task"].as_str().unwrap().contains('\u{1}'));
         assert!(rows[0]["agent"].as_str().unwrap().contains('\u{7}'));
@@ -1021,12 +1334,32 @@ mod tests {
             let mut stage = log.start_stage(1, "cursor-agent", Some("gpt"));
             stage.line("{}", Some("shell: cargo test"), 4);
             let mut out = Vec::new();
-            assert_eq!(show(&mut out, root.path(), Some("relay-5-1-0"), false), 0);
+            assert_eq!(
+                show(
+                    &mut out,
+                    root.path(),
+                    Path::new(""),
+                    Some("relay-5-1-0"),
+                    false,
+                    false
+                ),
+                0
+            );
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains("shell: cargo test"), "{text}");
         }
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-5-1-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-5-1-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("stage 1/2 cursor-agent"), "{text}");
         assert!(!text.contains("starting:"), "{text}");
@@ -1046,7 +1379,17 @@ mod tests {
             );
         }
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-5-1-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-5-1-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         #[cfg(unix)]
         assert!(rows[0]["last_action"].is_null(), "{rows:?}");
@@ -1073,7 +1416,17 @@ mod tests {
         std::mem::forget(stage);
         assert!(log.dir().join("live.json").is_file());
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-5-2-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-5-2-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("shell: cargo test"), "{text}");
         assert!(!text.contains("checking the result"), "{text}");
@@ -1118,7 +1471,17 @@ mod tests {
         std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-3-2-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-3-2-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("interrupted 33m"), "{text}");
         assert!(
@@ -1129,7 +1492,17 @@ mod tests {
         assert!(!text.contains("starting:"), "{text}");
         assert!(!text.contains("  doing    "), "{text}");
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-3-2-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-3-2-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["elapsed_secs"], 2_000);
         assert!(rows[0]["quiet_secs"].is_null(), "{rows:?}");
@@ -1159,7 +1532,17 @@ mod tests {
         let expect = file_mtime(&path).unwrap().saturating_sub(started);
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-3-3-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-3-3-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains(&format!("unfinished {}", compact_duration(expect))),
@@ -1170,7 +1553,17 @@ mod tests {
         assert!(!text.contains("  doing    "), "{text}");
         assert!(text.contains("quiet    --"), "{text}");
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-3-3-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-3-3-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["state"], "unfinished");
         assert_eq!(rows[0]["elapsed_secs"], expect);
@@ -1200,7 +1593,17 @@ mod tests {
         let expect = file_mtime(&path).unwrap().saturating_sub(started);
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-7-0-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-7-0-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["state"], "finished");
         assert_eq!(rows[0]["elapsed_secs"], expect);
@@ -1223,11 +1626,24 @@ mod tests {
 
         // Must not be listed as running even though `pid` is this live process.
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), None, false), 0);
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
         assert_eq!(String::from_utf8(out).unwrap(), "no relay is running\n");
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-7-1-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-7-1-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("interrupted 10s"), "{text}");
         assert!(
@@ -1260,7 +1676,17 @@ mod tests {
         st.set("ended", json!(clock.saturating_sub(10)));
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-7-2-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-7-2-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("interrupted 50s"), "{text}");
         assert!(
@@ -1270,7 +1696,17 @@ mod tests {
         assert!(!text.contains("checking the result"), "{text}");
 
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-7-2-0"), true), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-7-2-0"),
+                false,
+                true
+            ),
+            0
+        );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["state"], "interrupted");
         assert_eq!(rows[0]["last_action"], "shell: cargo test");
@@ -1298,7 +1734,17 @@ mod tests {
         acc.set("interrupted", json!(true));
         acc.set("ended", json!(clock.saturating_sub(10)));
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, root.path(), Some("relay-7-3-0"), false), 0);
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-7-3-0"),
+                false,
+                false
+            ),
+            0
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains("was doing checking the result (last: edit: src/a.rs)"),
@@ -1312,6 +1758,121 @@ mod tests {
         let file = tmp.path().join("not-a-dir");
         std::fs::write(&file, "").unwrap();
         let mut out = Vec::new();
-        assert_eq!(show(&mut out, &file, None, false), 2);
+        assert_eq!(show(&mut out, &file, Path::new(""), None, false, false), 2);
+    }
+
+    #[cfg(unix)]
+    fn repository(parent: &Path, name: &str) -> std::path::PathBuf {
+        let dir = parent.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        dir
+    }
+
+    fn run_in(root: &Path, n: u64, repo: &Path) -> RunLog {
+        let mut body = meta("t", "/no/such/worktree");
+        body["repo"] = json!(repo.display().to_string());
+        let mut log = RunLog::create(root, &format!("relay/{n}-0-0"), body).unwrap();
+        log.set("started", json!(now().saturating_sub(5) + n));
+        log
+    }
+
+    fn status(root: &Path, cwd: &Path, which: Option<&str>, here: bool) -> (i32, String) {
+        let mut out = Vec::new();
+        let code = show(&mut out, root, cwd, which, here, false);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn this_repository_comes_first_and_many_other_runs_are_one_line_each() {
+        let root = tempfile::tempdir().unwrap();
+        let repos = tempfile::tempdir().unwrap();
+        let mine = repository(repos.path(), "mine");
+        let other = repository(repos.path(), "other");
+        let _own = run_in(root.path(), 1, &mine);
+        let _others: Vec<RunLog> = (2..6).map(|n| run_in(root.path(), n, &other)).collect();
+
+        let (_, text) = status(root.path(), &mine, None, false);
+        assert!(text.starts_with("relay-1-0-0  running"), "{text}");
+        assert!(
+            text.contains("starting: checking the acceptance command  in mine\n"),
+            "{text}"
+        );
+        assert_eq!(text.matches("  task     ").count(), 1, "{text}");
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("in other")).collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(lines[0].starts_with("relay-5-0-0  "), "{text}");
+        assert!(lines[0].ends_with("starting  in other  files changed 0"));
+
+        let outside = tempfile::tempdir().unwrap();
+        let (_, text) = status(root.path(), outside.path(), None, false);
+        assert_eq!(text.lines().count(), 5, "{text}");
+        let (_, text) = status(root.path(), outside.path(), Some("relay-2-0-0"), false);
+        assert!(text.contains("  task     "), "{text}");
+
+        let mut out = Vec::new();
+        assert_eq!(show(&mut out, root.path(), &mine, None, false, true), 0);
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0]["id"], "relay-1-0-0");
+        assert!(rows.iter().all(|r| r["task"] == "t"), "{rows:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn here_keeps_the_worktrees_of_this_repository_only() {
+        let root = tempfile::tempdir().unwrap();
+        let repos = tempfile::tempdir().unwrap();
+        let mine = repository(repos.path(), "mine");
+        git(
+            &mine,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--no-verify",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        );
+        git(&mine, &["worktree", "add", "-q", "../side"]);
+        let side = repos.path().join("side");
+        let other = repository(repos.path(), "other");
+
+        assert_eq!(
+            status(root.path(), &mine, None, true),
+            (0, "no relay is running for this repository\n".to_string())
+        );
+        let _a = run_in(root.path(), 1, &other);
+        assert_eq!(
+            status(root.path(), &mine, None, true).1,
+            "no relay is running for this repository (1 elsewhere)\n"
+        );
+        let _b = run_in(root.path(), 2, &side);
+        let (_, text) = status(root.path(), &mine, None, true);
+        assert!(
+            text.contains("in side") && !text.contains("in other"),
+            "{text}"
+        );
+
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(status(root.path(), outside.path(), None, true).0, 2);
+    }
+
+    #[test]
+    fn checking_says_for_how_long_and_the_repo_name_is_cleaned() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = run_in(root.path(), 1, Path::new("/x/bad\u{1b}name"));
+        drop(log.start_stage(1, "agy", None));
+        let (_, text) = status(root.path(), Path::new(""), Some("relay-1-0-0"), false);
+        assert!(text.contains("in bad name\n"), "{text}");
+        #[cfg(unix)]
+        assert!(
+            text.contains("doing    checking the result (for "),
+            "{text}"
+        );
     }
 }

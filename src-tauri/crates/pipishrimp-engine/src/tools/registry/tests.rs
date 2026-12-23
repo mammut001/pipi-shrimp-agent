@@ -432,6 +432,147 @@ async fn search_files_takes_several_paths_and_multiline_patterns() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A fresh folder holding `files`, each with the line `needle`, for `search_files`; `None` without
+/// ripgrep. The folder is left to the caller to remove.
+fn rg_fixture(files: &[&str]) -> Option<std::path::PathBuf> {
+    if !std::process::Command::new("rg")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("rg not installed: skipped");
+        return None;
+    }
+    let root = std::env::temp_dir().join(format!("pipi-registry-rg-fix-{}", Uuid::new_v4()));
+    for name in files {
+        let p = root.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "needle\n").unwrap();
+    }
+    Some(root)
+}
+
+async fn run_in(root: &std::path::Path, tool: &str, args: serde_json::Value) -> String {
+    let mut registry = ToolRegistry::new();
+    register_builtin_tools(&mut registry);
+    let mut request = make_request(tool, args);
+    request.work_dir = Some(root.to_string_lossy().to_string());
+    request.source = super::super::ToolExecutionSource::AssistantToolCall;
+    match registry.execute_with_context(&request, None).await {
+        Ok(r) => r.content,
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The test process runs in the crate folder, not in the work dir (as `serve` does not either).
+#[tokio::test]
+async fn search_files_glob_with_a_folder_works_from_any_cwd() {
+    let Some(root) = rg_fixture(&["src/a.ts", "packages/app/src/b.ts", "c.ts"]) else {
+        return;
+    };
+    for (path, a, b) in [
+        (".", true, true),
+        ("packages/app", false, true),
+        ("src", true, false),
+    ] {
+        let args = serde_json::json!({"pattern": "needle", "path": path, "glob": "src/**/*.ts"});
+        let out = run_in(&root, "search_files", args).await;
+        assert_eq!(out.contains("src/a.ts:1:"), a, "{path}: {out}");
+        assert_eq!(out.contains("app/src/b.ts:1:"), b, "{path}: {out}");
+        assert!(!out.contains("c.ts:"), "{path}: {out}");
+    }
+    let args = serde_json::json!({"pattern": "needle", "glob": "!src/**"});
+    let out = run_in(&root, "search_files", args).await;
+    assert!(out.contains("c.ts:1:") && !out.contains("a.ts"), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn search_files_looks_in_hidden_files_but_not_in_git() {
+    let Some(root) = rg_fixture(&[
+        ".github/workflows/ci.yml",
+        ".env.example",
+        ".git/config",
+        "wt/.git",
+        "ignored.txt",
+    ]) else {
+        return;
+    };
+    std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+    let out = run_in(
+        &root,
+        "search_files",
+        serde_json::json!({"pattern": "needle"}),
+    )
+    .await;
+    assert!(
+        out.contains(".github/workflows/ci.yml:1:") && out.contains(".env.example:1:"),
+        "{out}"
+    );
+    for hidden in [".git/config", "wt/.git", "ignored.txt"] {
+        assert!(!out.contains(hidden), "{out}");
+    }
+    let args = serde_json::json!({"pattern": "needle", "glob": "**/*"});
+    let out = run_in(&root, "search_files", args).await;
+    assert!(
+        !out.contains(".git/config") && !out.contains("wt/.git"),
+        "{out}"
+    );
+    let args = serde_json::json!({"pattern": "needle", "path": ".git"});
+    let out = run_in(&root, "search_files", args).await;
+    assert!(out.contains(".git/config:1:"), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_files_keeps_matches_when_a_folder_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(root) = rg_fixture(&["a.txt", "pgdata/b.txt"]) else {
+        return;
+    };
+    let locked = root.join("pgdata");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it anyway.
+    if std::fs::read_dir(&locked).is_err() {
+        let out = run_in(
+            &root,
+            "search_files",
+            serde_json::json!({"pattern": "needle"}),
+        )
+        .await;
+        assert!(
+            out.starts_with("a.txt:1:needle") && out.contains("first: pgdata"),
+            "{out}"
+        );
+        let out = run_in(
+            &root,
+            "search_files",
+            serde_json::json!({"pattern": "absent"}),
+        )
+        .await;
+        assert!(
+            out.starts_with("No matches") && out.contains("first: pgdata"),
+            "{out}"
+        );
+        let args = serde_json::json!({"pattern": "needle", "glob": "a{"});
+        let out = run_in(&root, "search_files", args).await;
+        assert!(out.contains("ripgrep error"), "{out}");
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn glob_search_of_a_missing_folder_says_so() {
+    let root = std::env::temp_dir().join(format!("pipi-registry-glob-missing-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let args = serde_json::json!({"pattern": "**/*.ts", "path": "scr"});
+    let out = run_in(&root, "glob_search", args).await;
+    assert!(out.contains("No such file or folder: scr"), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A range packed into read_file's `offset` used to fail the call (bench v2 traces, 2026-12-10).
 #[tokio::test]
 async fn read_file_range_packed_into_offset_is_understood() {

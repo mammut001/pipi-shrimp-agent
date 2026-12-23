@@ -126,7 +126,7 @@ pub mod method {
     /// context (the stored history is untouched). `SESSION_BUSY` while a turn runs. Emits a
     /// `compaction` event when something was compacted; `compacted: false` + `reason` otherwise.
     pub const SESSION_COMPACT: &str = "session.compact";
-    /// `{sessionId}` -> `{undone, turnId?, restored, removed, failed}`. Puts back the files the
+    /// `{sessionId}` -> `{undone, turnId?, restored, removed, failed, changed, saved}`. Puts back the files the
     /// session's latest file-changing turn wrote with write_file / edit_file (shell commands are
     /// not tracked). Refused while a turn runs.
     pub const SESSION_UNDO: &str = "session.undo";
@@ -590,6 +590,9 @@ pub struct ToolCall {
     pub name: String,
     /// JSON string, as produced by the model.
     pub arguments: String,
+    /// Provider data that has to come back with the call (Gemini's thought signature).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 /// An image a tool returned (a browser screenshot, ...): base64 `data` of `mimeType`.
@@ -1150,13 +1153,23 @@ pub struct SessionMessagesResult {
     pub messages: Vec<HistoryMessage>,
 }
 
-/// Result of `session.delete`: `{deleted: true}`.
+/// Params of `session.delete`: `{sessionId, onlyIfEmpty?}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDeleteParams {
+    pub session_id: String,
+    /// Delete only when the session has no stored messages; otherwise `{deleted: false}`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_if_empty: bool,
+}
+
+/// Result of `session.delete`: `{deleted}` (`false` only for `onlyIfEmpty` on a used session).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionDeleteResult {
     pub deleted: bool,
 }
 
-/// Params of `session.compact`: `{sessionId, instructions?}`.
+/// Params of `session.compact`: `{sessionId, instructions?, model?}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCompactParams {
@@ -1164,6 +1177,9 @@ pub struct SessionCompactParams {
     /// Extra focus for the summary (e.g. "keep the API decisions").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Model that writes the summary; default: the one the session was created with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Result of `session.compact`. `compacted: false` carries a `reason`
@@ -1211,6 +1227,17 @@ pub struct SessionUndoResult {
     /// Files changed again after that turn: left as they are.
     #[serde(default)]
     pub changed: Vec<String>,
+    /// Put-back files that something else had also changed during the turn, each with a copy of
+    /// its content from before the undo.
+    #[serde(default)]
+    pub saved: Vec<UndoCopy>,
+}
+
+/// One entry of [`SessionUndoResult::saved`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UndoCopy {
+    pub path: String,
+    pub copy: String,
 }
 
 /// Result of `turn.cancel`: `{cancelled}`.
@@ -1482,6 +1509,7 @@ mod tests {
                 id: "c1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             risk: RiskLevel::High,
             suggested_scope: None,

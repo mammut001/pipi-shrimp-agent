@@ -336,12 +336,71 @@ pub fn elision_marker(text: &str) -> Option<&str> {
             .trim_start_matches(['/', '*', '!', '[', '(', ' '])
             .trim_end_matches([']', ')', ' ']);
         let lower = body.to_ascii_lowercase();
-        // `... existing code` or `existing code ...`: the ellipsis frames the comment.
-        (lower.starts_with("...")
-            || lower.starts_with('…')
-            || lower.ends_with("...")
-            || lower.ends_with('…'))
-            && WORDS.iter().any(|w| lower.contains(w))
+        // `... existing code`: the ellipsis frames the comment.
+        if lower.starts_with("...") || lower.starts_with('…') {
+            return WORDS.iter().any(|w| lower.contains(w));
+        }
+        // `existing code ...`: ordinary comments end so too (`# Stop existing
+        // containers...`), so this one has to open like a placeholder.
+        (lower.ends_with("...") || lower.ends_with('…'))
+            && opens_like_a_placeholder(lower.trim_end_matches(['.', '…', ' ']))
+    })
+}
+
+/// `rest of ...`, `existing methods`, `the remaining code`, `unchanged` and the like.
+fn opens_like_a_placeholder(body: &str) -> bool {
+    const PHRASES: [&str; 6] = [
+        "rest of",
+        "unchanged",
+        "same as before",
+        "previous code",
+        "other code",
+        "omitted",
+    ];
+    const KEPT: [&str; 22] = [
+        "code",
+        "method",
+        "function",
+        "import",
+        "content",
+        "jsx",
+        "field",
+        "propert",
+        "case",
+        "test",
+        "route",
+        "handler",
+        "logic",
+        "implementation",
+        "definition",
+        "type",
+        "style",
+        "component",
+        "export",
+        "variable",
+        "setting",
+        "config",
+    ];
+    let body = body
+        .strip_prefix("the ")
+        .or_else(|| body.strip_prefix("keep "))
+        .unwrap_or(body);
+    if PHRASES.iter().any(|p| body.starts_with(p)) {
+        return true;
+    }
+    let Some(what) = body
+        .strip_prefix("existing ")
+        .or_else(|| body.strip_prefix("remaining "))
+    else {
+        return false;
+    };
+    let word = what
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or_default();
+    KEPT.iter().any(|kept| {
+        word.strip_prefix(kept)
+            .is_some_and(|end| matches!(end, "" | "s" | "y" | "ies"))
     })
 }
 
@@ -445,6 +504,37 @@ mod text_form_tests {
             err.message
         );
         assert!(err.message.contains("sed -i"), "{}", err.message);
+    }
+
+    #[test]
+    fn write_file_keeps_a_bom_and_reports_a_change_of_encoding() {
+        let dir = Dir::new();
+        let wd = dir.path().to_str();
+        let f = dir.path().join("a.ps1");
+        fs::write(&f, b"\xEF\xBB\xBFa\r\nb\r\n").unwrap();
+        let out = write_file_for_tool("a.ps1", "é\nc\n", wd).unwrap();
+        assert!(out.contains("byte order mark"), "{out}");
+        assert_eq!(fs::read(&f).unwrap(), "\u{feff}é\r\nc\r\n".as_bytes());
+        // not doubled
+        write_file_for_tool("a.ps1", "\u{feff}x", wd).unwrap();
+        assert_eq!(fs::read(&f).unwrap(), "\u{feff}x".as_bytes());
+
+        fs::write(&f, b"caf\xE9\r\n").unwrap();
+        let out = write_file_for_tool("a.ps1", "café\n", wd).unwrap();
+        assert!(out.contains("probably Latin-1"), "{out}");
+        assert_eq!(fs::read(&f).unwrap(), "café\r\n".as_bytes());
+        // ASCII is the same in both
+        fs::write(&f, b"caf\xE9").unwrap();
+        let out = write_file_for_tool("a.ps1", "cafe", wd).unwrap();
+        assert!(!out.contains("Note:"), "{out}");
+
+        fs::write(&f, b"\xFF\xFEa\x00").unwrap();
+        let out = write_file_for_tool("a.ps1", "a", wd).unwrap();
+        assert!(out.contains("was UTF-16"), "{out}");
+
+        fs::write(&f, b"\x89PNG\r\n\x1a\n\x00").unwrap();
+        let out = write_file_for_tool("a.ps1", "é\n", wd).unwrap();
+        assert!(!out.contains("Note:"), "{out}");
     }
 
     #[test]
@@ -559,6 +649,16 @@ pub(crate) fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<
 
     #[cfg(unix)]
     if let Some(meta) = &existing_meta {
+        use std::os::unix::fs::MetadataExt;
+        // A new file has our own group (or the folder's): keep the target's, so a file shared
+        // through its group stays readable. Before the mode, since chown can clear setuid bits.
+        if file.metadata()?.gid() != meta.gid()
+            && std::os::unix::fs::fchown(&file, None, Some(meta.gid())).is_err()
+        {
+            drop(file);
+            drop(guard);
+            return fs::write(path, content);
+        }
         file.set_permissions(meta.permissions())?;
     }
     file.write_all(content)?;
@@ -591,25 +691,36 @@ pub fn write_file_for_tool(
 ) -> Result<String, LocalFileToolError> {
     let expanded_path = resolve_path(path, work_dir)
         .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
-    // Overwriting a file with "// ... existing code ..." would delete that code.
     let mut keep_crlf = false;
-    if let Ok(old) = fs::read_to_string(&expanded_path) {
-        if let Some(e) = elision_error(content, &old) {
-            return Err(build_local_file_tool_error(path, "write file", e));
+    let mut keep_bom = false;
+    // Set when the old text was in another encoding: (its name, iconv's name for it).
+    let mut recoded = None;
+    if let Ok(bytes) = fs::read(&expanded_path) {
+        let (old, had_bom, encoding) = decode_old_text(&bytes);
+        if let Some(old) = old {
+            // Overwriting a file with "// ... existing code ..." would delete that code.
+            if let Some(e) = elision_error(content, &old) {
+                return Err(build_local_file_tool_error(path, "write file", e));
+            }
+            // Models write LF; rewriting a CRLF file must not change its line endings.
+            keep_crlf = old.contains("\r\n")
+                && !old.replace("\r\n", "").contains('\n')
+                && content.contains('\n')
+                && !content.contains('\r');
         }
-        // Models write LF; rewriting a CRLF file must not change its line endings.
-        keep_crlf = old.contains("\r\n")
-            && !old.replace("\r\n", "").contains('\n')
-            && content.contains('\n')
-            && !content.contains('\r');
+        // Models do not reproduce a byte order mark either.
+        keep_bom = had_bom && !content.starts_with('\u{feff}');
+        // ASCII is the same bytes in Latin-1.
+        recoded = encoding.filter(|(_, iconv)| *iconv == "UTF-16" || !content.is_ascii());
     }
-    let converted;
-    let content = if keep_crlf {
-        converted = content.replace('\n', "\r\n");
-        converted.as_str()
-    } else {
-        content
-    };
+    let mut converted = std::borrow::Cow::Borrowed(content);
+    if keep_crlf {
+        converted = converted.replace('\n', "\r\n").into();
+    }
+    if keep_bom {
+        converted.to_mut().insert(0, '\u{feff}');
+    }
+    let content: &str = &converted;
 
     if let Some(parent) = expanded_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -622,16 +733,57 @@ pub fn write_file_for_tool(
     write_file_atomic(&expanded_path, content.as_bytes())
         .map_err(|e| build_local_file_tool_error(path, "write file", e.to_string()))?;
 
-    Ok(format!(
-        "Successfully wrote {} bytes to {}{}",
+    let mut message = format!(
+        "Successfully wrote {} bytes to {}",
         content.len(),
-        expanded_path.display(),
-        if keep_crlf {
-            " (kept the file's CRLF line endings)"
-        } else {
-            ""
-        }
-    ))
+        expanded_path.display()
+    );
+    if keep_crlf {
+        message.push_str(" (kept the file's CRLF line endings)");
+    }
+    if keep_bom {
+        message.push_str(" (kept the file's UTF-8 byte order mark)");
+    }
+    if let Some((name, iconv)) = recoded {
+        message.push_str(&format!(
+            "\nNote: the file was {name} and is now UTF-8. If its reader needs the old encoding, convert it back: `iconv -f UTF-8 -t {iconv} <file> > <tmp> && cat <tmp> > <file>`"
+        ));
+    }
+    Ok(message)
+}
+
+/// A file about to be overwritten, as text: the text (`None` for a binary file), whether it
+/// starts with a UTF-8 byte order mark, and its encoding when that is not UTF-8.
+fn decode_old_text(bytes: &[u8]) -> (Option<String>, bool, Option<(&'static str, &'static str)>) {
+    let had_bom = bytes.starts_with(b"\xEF\xBB\xBF");
+    let body = if had_bom { &bytes[3..] } else { bytes };
+    if let Ok(text) = std::str::from_utf8(body) {
+        return (Some(text.to_string()), had_bom, None);
+    }
+    let big_endian = bytes.starts_with(b"\xFE\xFF");
+    if big_endian || bytes.starts_with(b"\xFF\xFE") {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| {
+                if big_endian {
+                    u16::from_be_bytes([c[0], c[1]])
+                } else {
+                    u16::from_le_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        return (Some(text), false, Some(("UTF-16", "UTF-16")));
+    }
+    if describe_non_text(bytes).is_some_and(|why| why.starts_with("binary")) {
+        return (None, false, None);
+    }
+    let text = bytes.iter().map(|&b| char::from(b)).collect();
+    (
+        Some(text),
+        false,
+        Some(("not UTF-8 (probably Latin-1)", "ISO-8859-1")),
+    )
 }
 
 pub fn create_directory_for_tool(
@@ -671,6 +823,9 @@ mod elision_tests {
             "  foo(); // ... rest unchanged",
             "// rest of the file unchanged ...",
             "/* [... existing methods ...] */",
+            "// existing code ...",
+            "# keep existing imports...",
+            "// the remaining properties…",
         ] {
             assert!(elision_marker(t).is_some(), "{t}");
         }
@@ -679,6 +834,10 @@ mod elision_tests {
             "def stub(): ...",
             "// existing users are migrated below",
             "print('...')",
+            "# Stop existing containers...",
+            "// Fetch remaining pages...",
+            "// Loading remaining items...",
+            "# Remove existing build artifacts...",
             "// Note: the cache keeps existing entries... see below",
             "/// The rest of the file is unchanged... by design",
         ] {
@@ -734,8 +893,17 @@ pub fn coerce_read_range(args: &mut serde_json::Value) {
                 .collect(),
         )
     };
+    // A whole number written as a float (400.0) passes the schema's "integer".
+    let whole = |v: &Value| -> Option<i64> {
+        v.as_i64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.fract() == 0.0 && f.abs() < i64::MAX as f64)
+                .map(|f| f as i64)
+        })
+    };
     let num = |v: &Value| -> Option<u64> {
         v.as_u64()
+            .or_else(|| whole(v).and_then(|n| u64::try_from(n).ok()))
             .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
     };
     let set =
@@ -743,6 +911,26 @@ pub fn coerce_read_range(args: &mut serde_json::Value) {
     // Lines `first..=last` as a limit; `None` when last is before first.
     let span = |first: u64, last: u64| (last >= first).then(|| (last - first).saturating_add(1));
 
+    for (k, v) in obj.iter_mut() {
+        let numeric = matches!(
+            k.as_str(),
+            "offset"
+                | "limit"
+                | "start"
+                | "start_line"
+                | "line"
+                | "from"
+                | "end"
+                | "end_line"
+                | "length"
+                | "count"
+        );
+        if numeric && v.is_f64() {
+            if let Some(n) = num(v) {
+                *v = n.into();
+            }
+        }
+    }
     if let Some(Value::String(s)) = obj.get("limit").cloned() {
         if let Some([n]) = numbers(&s).as_deref() {
             obj.insert("limit".into(), (*n).into());
@@ -764,13 +952,18 @@ pub fn coerce_read_range(args: &mut serde_json::Value) {
         }
     }
 
+    // A model that fills optional fields with 0 means "no limit".
+    if obj.get("limit").and_then(Value::as_u64) == Some(0) {
+        obj.remove("limit");
+    }
+
     const START: &[&str] = &["start", "start_line", "line", "from"];
     const END: &[&str] = &["end", "end_line"];
     const LEN: &[&str] = &["length", "count"];
     let mut read: Vec<&str> = Vec::new();
     if let Some(Value::Array(r)) = obj.get("view_range").cloned() {
         // The text-editor tool's [first, last]; last -1 means to the end.
-        if let (Some(a), Some(b)) = (r.first().and_then(num), r.get(1).and_then(Value::as_i64)) {
+        if let (Some(a), Some(b)) = (r.first().and_then(num), r.get(1).and_then(whole)) {
             if !set(obj, "offset") {
                 obj.insert("offset".into(), a.into());
             }
@@ -827,6 +1020,35 @@ mod coerce_tests {
         let mut v = v;
         coerce_read_range(&mut v);
         v
+    }
+
+    #[test]
+    fn whole_floats_are_numbers_and_limit_zero_is_no_limit() {
+        assert_eq!(
+            c(json!({"path": "a", "offset": 400.0, "limit": 50.0})),
+            json!({"path": "a", "offset": 400, "limit": 50})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "start_line": 400.0, "end_line": 449.0})),
+            json!({"path": "a", "offset": 400, "limit": 50})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "view_range": [400.0, -1.0]})),
+            json!({"path": "a", "offset": 400})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "offset": 0, "limit": 0})),
+            json!({"path": "a", "offset": 0})
+        );
+        assert_eq!(
+            c(json!({"path": "a", "limit": "0", "length": 7})),
+            json!({"path": "a", "limit": 7})
+        );
+        // Fractions and negatives are left for the validator.
+        assert_eq!(
+            c(json!({"path": "a", "offset": 1.5, "limit": -2.0})),
+            json!({"path": "a", "offset": 1.5, "limit": -2.0})
+        );
     }
 
     #[test]
@@ -942,5 +1164,38 @@ mod coerce_tests {
             c(json!({"path": "a", "offset": 3})),
             json!({"path": "a", "offset": 3})
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod group_tests {
+    use super::write_file_atomic;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn a_rewritten_file_keeps_its_group() {
+        let dir = std::env::temp_dir().join(format!("pipi-group-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("config.php");
+        std::fs::write(&f, "old").unwrap();
+        // A group a new file in this folder would not get.
+        let fresh = std::fs::metadata(&f).unwrap().gid();
+        let mut groups = [0 as libc::gid_t; 256];
+        // SAFETY: the buffer holds as many entries as the length passed.
+        let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        let other = groups[..usize::try_from(n).unwrap_or(0)]
+            .iter()
+            .copied()
+            // Root may give a file to any group.
+            .chain((unsafe { libc::geteuid() } == 0).then_some(fresh + 1))
+            .find(|g| *g != fresh && std::os::unix::fs::chown(&f, None, Some(*g)).is_ok());
+        let Some(group) = other else {
+            eprintln!("skipping: this user is in no second group");
+            return;
+        };
+        write_file_atomic(&f, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+        assert_eq!(std::fs::metadata(&f).unwrap().gid(), group);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

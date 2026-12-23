@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::frontmatter;
 use crate::manifest::{valid_skill_name, Manifest};
 use crate::mcp::McpServerEntry;
-use crate::package::sha256_tree;
+use crate::package::{sha256_tree, sha256_tree_without_junk};
 use crate::state::{load_lock, load_state, Paths};
 use crate::template::expand_template;
 use crate::tool_provider::ToolProviderEntry;
@@ -71,6 +71,9 @@ pub struct PluginStatus {
     pub enabled: bool,
     pub linked: bool,
     pub source: String,
+    /// The package checksum in `plugins.lock` (empty without an entry): changes when a
+    /// reinstall of the same version changed the files.
+    pub sha256: String,
     pub dir: PathBuf,
     pub manifest: Option<Manifest>,
     pub problem: Option<Problem>,
@@ -98,6 +101,7 @@ pub fn inspect_all(paths: &Paths, cli_version: &str) -> Result<Vec<PluginStatus>
             enabled: st.enabled,
             linked: entry.as_ref().is_some_and(|e| e.linked),
             source: entry.as_ref().map(|e| e.source.clone()).unwrap_or_default(),
+            sha256: entry.as_ref().map(|e| e.sha256.clone()).unwrap_or_default(),
             dir: dir.clone(),
             manifest: None,
             problem: None,
@@ -113,7 +117,15 @@ pub fn inspect_all(paths: &Paths, cli_version: &str) -> Result<Vec<PluginStatus>
             match (&entry, &lock) {
                 (_, Err(e)) => problem(ProblemKind::Checksum, e.to_string()),
                 (None, _) => problem(ProblemKind::Checksum, "no entry in plugins.lock".into()),
-                (Some(e), _) if !e.linked => match sha256_tree(&dir) {
+                // Without the Finder's files first; the whole tree for a lock written when they
+                // were still hashed.
+                (Some(e), _) if !e.linked => match sha256_tree_without_junk(&dir).and_then(|h| {
+                    if h == e.sha256 {
+                        Ok(h)
+                    } else {
+                        sha256_tree(&dir)
+                    }
+                }) {
                     Ok(h) if h == e.sha256 => None,
                     Ok(_) => problem(
                         ProblemKind::Checksum,
@@ -516,6 +528,7 @@ impl PluginRegistry {
                     plugin: plugin.clone(),
                     version: st.version.clone(),
                     root: st.dir.clone(),
+                    sha256: st.sha256.clone(),
                     decl: d.clone(),
                     permissions_env: m.permissions.env.clone(),
                     user_env: user_env.clone(),
@@ -529,6 +542,7 @@ impl PluginRegistry {
                     plugin: plugin.clone(),
                     version: st.version.clone(),
                     root: st.dir.clone(),
+                    sha256: st.sha256.clone(),
                     decl: d.clone(),
                     permissions_env: m.permissions.env.clone(),
                     user_env: user_env.clone(),

@@ -53,6 +53,8 @@ pub enum AgentEvent {
     },
     Text(String),
     Retry(String),
+    /// The provider refused the request: the plan's usage is used up.
+    UsageLimit(String),
     Finished {
         ok: bool,
         text: String,
@@ -63,18 +65,21 @@ pub enum AgentEvent {
 /// The events in one output line; empty when the line is not a JSON object.
 ///
 /// A recognised line that carries nothing to report (the user prompt, thinking) is also empty.
-/// An object that is not one of the known event shapes is [`AgentEvent::Other`].
+/// An object that is not one of the known event shapes, a `system` line other than `init`, and
+/// an allowed rate-limit report are [`AgentEvent::Other`].
 pub fn parse_line(line: &str) -> Vec<AgentEvent> {
     match classify(line) {
         Parsed::NotObject => Vec::new(),
         Parsed::Unknown => vec![AgentEvent::Other],
         Parsed::Known(events) => events
             .into_iter()
-            .map(|event| match event {
-                StreamEvent::Public(event) => event,
+            .filter_map(|event| match event {
+                StreamEvent::Public(event) => Some(event),
                 StreamEvent::AgyIdlessFinished { .. } => {
-                    AgentEvent::ToolFinished { id: String::new() }
+                    Some(AgentEvent::ToolFinished { id: String::new() })
                 }
+                StreamEvent::Background(_) => Some(AgentEvent::Other),
+                StreamEvent::NewRound => None,
             })
             .collect(),
     }
@@ -99,8 +104,11 @@ pub struct StreamState {
     /// Character count of `assistant` so `add_text` trims only past twice [`TEXT_CAP`].
     assistant_chars: usize,
     retries: String,
+    usage_limit: Option<String>,
     /// Set by the result event. `ok` is the verdict; the string is the result text.
     result: Option<(bool, String)>,
+    /// The status line for the background tasks still running; `None` when there are none.
+    background: Option<String>,
 }
 
 #[derive(Debug)]
@@ -123,6 +131,9 @@ impl StreamState {
                     StreamEvent::AgyIdlessFinished { name, detail } => {
                         self.on_agy_idless_finished(name, detail);
                     }
+                    StreamEvent::Background(waiting) => self.background = waiting,
+                    // The agent went on after a result, so that was not its last one.
+                    StreamEvent::NewRound => self.result = None,
                 }
             }
         }
@@ -138,6 +149,11 @@ impl StreamState {
         !self.open.is_empty()
     }
 
+    /// Claude Code has background tasks and will start another round when one ends.
+    pub fn background_running(&self) -> bool {
+        self.background.is_some()
+    }
+
     /// Tool calls started so far.
     pub fn tool_calls(&self) -> usize {
         self.tool_calls
@@ -146,11 +162,20 @@ impl StreamState {
     /// What the agent is doing, for example `shell: cargo test` or `edit: src/a.rs`.
     /// One line, at most 120 characters. Stays on the latest tool after it finishes,
     /// and moves back to an older tool when that one is the one still running.
+    /// With no tool open, the background tasks being waited for come first.
     pub fn last_action(&self) -> Option<&str> {
-        self.last_action.as_deref()
+        self.background
+            .as_deref()
+            .filter(|_| self.open.is_empty())
+            .or(self.last_action.as_deref())
     }
 
-    /// `Some(ok)` after the final result event.
+    /// Set when the stream itself said the usage limit was hit, not merely quoted such words.
+    pub fn usage_limit(&self) -> Option<&str> {
+        self.usage_limit.as_deref()
+    }
+
+    /// `Some(ok)` after a result event, until a new round starts.
     pub fn finished(&self) -> Option<bool> {
         self.result.as_ref().map(|(ok, _)| *ok)
     }
@@ -184,6 +209,10 @@ impl StreamState {
             AgentEvent::ToolFinished { id } => self.on_tool_finished(&id),
             AgentEvent::Text(text) => self.add_text(&text),
             AgentEvent::Retry(message) => self.add_retry(&message),
+            AgentEvent::UsageLimit(message) => {
+                self.add_retry(&message);
+                self.usage_limit = Some(message);
+            }
             AgentEvent::Finished { ok, text } => self.on_finished(ok, text),
         }
     }
@@ -332,6 +361,10 @@ enum StreamEvent {
         name: String,
         detail: String,
     },
+    /// The complete list of background tasks, as a status line.
+    Background(Option<String>),
+    /// The start of a turn of the main agent.
+    NewRound,
 }
 
 enum Parsed {
@@ -393,17 +426,27 @@ fn classify_agy(event: &str, value: &Value) -> Option<Parsed> {
 
 fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
     let parsed = match typ {
-        "system" => {
-            if value.get("subtype").and_then(Value::as_str) == Some("init") {
-                public_events(vec![AgentEvent::Started {
+        "system" => match value.get("subtype").and_then(Value::as_str) {
+            Some("init") => Parsed::Known(vec![
+                StreamEvent::NewRound,
+                StreamEvent::Public(AgentEvent::Started {
                     model: model_of(value.get("model")),
-                }])
-            } else {
-                public_events(vec![])
+                }),
+            ]),
+            Some("background_tasks_changed") => {
+                Parsed::Known(vec![StreamEvent::Background(waiting_line(value))])
             }
-        }
+            _ => public_events(vec![AgentEvent::Other]),
+        },
+        "rate_limit_event" => public_events(vec![rate_limit(value)]),
         "user" => public_events(content_events(value, false)),
-        "assistant" => public_events(content_events(value, true)),
+        "assistant" => {
+            let new_round = (!from_subagent(value)).then_some(StreamEvent::NewRound);
+            let events = content_events(value, true)
+                .into_iter()
+                .map(StreamEvent::Public);
+            Parsed::Known(new_round.into_iter().chain(events).collect())
+        }
         "thinking" => public_events(vec![]),
         "error" => public_events(vec![AgentEvent::Retry(
             agent_error_text(value).unwrap_or_default(),
@@ -411,13 +454,40 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
         "tool_call" => public_events(tool_call_events(value)),
         "retry" => public_events(vec![AgentEvent::Retry(retry_message(value))]),
         "result" => {
-            let ok = !is_error(value);
+            let ok = !is_error(value)
+                && value
+                    .get("subtype")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s == "success");
             let text = value.get("result").map(value_text).unwrap_or_default();
             public_events(vec![AgentEvent::Finished { ok, text }])
         }
         _ => return None,
     };
     Some(parsed)
+}
+
+/// Claude Code reports its limits on every run; only `rejected` means it was refused.
+fn rate_limit(value: &Value) -> AgentEvent {
+    let info = value.get("rate_limit_info");
+    let field = |key: &str| info.and_then(|i| i.get(key));
+    // With overage in use the run goes on although the plan's own limit is reached.
+    if field("status").and_then(Value::as_str) != Some("rejected")
+        || field("isUsingOverage").and_then(Value::as_bool) == Some(true)
+    {
+        return AgentEvent::Other;
+    }
+    let mut text = "usage limit reached".to_string();
+    if let Some(kind) = field("rateLimitType").and_then(Value::as_str) {
+        text.push_str(&format!(" ({})", cut_start(&one_line(kind), NAME_CAP)));
+    }
+    if let Some(at) = field("resetsAt")
+        .and_then(Value::as_i64)
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+    {
+        text.push_str(&format!(", resets at {}", at.format("%Y-%m-%d %H:%M UTC")));
+    }
+    AgentEvent::UsageLimit(text)
 }
 
 fn step_events(value: &Value) -> Vec<StreamEvent> {
@@ -533,7 +603,27 @@ fn error_text(value: &Value) -> String {
     value_text(value)
 }
 
+fn from_subagent(value: &Value) -> bool {
+    value
+        .get("parent_tool_use_id")
+        .is_some_and(|id| !id.is_null())
+}
+
+fn waiting_line(value: &Value) -> Option<String> {
+    let tasks = value.get("tasks").and_then(Value::as_array)?;
+    if tasks.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = tasks
+        .iter()
+        .filter_map(|task| task.get("description").and_then(Value::as_str))
+        .collect();
+    Some(action_line("waiting for", &names.join(", ")))
+}
+
 fn content_events(value: &Value, assistant: bool) -> Vec<AgentEvent> {
+    // A sub-agent's words are not this agent's answer. Its tool calls still show as activity.
+    let assistant = assistant && !from_subagent(value);
     let Some(content) = value.pointer("/message/content") else {
         return Vec::new();
     };
@@ -878,6 +968,45 @@ mod tests {
 {"event": "step_update", "step_update": {"conversation_id": "e5eafc32-e5fd-4cb8-811e-b42d75c66a00", "step_index": 8, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "done"}}
 {"event": "step_update", "step_update": {"conversation_id": "e5eafc32-e5fd-4cb8-811e-b42d75c66a00", "step_index": 8, "state": "DONE", "step_type": "agent_response", "text_delta": "\n", "duration_seconds": 1.351014, "usage": {"input_tokens": 2143, "output_tokens": 17, "thinking_tokens": 15, "cache_read_tokens": 11920, "total_tokens": 2160}}}
 {"event": "result", "result": {"conversation_id": "e5eafc32-e5fd-4cb8-811e-b42d75c66a00", "status": "SUCCESS", "response": "done\n", "duration_seconds": 13.87977, "num_turns": 1, "usage": {"input_tokens": 31736, "output_tokens": 828, "thinking_tokens": 557, "cache_read_tokens": 23665, "total_tokens": 32564}}}"#;
+
+    #[test]
+    fn a_claude_round_after_a_background_task_replaces_the_first_result() {
+        let mut state = StreamState::default();
+        let first = [
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ba5m6kki7","task_type":"local_bash","description":"Run delayed write","start_time":1797977284975}]}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"ba5m6kki7","tool_use_id":"toolu_1","is_backgrounded":true}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"Command running in background"}]},"parent_tool_use_id":null}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Started."}]},"parent_tool_use_id":null}"#,
+            r#"{"type":"system","subtype":"post_turn_summary"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Started."}"#,
+        ];
+        first.iter().for_each(|line| state.push_line(line));
+        assert_eq!(state.finished(), Some(true));
+        assert!(state.background_running());
+        assert_eq!(state.last_action(), Some("waiting for: Run delayed write"));
+
+        state.push_line(r#"{"type":"system","subtype":"task_updated","task_id":"ba5m6kki7"}"#);
+        state.push_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#);
+        assert!(!state.background_running());
+        assert_eq!(state.finished(), Some(true));
+        state.push_line(r#"{"type":"system","subtype":"init","model":"claude-haiku-5-5"}"#);
+        assert_eq!(state.finished(), None);
+
+        state.push_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"/work/done2.txt"}}]},"parent_tool_use_id":null}"#);
+        assert!(state.tool_running());
+        state.push_line(r#"{"type":"user","message":{"content":[{"tool_use_id":"toolu_2","type":"tool_result","content":"finished"}]},"parent_tool_use_id":null}"#);
+        state.push_line(r#"{"type":"result","subtype":"success","is_error":false,"result":"done2.txt holds finished."}"#);
+        state.push_line(r#"{"type":"system","subtype":"task_summary"}"#);
+        assert_eq!(state.finished(), Some(true));
+        assert_eq!(state.final_text(), "done2.txt holds finished.");
+    }
+
+    #[test]
+    fn a_rejected_rate_limit_paid_by_overage_is_not_a_usage_limit() {
+        let mut state = StreamState::default();
+        state.push_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","isUsingOverage":true}}"#);
+        assert_eq!(state.usage_limit(), None);
+    }
 
     fn lines(fixture: &str) -> Vec<&str> {
         fixture
@@ -1971,5 +2100,77 @@ mod tests {
                 text: "ok".into(),
             }]
         );
+    }
+
+    const CLAUDE: &str = include_str!("../testdata/claude_stream.jsonl");
+
+    #[test]
+    fn claude_stream_shows_actions_open_tools_and_the_answer() {
+        let mut state = StreamState::default();
+        let mut seen = Vec::new();
+        for line in lines(CLAUDE) {
+            state.push_line(line);
+            seen.push((
+                state.tool_running(),
+                state.last_action().map(str::to_string),
+            ));
+        }
+        let at = |i: usize| (seen[i].0, seen[i].1.as_deref());
+        assert_eq!(at(3), (true, Some("Read: /work/a.txt")));
+        assert_eq!(at(6), (false, Some("Read: /work/a.txt")));
+        assert_eq!(at(7), (true, Some("Bash: sleep 2; echo done")));
+        assert_eq!(at(8), (true, Some("Write: /work/b.txt")));
+        // Bash is done, Write is still open.
+        assert_eq!(at(9), (true, Some("Write: /work/b.txt")));
+        assert_eq!(at(10), (false, Some("Write: /work/b.txt")));
+        assert_eq!(state.tool_calls(), 3);
+        assert_eq!(state.finished(), Some(true));
+        assert_eq!(state.final_text(), "Done.");
+        assert_eq!(state.usage_limit(), None);
+        for line in lines(CLAUDE) {
+            if line.contains(r#""type": "rate_limit_event""#)
+                || line.contains("task_summary")
+                || line.contains("hook_")
+                || line.contains("post_turn_summary")
+            {
+                assert_eq!(parse_line(line), vec![AgentEvent::Other], "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn claude_rate_limit_counts_only_when_rejected() {
+        for status in ["allowed", "allowed_warning"] {
+            let line = format!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"{status}","resetsAt":1797991200}}}}"#
+            );
+            assert_eq!(parse_line(&line), vec![AgentEvent::Other]);
+        }
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797991200,"rateLimitType":"five_hour"}}"#,
+        );
+        let limit = state.usage_limit().unwrap();
+        assert!(
+            limit.starts_with("usage limit reached (five_hour), resets at 20"),
+            "{limit}"
+        );
+        assert_eq!(state.final_text(), limit);
+        assert_eq!(
+            parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#),
+            vec![AgentEvent::UsageLimit("usage limit reached".into())]
+        );
+    }
+
+    #[test]
+    fn claude_error_subtypes_and_subagent_text() {
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"inner"},{"type":"tool_use","id":"s1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":"t0"}"#,
+        );
+        assert!(state.tool_running());
+        assert_eq!(state.final_text(), "");
+        state.push_line(r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#);
+        assert_eq!(state.finished(), Some(false));
     }
 }

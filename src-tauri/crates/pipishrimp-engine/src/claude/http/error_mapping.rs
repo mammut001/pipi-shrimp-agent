@@ -15,6 +15,8 @@ pub enum ClaudeHttpError {
     },
     RateLimit {
         retry_after: Option<u64>,
+        /// What the provider said (the status and the start of its body).
+        detail: Option<String>,
     },
     Validation {
         field: String,
@@ -45,8 +47,12 @@ impl ClaudeHttpError {
     /// Fill in the wait from the `Retry-After` header when the body did not give one.
     pub fn with_retry_after_header(self, seconds: Option<u64>) -> Self {
         match self {
-            ClaudeHttpError::RateLimit { retry_after: None } => ClaudeHttpError::RateLimit {
+            ClaudeHttpError::RateLimit {
+                retry_after: None,
+                detail,
+            } => ClaudeHttpError::RateLimit {
                 retry_after: seconds,
+                detail,
             },
             other => other,
         }
@@ -78,11 +84,18 @@ impl ClaudeHttpError {
                     .clone()
                     .unwrap_or_else(|| "Authentication failed".to_string()),
             ),
-            ClaudeHttpError::RateLimit { retry_after } => {
-                AppError::ProcessError(match retry_after {
+            ClaudeHttpError::RateLimit {
+                retry_after,
+                detail,
+            } => {
+                let mut message = match retry_after {
                     Some(seconds) => format!("Rate limited. Retry after {}s", seconds),
                     None => "Rate limited by provider".to_string(),
-                })
+                };
+                if let Some(d) = detail {
+                    message = format!("{message}: {d}");
+                }
+                AppError::ProcessError(message)
             }
             ClaudeHttpError::Validation { field, message } => {
                 AppError::InvalidInput(format!("{}: {}", field, sanitize_provider_message(message)))
@@ -119,8 +132,15 @@ impl std::fmt::Display for ClaudeHttpError {
                     provider_message.as_deref().unwrap_or("unauthorized")
                 )
             }
-            ClaudeHttpError::RateLimit { retry_after } => {
-                write!(f, "rate limited (retry_after={:?})", retry_after)
+            ClaudeHttpError::RateLimit {
+                retry_after,
+                detail,
+            } => {
+                write!(f, "rate limited (retry_after={:?})", retry_after)?;
+                match detail {
+                    Some(d) => write!(f, ": {d}"),
+                    None => Ok(()),
+                }
             }
             ClaudeHttpError::Validation { field, message } => {
                 write!(f, "validation error on {}: {}", field, message)
@@ -187,6 +207,13 @@ pub fn map_http_status(status: u16, body: Option<&str>) -> ClaudeHttpError {
     let sanitized = body
         .map(sanitize_provider_message)
         .filter(|m| !m.is_empty());
+    let quoted = match &sanitized {
+        Some(body) => {
+            let body: String = body.chars().take(MAX_QUOTED_BODY_CHARS).collect();
+            format!("HTTP {status}: {body}")
+        }
+        None => format!("HTTP {status}"),
+    };
     match status {
         400 | 422 => ClaudeHttpError::Validation {
             field: "request".to_string(),
@@ -195,13 +222,19 @@ pub fn map_http_status(status: u16, body: Option<&str>) -> ClaudeHttpError {
         401 | 403 => ClaudeHttpError::Auth {
             provider_message: sanitized,
         },
+        // No credit left: waiting does not help.
+        429 if out_of_credit(body) => ClaudeHttpError::Provider {
+            provider: "http".to_string(),
+            message: format!("insufficient_quota: {quoted}"),
+        },
         // 529 is Anthropic's "overloaded": the same wait-and-retry situation as a rate limit.
         429 | 529 => ClaudeHttpError::RateLimit {
             retry_after: extract_retry_after(body),
+            detail: Some(quoted),
         },
         500..=599 => ClaudeHttpError::Network {
             retryable: true,
-            detail: Some(format!("HTTP {status}")),
+            detail: Some(quoted),
         },
         _ => ClaudeHttpError::Provider {
             provider: "http".to_string(),
@@ -211,6 +244,30 @@ pub fn map_http_status(status: u16, body: Option<&str>) -> ClaudeHttpError {
             },
         },
     }
+}
+
+/// Only the exact code or clear credit text: Gemini's ordinary per-minute limit also speaks of
+/// quota and billing, and it does recover.
+fn out_of_credit(body: Option<&str>) -> bool {
+    let Some(body) = body else {
+        return false;
+    };
+    let json = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    if ["/error/code", "/error/type"]
+        .iter()
+        .any(|p| json.pointer(p).and_then(|v| v.as_str()) == Some("insufficient_quota"))
+    {
+        return true;
+    }
+    let text = body.to_ascii_lowercase();
+    [
+        "insufficient balance",
+        "insufficient credit",
+        "insufficient funds",
+        "credit balance is too low",
+    ]
+    .iter()
+    .any(|k| text.contains(k))
 }
 
 /// AUDIT-FIX [fix-2#13] — Previous implementation filtered ALL digits out
@@ -266,12 +323,17 @@ pub fn sanitize_provider_message(message: &str) -> String {
         Regex::new(r"(?i)\bsk-[a-z0-9_-]{8,}\b").expect("api key redaction regex should compile")
     });
 
+    static GOOGLE_KEY_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"AIza[0-9A-Za-z_-]{20,}").expect("google key redaction regex should compile")
+    });
+
     // Provider bodies can echo request headers back. Replace the secret itself, not just label it:
     // the old `.replace("Bearer ", ...)` left the token in the text that reaches logs and telemetry.
     let redacted = AUTH_HEADER_RE.replace_all(message, "$1[redacted]");
     let redacted = X_API_KEY_HEADER_RE.replace_all(&redacted, "$1[redacted]");
     let redacted = BEARER_TOKEN_RE.replace_all(&redacted, "Bearer [redacted]");
     let redacted = API_KEY_RE.replace_all(&redacted, "[redacted]");
+    let redacted = GOOGLE_KEY_RE.replace_all(&redacted, "[redacted]");
 
     // The whole message on one line (a pretty-printed JSON body used to shrink to "{"), capped.
     let one_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -279,6 +341,8 @@ pub fn sanitize_provider_message(message: &str) -> String {
 }
 
 const MAX_PROVIDER_MESSAGE_CHARS: usize = 600;
+/// Of a 429 or 5xx body, what the user is shown.
+const MAX_QUOTED_BODY_CHARS: usize = 300;
 
 #[cfg(test)]
 mod tests {
@@ -306,7 +370,7 @@ mod tests {
         let _ = timeout_error;
         let mapped = map_http_status(429, Some("retry_after=12"));
         match mapped {
-            ClaudeHttpError::RateLimit { retry_after } => assert_eq!(retry_after, Some(12)),
+            ClaudeHttpError::RateLimit { retry_after, .. } => assert_eq!(retry_after, Some(12)),
             _ => panic!("expected rate limit"),
         }
         assert!(matches!(
@@ -412,14 +476,38 @@ mod tests {
         }
         .overloaded());
         match map_http_status(429, Some("{}")).with_retry_after_header(Some(30)) {
-            ClaudeHttpError::RateLimit { retry_after } => assert_eq!(retry_after, Some(30)),
+            ClaudeHttpError::RateLimit { retry_after, .. } => assert_eq!(retry_after, Some(30)),
             other => panic!("{other:?}"),
         }
         // a wait given in the body wins over the header
         match map_http_status(429, Some(r#"{"retry_after": 7}"#)).with_retry_after_header(Some(30))
         {
-            ClaudeHttpError::RateLimit { retry_after } => assert_eq!(retry_after, Some(7)),
+            ClaudeHttpError::RateLimit { retry_after, .. } => assert_eq!(retry_after, Some(7)),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_429_or_5xx_keeps_what_the_provider_said() {
+        let ollama = r#"{"error":"model requires more system memory than is available"}"#;
+        let e = map_http_status(500, Some(ollama));
+        assert!(e.overloaded());
+        assert!(e.to_string().contains("more system memory"), "{e}");
+
+        let gemini = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details","status":"RESOURCE_EXHAUSTED"}}"#;
+        let e = map_http_status(429, Some(gemini));
+        assert!(e.retryable() && e.overloaded());
+        assert!(e.to_string().contains("current quota"), "{e}");
+
+        let openai = r#"{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}"#;
+        let e = map_http_status(429, Some(openai));
+        assert!(!e.retryable() && !e.overloaded());
+        assert!(e.to_string().contains("insufficient_quota"), "{e}");
+
+        let key = format!("AIza{}", "a1".repeat(18));
+        let long = format!("bad key {key} {}", "x".repeat(1000));
+        let e = map_http_status(503, Some(&long)).to_string();
+        assert!(!e.contains(&key), "{e}");
+        assert!(e.chars().count() < 400, "{e}");
     }
 }

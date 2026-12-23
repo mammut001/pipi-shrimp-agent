@@ -73,6 +73,11 @@ enum Internal {
     Note(String),
     /// A `!command` finished: (command, output, exit code).
     ShellDone(String, String, Option<i32>),
+    /// `/compact` answered: (session id, result).
+    Compacted(
+        String,
+        Result<pipishrimp_protocol::SessionCompactResult, String>,
+    ),
 }
 
 pub async fn run_tui(
@@ -128,13 +133,60 @@ async fn next_event(rx: &mut Option<EventRx>) -> Option<pipishrimp_protocol::Eve
 fn try_resolve(
     store: &dyn SecretStore,
 ) -> Result<crate::onboarding::resolve::Resolved, ResolveError> {
-    let cfg = config::load().ok().flatten();
+    // A file that cannot be read is not "nothing configured": say why.
+    let cfg = config::load().map_err(|e| {
+        let path = config::config_path().unwrap_or_default();
+        ResolveError::Invalid(format!("cannot read {}: {e}", path.display()))
+    })?;
     resolve(
         &Overrides::default(),
         cfg.as_ref(),
         &|k| std::env::var(k).ok(),
         store,
     )
+}
+
+/// What to show about the loaded context: the context files, and plugins or command files that
+/// were skipped (they would otherwise just be missing).
+fn context_notices(context: &session::ContextLoader) -> Vec<String> {
+    let mut lines = context.notices();
+    let warnings = context.plugins().warnings();
+    lines.extend(warnings.iter().map(|w| format!("plugin: {w}")));
+    lines
+}
+
+/// Settings `run` reads once at startup, read again after the config file was repaired.
+fn reload_saved_settings(chat: &mut ChatState) {
+    reload_orchestrator(chat);
+    chat.effort = config::saved_effort(config::load().ok().flatten().as_ref());
+    let mouse = config::load_mouse();
+    if mouse != chat.mouse {
+        chat.mouse = mouse;
+        term::set_mouse_capture(mouse);
+    }
+}
+
+fn reload_orchestrator(chat: &mut ChatState) {
+    chat.agents.cfg = config::load_orchestrator();
+    chat.agents.clamp_selection();
+}
+
+/// Onboarding saved a provider: connect with it.
+async fn finish_onboarding(
+    launcher: &dyn CoreLauncher,
+    chat: &mut ChatState,
+    client: &mut Option<Client>,
+    events: &mut Option<EventRx>,
+    store: &dyn SecretStore,
+) {
+    match try_resolve(store) {
+        Ok(r) => {
+            // Saving may have changed it (another provider drops the suggested worker model).
+            reload_orchestrator(chat);
+            connect(launcher, chat, client, events, Some(&r)).await;
+        }
+        Err(e) => chat.notice(format!("{e}")),
+    }
 }
 
 async fn run(
@@ -156,7 +208,7 @@ async fn run(
     if !login_only {
         chat.context = session::ContextLoader::from_process();
         // Repo-supplied context is untrusted: show what was loaded.
-        chat.startup_notices = chat.context.notices();
+        chat.startup_notices = context_notices(&chat.context);
         chat.cwd = std::env::current_dir().ok();
         chat.startup_notices
             .extend(STARTUP_NOTICE.lock().unwrap().take());
@@ -235,6 +287,9 @@ async fn run(
             };
             let code = tokio::select! { _ = term.recv() => 143, _ = hup.recv() => 129 };
             term::restore_terminal();
+            // `agent:<name>` workers have their own process groups. First: the tool kill below
+            // can block.
+            pipishrimp_core::external::kill_live_groups();
             if let Some(pid) = *research.lock().unwrap() {
                 // `research run` takes its own agent down on SIGTERM
                 unsafe { libc::kill(pid as i32, libc::SIGTERM) };
@@ -304,6 +359,10 @@ async fn run(
                                         if let Some(p) = store.file_location(&onboarding::secrets::account_for(out.provider.id)) {
                                             note.push_str(&format!("\nAPI key saved in {} (no OS keychain available)", p.display()));
                                         }
+                                        if let Some(line) = o.env_key_note().or_else(|| o.env_override_note()) {
+                                            note.push('\n');
+                                            note.push_str(&line);
+                                        }
                                         o.saved_note = Some(note);
                                         o.set_saved(r);
                                     }
@@ -311,12 +370,7 @@ async fn run(
                                 OAction::Finished => {
                                     if login_only { break; }
                                     mode = Mode::Chat;
-                                    match try_resolve(store.as_ref()) {
-                                        Ok(r) => {
-                                            connect(launcher, &mut chat, &mut client, &mut events, Some(&r)).await;
-                                        }
-                                        Err(e) => chat.notice(format!("{e}")),
-                                    }
+                                    finish_onboarding(launcher, &mut chat, &mut client, &mut events, store.as_ref()).await;
                                 }
                             }
                         }
@@ -394,6 +448,9 @@ async fn run(
                             chat.shell_running = None;
                             chat.shell_done(&cmd, &out, code);
                         }
+                        Internal::Compacted(sid, r) => {
+                            compaction_done(&mut chat, &client, &sid, r).await;
+                        }
                         Internal::Validation(r) => {
                             if let Mode::Onboard(o) = &mut mode {
                                 o.set_validation(r);
@@ -424,6 +481,7 @@ async fn run(
                             client = None;
                             chat.orch_panel = None;
                             chat.busy = false;
+                            chat.compacting = false;
                             chat.notice("core connection closed");
                         }
                     }
@@ -614,6 +672,36 @@ async fn send_after_turn(chat: &mut ChatState, client: &Option<Client>) {
     }
 }
 
+/// `/compact` finished: the chat is idle again and what was typed meanwhile is sent. After
+/// Esc/Ctrl-C it goes back to the input instead, as with a cancelled turn.
+async fn compaction_done(
+    chat: &mut ChatState,
+    client: &Option<Client>,
+    sid: &str,
+    result: Result<pipishrimp_protocol::SessionCompactResult, String>,
+) {
+    if !chat.compacting || chat.session_id.as_deref() != Some(sid) {
+        return;
+    }
+    let cancelled = chat.cancel_requested;
+    chat.compaction_ended();
+    match result {
+        // The `compaction` event already added the notice.
+        Ok(r) if r.compacted => {}
+        Ok(r) => chat.notice(format!(
+            "nothing compacted: {}",
+            r.reason.unwrap_or_default()
+        )),
+        Err(e) => chat.blocks.push(super::state::Block::Error(e)),
+    }
+    if cancelled {
+        chat.restore_queued("compaction cancelled");
+    } else {
+        chat.queue_due = true;
+        send_after_turn(chat, client).await;
+    }
+}
+
 /// Send one user turn. `display` is what the transcript shows (what the user typed); `prompt` is
 /// what the model receives (differs when a plugin slash command was expanded).
 async fn send_user_turn(
@@ -746,6 +834,15 @@ fn run_user_shell(
 /// Most bytes of one `!command` output kept for display.
 const SHELL_OUTPUT_MAX: usize = 20_000;
 
+/// Put `text`, which was not sent, back into an empty input.
+fn restore_draft(chat: &mut ChatState, text: &str) {
+    if chat.input.is_empty() {
+        chat.input.set(text);
+        // No completion popup over the restored draft.
+        chat.menu_ui.dismissed = Some(text.to_string());
+    }
+}
+
 /// [`send_user_turn`] that says whether the turn was sent.
 async fn try_send_user_turn(
     chat: &mut ChatState,
@@ -774,27 +871,30 @@ async fn try_send_user_turn(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
     // Only what the user typed counts: not command output, goal prompts or plugin templates.
-    let attached = super::mentions::mentioned(display, &cwd);
-    if !attached.is_empty() {
-        let names: Vec<&str> = attached.iter().map(|(r, _)| r.as_str()).collect();
-        chat.notice(format!("attached: {}", names.join(", ")));
+    let mentions = super::mentions::for_turn(display, &cwd);
+    if !mentions.attached.is_empty() {
+        chat.notice(format!("attached: {}", mentions.attached.join(", ")));
     }
-    let prompt = format!("{prompt}{}", super::mentions::attachments(display, &cwd));
-    let (images, notes) = super::mentions::images(display, &cwd);
-    for n in notes {
-        chat.notice(n);
+    let prompt = format!("{prompt}{}", mentions.prompt_suffix);
+    for (raw, why) in &mentions.images.refused {
+        chat.notice(format!("@{raw}: {why}"));
     }
     let mut params = turn_params(&sid, &prompt, Some(chat.mode.permission()), vec![]);
     params.model = chat.model.clone();
     params.overrides.effort = chat.effort.clone();
     params.overrides.system_prompt = chat.context.system_prompt();
     params.overrides.system_prompt_suffix = chat.mode.prompt_suffix().map(str::to_string);
-    params.images = images;
+    params.images = mentions.images.loaded;
     let params = with_orchestrator(
         params,
         chat.agents.enabled().then(|| chat.agents.cfg.clone()),
     );
-    if let Err(e) = c.turn_send_after_turn(params).await {
+    let sent = c.turn_send_after_turn(params).await;
+    // Esc before the turn's first event must name this turn.
+    if let Ok(r) = &sent {
+        chat.turn_id = Some(r.turn_id.clone());
+    }
+    if let Err(e) = sent {
         // The `!command` outputs go with the next attempt instead.
         chat.shell_context = saved_shell;
         chat.busy = false;
@@ -817,11 +917,8 @@ pub(crate) fn stale_empty_sessions(
     list.iter()
         .filter(|s| Some(s.session_id.as_str()) != current)
         .filter(|s| in_scope(s))
-        .filter(|s| s.title.as_deref() == Some("CLI session"))
-        .filter(|s| match (s.created_at, s.updated_at) {
-            (Some(c), Some(u)) => c == u && now_ms - c > MIN_AGE_MS,
-            _ => false,
-        })
+        .filter(|s| crate::session::never_used(s))
+        .filter(|s| s.created_at.is_some_and(|c| now_ms - c > MIN_AGE_MS))
         .take(50)
         .map(|s| s.session_id.clone())
         .collect()
@@ -837,8 +934,11 @@ async fn sweep_empty_sessions(c: &Client, current: Option<&str>) {
         .unwrap_or(0);
     // Only this folder's: another folder's chat (or the desktop app) may still be about to use theirs.
     for id in stale_empty_sessions(&list, now, current, in_this_folder) {
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            c.session_delete_if_empty(&id),
+        )
+        .await;
     }
 }
 
@@ -944,7 +1044,7 @@ async fn change_folder(req: super::cwd::CdRequest, chat: &mut ChatState, client:
             } else {
                 format!("now working in {shown}: new session here")
             });
-            for line in chat.context.notices() {
+            for line in context_notices(&chat.context) {
                 chat.notice(line);
             }
             flush_discards(&c, chat).await;
@@ -962,8 +1062,12 @@ async fn change_folder(req: super::cwd::CdRequest, chat: &mut ChatState, client:
 /// Delete the empty sessions queued in `chat.discard` (best effort, never blocks for long).
 async fn flush_discards(c: &Client, chat: &mut ChatState) {
     for id in chat.discard.drain(..).collect::<Vec<_>>() {
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(2), c.session_delete(&id)).await;
+        // Another process may have used the session since this chat made it.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            c.session_delete_if_empty(&id),
+        )
+        .await;
     }
 }
 
@@ -1010,10 +1114,39 @@ pub(crate) fn session_lines(
         .collect()
 }
 
+/// What `/export` writes. A resumed chat shows only the end of the earlier conversation, so that
+/// part is read back from the core; the second value says why when that was not possible.
+async fn export_text(chat: &mut ChatState, client: Option<&Client>) -> (String, Option<String>) {
+    let Some(resumed) = chat.resumed else {
+        return (chat.transcript_markdown(), None);
+    };
+    let history = match (client, chat.session_id.as_deref()) {
+        (Some(c), Some(sid)) => c.session_messages(sid).await.map_err(|e| e.to_string()),
+        _ => Err("not connected".to_string()),
+    };
+    match history {
+        Ok(mut messages) => {
+            // Anything stored after the resume is already on screen, in more detail.
+            messages.truncate(resumed.stored);
+            (chat.markdown_after_resume(&messages), None)
+        }
+        Err(why) => {
+            let mut text = chat.transcript_markdown();
+            text.push_str("\n> earlier messages omitted or shortened\n");
+            (text, Some(why))
+        }
+    }
+}
+
 /// Switch to a resumed session and show where the conversation stopped.
 fn apply_resume(chat: &mut ChatState, r: crate::client::ResumeInfo) {
     if let Some(old) = chat.empty_new_session.take() {
-        chat.discard.push(old);
+        // The id typed may have been a prefix of the open session's.
+        if old == r.session_id {
+            chat.empty_new_session = Some(old);
+        } else {
+            chat.discard.push(old);
+        }
     }
     chat.reset_session(r.session_id.clone());
     chat.notice(format!(
@@ -1027,6 +1160,10 @@ fn apply_resume(chat: &mut ChatState, r: crate::client::ResumeInfo) {
             super::state::Block::Assistant(m.text)
         });
     }
+    chat.resumed = (r.message_count > 0).then_some(super::state::Resumed {
+        stored: r.message_count as usize,
+        preloaded: chat.blocks.len(),
+    });
 }
 
 /// The core runs a session's tools in the folder the session was made in, so `/resume` of a
@@ -1052,7 +1189,7 @@ fn follow_session_folder(chat: &mut ChatState, folder: &str) {
     chat.catalog.reset_plugin_entries(entries);
     chat.cwd = Some(dir);
     chat.notice(format!("now working in {shown}: this session's folder"));
-    for line in chat.context.notices() {
+    for line in context_notices(&chat.context) {
         chat.notice(line);
     }
 }
@@ -1083,7 +1220,11 @@ async fn continue_latest(c: &Client, chat: &mut ChatState) {
     let current = chat.session_id.clone();
     let latest = list
         .iter()
-        .filter(|s| in_this_folder(s) && Some(&s.session_id) != current.as_ref())
+        .filter(|s| {
+            in_this_folder(s)
+                && Some(&s.session_id) != current.as_ref()
+                && !crate::session::never_used(s)
+        })
         .max_by_key(|s| s.updated_at.unwrap_or(0));
     match latest {
         None => chat.notice("no earlier session for this folder; starting a new one"),
@@ -1180,6 +1321,34 @@ fn research_command(arg: &str, chat: &mut ChatState, svc: &Services) {
     }
 }
 
+/// Where `/export [file]` writes: in the working folder unless the name says otherwise.
+fn export_path(
+    arg: Option<String>,
+    session: Option<&str>,
+    dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    let name = arg.unwrap_or_else(|| {
+        let sid: String = session.unwrap_or("chat").chars().take(8).collect();
+        format!("pipishrimp-{sid}.md")
+    });
+    super::cwd::join(&name, dir, home)
+}
+
+/// The `/diff` argument as git gets it: git does not expand `~`.
+fn diff_target(
+    arg: Option<String>,
+    dir: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    match arg {
+        Some(a) if a == "~" || a.starts_with("~/") => {
+            super::cwd::join(&a, dir, home).map(|p| Some(p.to_string_lossy().into_owned()))
+        }
+        other => Ok(other),
+    }
+}
+
 /// Returns true to quit.
 #[allow(clippy::too_many_arguments)]
 async fn handle_action(
@@ -1200,7 +1369,13 @@ async fn handle_action(
                 chat.notice("goal dropped (cancelled)");
             }
             if let (Some(c), Some(sid)) = (client.clone(), chat.session_id.clone()) {
-                let tid = chat.turn_id.clone();
+                // A compaction's id is empty: a cancel that arrives after it ended then matches
+                // nothing, so it cannot stop the workers or a turn started since.
+                let tid = if chat.compacting {
+                    Some(String::new())
+                } else {
+                    chat.turn_id.clone()
+                };
                 tokio::spawn(async move {
                     let _ = c.turn_cancel(&sid, tid).await;
                 });
@@ -1222,16 +1397,35 @@ async fn handle_action(
         }
         Action::Offer(effect) => handle_offer_effect(effect, chat, client, svc).await,
         Action::OrchSync(s) => sync_orchestrator(chat, client.as_ref(), &s).await,
-        Action::Submit(text) => send_user_turn(chat, client, &text, &text).await,
+        Action::Submit(text) => {
+            // Nothing to send to: the message stays in the input (and in Up) to send again.
+            if client.is_none() || chat.session_id.is_none() {
+                chat.history.push(&text);
+                restore_draft(chat, &text);
+            }
+            send_user_turn(chat, client, &text, &text).await
+        }
         Action::Steer(text) => {
+            // `@path` is only expanded when a turn is sent: such a message waits for the next one.
+            let cwd = chat
+                .cwd
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            let mentions = !super::mentions::mentioned(&text, &cwd).is_empty();
             // A goal turn's answer is checked for "GOAL MET": a follow-up in the same turn would
             // hide it, so during a goal messages wait in the queue.
-            let accepted = chat.goal.is_none()
+            let accepted = !mentions
+                && !chat.compacting
+                && chat.goal.is_none()
                 && match (client.as_ref(), chat.session_id.clone()) {
                 (Some(c), Some(sid)) => c.turn_inject(&sid, &text).await.unwrap_or(false),
                 _ => false,
             };
             chat.steered(text, accepted);
+            if mentions {
+                chat.notice("queued: sent with its attachment when the turn ends");
+            }
         }
         Action::Shell(cmd) => {
             let dir = chat
@@ -1264,17 +1458,18 @@ async fn handle_action(
             }
             Command::Research(None) => {
                 // The brief is written under .pipishrimp/: keep it out of `git status` from the start.
-                if let Ok(repo) = std::env::current_dir()
+                let repo = std::env::current_dir()
                     .map_err(anyhow::Error::from)
                     .and_then(|d| crate::research::git::toplevel(&d))
-                {
-                    let _ = crate::research::git::exclude_state_dir(&repo);
+                    .ok();
+                if let Some(repo) = &repo {
+                    let _ = crate::research::git::exclude_state_dir(repo);
                 }
                 if chat.busy {
                     chat.notice("a turn is running: /research when it is done");
                 } else {
-                    send_user_turn(chat, client, "/research", crate::research::IDEATION_PROMPT)
-                        .await;
+                    let prompt = crate::research::ideation_prompt(repo.as_deref());
+                    send_user_turn(chat, client, "/research", &prompt).await;
                 }
             }
             Command::Research(Some(arg)) => research_command(&arg, chat, svc),
@@ -1314,13 +1509,26 @@ async fn handle_action(
                     }
                 }
             }
+            // Saving a provider starts a new session: the running turn or workers would be
+            // left behind, as with /new. (Workers of a lost core do not count.)
+            Command::Provider if chat.busy => chat.notice(
+                "a turn is running: cancel it (Esc or Ctrl-C) or wait, then switch sessions",
+            ),
+            Command::Provider if client.is_some() && chat.agents.running_count() > 0 => {
+                chat.notice(
+                    "workers are still running: wait for them or stop them in the agents view, then switch sessions",
+                )
+            }
             Command::Provider => *mode = Mode::Onboard(Box::new(OnboardState::from_process_env())),
             Command::Retry => {
                 if client.is_some() {
                     chat.notice("already connected");
                 } else {
                     match try_resolve(store) {
-                        Ok(r) => connect(launcher, chat, client, events, Some(&r)).await,
+                        Ok(r) => {
+                            reload_saved_settings(chat);
+                            connect(launcher, chat, client, events, Some(&r)).await
+                        }
                         Err(e) => chat.notice(format!("still not ready: {e}\n  fix it, then type /retry (or /provider to reconfigure)")),
                     }
                 }
@@ -1333,17 +1541,22 @@ async fn handle_action(
             // Enter on the picker's "current" entry: nothing to switch, and the provider's own
             // default is not pinned into the config.
             Command::Model(Some(id)) if chat.model.as_deref() == Some(id.as_str()) => {
-                chat.notice(format!("already using {id}"))
+                chat.notice(format!("already using {id}{}", pinned_model_note(chat)))
             }
             // The running turn keeps its model: switching now would price it at the new one.
             Command::Model(Some(_)) if chat.busy => {
                 chat.notice("a turn is running: /model when it is done")
             }
             Command::Model(Some(id)) => {
-                chat.set_price(price_of(&id), cache_price_of(&id));
+                // With a main-agent model saved in /orchestrate, requests (and so the price) do
+                // not follow.
+                if pinned_main_model(chat).is_none() {
+                    chat.set_price(price_of(&id), cache_price_of(&id));
+                    // Drop the previous model's resolved id so status/usage/export update
+                    // immediately.
+                    chat.usage.model = None;
+                }
                 chat.model = Some(id.clone());
-                // Drop the previous model's resolved id so status/usage/export update immediately.
-                chat.usage.model = None;
                 // Non-secret setting only; the API key is never touched here.
                 let saved = match onboarding::config::load() {
                     Ok(Some(mut cfg)) => {
@@ -1352,11 +1565,12 @@ async fn handle_action(
                     }
                     _ => false,
                 };
-                chat.notice(if saved {
+                let what = if saved {
                     format!("model set to {id} (saved as your default)")
                 } else {
                     format!("model set to {id} for this session")
-                });
+                };
+                chat.notice(format!("{what}{}", pinned_model_note(chat)));
             }
             Command::Effort(None) => {
                 // What is actually sent: the chosen level, else PIPISHRIMP_EFFORT, else
@@ -1416,6 +1630,7 @@ async fn handle_action(
                 if let Some(exp) = chat.context.plugins().expand_command(&t) {
                     if chat.busy {
                         chat.notice("a turn is in progress (Ctrl-C to cancel)");
+                        restore_draft(chat, &t);
                     } else {
                         chat.notice(exp.notice);
                         send_user_turn(chat, client, &t, &exp.prompt).await;
@@ -1445,6 +1660,7 @@ async fn handle_action(
             Command::Goal(Some(text)) => {
                 if chat.busy {
                     chat.notice("a turn is in progress (Ctrl-C to cancel)");
+                    restore_draft(chat, &format!("/goal {text}"));
                 } else {
                     chat.goal = Some(super::state::GoalState { text: text.clone(), turns: 1 });
                     let prompt = crate::goal::first_prompt(None, &text);
@@ -1486,19 +1702,24 @@ async fn handle_action(
                     .clone()
                     .or_else(|| std::env::current_dir().ok())
                     .unwrap_or_default();
-                let name = arg.unwrap_or_else(|| {
-                    let sid: String = chat
-                        .session_id
-                        .as_deref()
-                        .unwrap_or("chat")
-                        .chars()
-                        .take(8)
-                        .collect();
-                    format!("pipishrimp-{sid}.md")
-                });
-                let path = dir.join(name);
-                match std::fs::write(&path, chat.transcript_markdown()) {
-                    Ok(()) => chat.notice(format!("saved the conversation to {}", path.display())),
+                let home = super::cwd::home_dir();
+                let sid = chat.session_id.as_deref();
+                let path = match export_path(arg, sid, &dir, home.as_deref()) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        chat.notice(format!("could not export: {e}"));
+                        return false;
+                    }
+                };
+                let (text, partial) = export_text(chat, client.as_ref()).await;
+                match std::fs::write(&path, text) {
+                    Ok(()) => chat.notice(format!(
+                        "saved the conversation to {}{}",
+                        path.display(),
+                        partial
+                            .map(|why| format!(" (earlier messages omitted or shortened: {why})"))
+                            .unwrap_or_default()
+                    )),
                     Err(e) => chat.notice(format!("could not write {}: {e}", path.display())),
                 }
             }
@@ -1508,6 +1729,14 @@ async fn handle_action(
                     .clone()
                     .or_else(|| std::env::current_dir().ok())
                     .unwrap_or_default();
+                let home = super::cwd::home_dir();
+                let arg = match diff_target(arg, &dir, home.as_deref()) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        chat.notice(format!("/diff: {e}"));
+                        return false;
+                    }
+                };
                 match super::diffview::view(&dir, arg.as_deref()) {
                     super::diffview::DiffView::Text(t) => chat.notice(t),
                     super::diffview::DiffView::Patch(p) => {
@@ -1555,15 +1784,17 @@ async fn handle_action(
                         None => chat.notice("no active session"),
                         Some(sid) => {
                             chat.notice("compacting context...");
-                            match c.session_compact(&sid, focus).await {
-                                // The `compaction` event already added the notice.
-                                Ok(r) if r.compacted => {}
-                                Ok(r) => chat.notice(format!(
-                                    "nothing compacted: {}",
-                                    r.reason.unwrap_or_default()
-                                )),
-                                Err(e) => chat.blocks.push(super::state::Block::Error(e.to_string())),
-                            }
+                            chat.compaction_started();
+                            // Off the event loop: it is a whole model request, and Esc/Ctrl-C
+                            // must reach the core meanwhile.
+                            let (c, tx, model) = (c.clone(), svc.int_tx.clone(), chat.model.clone());
+                            tokio::spawn(async move {
+                                let r = c
+                                    .session_compact(&sid, focus, model)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(Internal::Compacted(sid, r));
+                            });
                         }
                     },
                     // Leaving a session while its turn runs would leave that turn working out of
@@ -1575,6 +1806,10 @@ async fn handle_action(
                         chat.notice(
                             "workers are still running: wait for them or stop them in the agents view, then switch sessions",
                         )
+                    }
+                    // Resuming an empty current session would discard the session itself.
+                    Command::Resume(id) if chat.session_id.as_deref() == Some(id.as_str()) => {
+                        chat.notice("already in this session")
                     }
                     Command::Resume(id) => {
                         match c.session_resume(&id).await {
@@ -1743,11 +1978,21 @@ async fn orchestrate(
             hint.map(|h| format!("\n{h}")).unwrap_or_default()
         )
     } else {
-        format!(
-            "orchestrator mode off{}",
-            if saved { "" } else { " (this session only)" }
-        )
+        orchestrator_off_notice(chat.agents.running_count(), saved)
     });
+}
+
+fn orchestrator_off_notice(running: usize, saved: bool) -> String {
+    let mut notice = format!(
+        "orchestrator mode off{}",
+        if saved { "" } else { " (this session only)" }
+    );
+    if running > 0 {
+        notice.push_str(&format!(
+            "; {running} running worker(s) continue, and their results come with your next message"
+        ));
+    }
+    notice
 }
 
 /// Updates the in-memory config, tells the core and saves `settings` (never the API key).
@@ -1761,14 +2006,39 @@ async fn push_orchestrator(
     config::save_orchestrator(settings.clone())
 }
 
+/// The main-agent model saved with `/orchestrate`: while the mode is on, the core uses it
+/// instead of the session's model.
+fn pinned_main_model(chat: &ChatState) -> Option<String> {
+    let cfg = &chat.agents.cfg;
+    cfg.orchestrator_model.clone().filter(|_| cfg.enabled)
+}
+
+/// What `/model` adds when the main agent will not follow it.
+fn pinned_model_note(chat: &ChatState) -> String {
+    pinned_main_model(chat).map_or_else(String::new, |m| {
+        format!(
+            "\nthe main agent still uses {m} while orchestrator mode is on; \
+             `/orchestrate main none` (or Delete in the panel) makes it follow /model"
+        )
+    })
+}
+
 /// Updates the in-memory config and tells the core (no file write).
 async fn sync_orchestrator(
     chat: &mut ChatState,
     client: Option<&Client>,
     settings: &config::OrchestratorSettings,
 ) {
+    let was_pinned = pinned_main_model(chat).is_some();
     chat.agents.cfg = settings.to_protocol();
     chat.agents.clamp_selection();
+    // The main agent follows the session model again: price it as that one.
+    if was_pinned && pinned_main_model(chat).is_none() {
+        if let Some(m) = chat.model.clone() {
+            chat.set_price(price_of(&m), cache_price_of(&m));
+            chat.usage.model = None;
+        }
+    }
     if let Some(c) = client {
         match c.config_set_orchestrator(&chat.agents.cfg).await {
             Ok(()) => {}
@@ -1986,6 +2256,13 @@ mod session_tests {
         config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
     }
     use crate::client::SessionSummary;
+
+    #[test]
+    fn switching_the_orchestrator_off_says_what_happens_to_running_workers() {
+        assert_eq!(orchestrator_off_notice(0, true), "orchestrator mode off");
+        let n = orchestrator_off_notice(2, true);
+        assert!(n.contains("2 running worker(s) continue") && n.contains("next message"));
+    }
 
     fn s(id: &str, title: Option<&str>, updated: i64, folder: Option<&str>) -> SessionSummary {
         SessionSummary {
@@ -2385,5 +2662,586 @@ mod resume_folder_tests {
         let gone = t.path().join("gone");
         let e = session_folder_move(gone.to_str().unwrap(), &b).unwrap_err();
         assert!(e.contains("cannot be opened"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod lost_input_tests {
+    use super::*;
+    use crate::onboarding::secrets::MemorySecretStore;
+    use crate::tui::state::Block;
+
+    async fn act(
+        action: Action,
+        chat: &mut ChatState,
+        client: &mut Option<Client>,
+        events: &mut Option<EventRx>,
+    ) -> Mode {
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        let mut mode = Mode::Chat;
+        let svc = Services {
+            installer: Arc::new(NoInstaller),
+            offer_tx: mpsc::unbounded_channel().0,
+            int_tx: mpsc::unbounded_channel().0,
+            research: Arc::new(std::sync::Mutex::new(None)),
+        };
+        handle_action(
+            action,
+            chat,
+            client,
+            events,
+            &mut mode,
+            &crate::demo::DemoLauncher { speed: 0.0 },
+            &MemorySecretStore::default(),
+            &svc,
+        )
+        .await;
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        mode
+    }
+
+    fn noticed(chat: &ChatState, what: &str) -> bool {
+        chat.blocks
+            .iter()
+            .any(|b| matches!(b, Block::Notice(t) if t.contains(what)))
+    }
+
+    #[tokio::test]
+    async fn resuming_the_current_session_keeps_it() {
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        let mut chat = ChatState::default();
+        let (mut client, mut events) = (None, None);
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        connect(&launcher, &mut chat, &mut client, &mut events, None).await;
+        let id = chat.session_id.clone().unwrap();
+        let resume = Action::Command(Command::Resume(id.clone()));
+        act(resume, &mut chat, &mut client, &mut events).await;
+        assert!(noticed(&chat, "already in this session"));
+        assert!(chat.discard.is_empty());
+        assert_eq!(chat.empty_new_session, Some(id.clone()));
+
+        // Reached by an id prefix, so only the core's answer names the session.
+        let info = crate::client::ResumeInfo {
+            session_id: id.clone(),
+            message_count: 0,
+            recent: vec![],
+            session: None,
+        };
+        apply_resume(&mut chat, info);
+        assert!(chat.discard.is_empty());
+        assert_eq!(chat.empty_new_session, Some(id));
+    }
+
+    #[tokio::test]
+    async fn provider_is_refused_while_a_turn_runs() {
+        let mut chat = ChatState {
+            busy: true,
+            ..Default::default()
+        };
+        let provider = Action::Command(Command::Provider);
+        let mode = act(provider, &mut chat, &mut None, &mut None).await;
+        assert!(matches!(mode, Mode::Chat));
+        assert!(noticed(&chat, "a turn is running"));
+    }
+
+    #[tokio::test]
+    async fn a_message_that_cannot_be_sent_stays_in_the_input() {
+        let mut chat = ChatState::default();
+        let submit = Action::Submit("a long first message".into());
+        act(submit, &mut chat, &mut None, &mut None).await;
+        assert_eq!(chat.input.text(), "a long first message");
+        assert_eq!(chat.history.entries(), ["a long first message"]);
+    }
+
+    #[tokio::test]
+    async fn a_steered_mention_waits_to_be_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("spec.md"), "x").unwrap();
+        let mut chat = ChatState {
+            busy: true,
+            cwd: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let steer = Action::Steer("follow @spec.md".into());
+        act(steer, &mut chat, &mut None, &mut None).await;
+        assert_eq!(chat.queued, ["follow @spec.md"]);
+        assert!(noticed(&chat, "sent with its attachment"));
+    }
+
+    #[tokio::test]
+    async fn a_goal_typed_during_a_turn_goes_back_to_the_input() {
+        let mut chat = ChatState {
+            busy: true,
+            ..Default::default()
+        };
+        let goal = Action::Command(Command::Goal(Some("all tests pass".into())));
+        act(goal, &mut chat, &mut None, &mut None).await;
+        assert_eq!(chat.input.text(), "/goal all tests pass");
+        assert!(chat.goal.is_none());
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use crate::tui::state::Block;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn resumed_chat() -> ChatState {
+        let mut chat = ChatState::default();
+        let recent = pipishrimp_protocol::RecentMessage {
+            role: "assistant".into(),
+            text: "cut short…".into(),
+        };
+        let info = crate::client::ResumeInfo {
+            session_id: "s1".into(),
+            message_count: 4,
+            recent: vec![recent],
+            session: None,
+        };
+        apply_resume(&mut chat, info);
+        chat.blocks.push(Block::User("a new question".into()));
+        chat
+    }
+
+    #[tokio::test]
+    async fn export_after_resume_has_the_whole_conversation_once() {
+        let (t, server_end) = crate::client::DuplexTransport::pair();
+        let (client, events) = Client::connect(Box::new(t));
+        tokio::spawn(async move {
+            let _keep = events;
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let call = json!({"id": "c1", "name": "read_file", "arguments": "{}"});
+                let messages = json!([
+                    {"role": "user", "content": "the first question"},
+                    {"role": "assistant", "content": "", "toolCalls": [call]},
+                    {"role": "tool", "content": "x", "toolCallId": "c1"},
+                    {"role": "assistant", "content": "the whole answer"},
+                    {"role": "user", "content": "a new question"},
+                ]);
+                let m = json!({"id": req["id"], "result": {"messages": messages}});
+                w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let (text, partial) = export_text(&mut resumed_chat(), Some(&client)).await;
+        assert_eq!(partial, None);
+        assert!(text.contains("the first question"), "{text}");
+        assert!(text.contains("the whole answer"), "{text}");
+        assert!(text.contains("(ok)"), "{text}");
+        assert!(!text.contains("cut short"), "{text}");
+        assert_eq!(text.matches("a new question").count(), 1, "{text}");
+    }
+
+    #[tokio::test]
+    async fn export_without_the_history_says_it_is_partial() {
+        let mut chat = resumed_chat();
+        let (text, partial) = export_text(&mut chat, None).await;
+        assert!(partial.is_some());
+        assert!(text.contains("earlier messages omitted"), "{text}");
+        assert!(text.contains("cut short"), "{text}");
+
+        chat.reset_session("s2".into());
+        assert_eq!(export_text(&mut chat, None).await.1, None);
+    }
+}
+
+#[cfg(test)]
+mod session_and_compact_tests {
+    use super::*;
+    use crate::onboarding::secrets::MemorySecretStore;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::{json, Value};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    type Seen = Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// A core that records every request and writes what `answer` returns for it.
+    fn fake_core(
+        mut answer: impl FnMut(&Value) -> Vec<(Value, Value)> + Send + 'static,
+    ) -> (Client, EventRx, Seen) {
+        let (t, server_end) = crate::client::DuplexTransport::pair();
+        let (client, events) = Client::connect(Box::new(t));
+        let seen = Seen::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                log.lock().unwrap().push(req.clone());
+                for (id, result) in answer(&req) {
+                    let m = json!({"id": id, "result": result});
+                    w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+                }
+            }
+        });
+        (client, events, seen)
+    }
+
+    fn request(seen: &Seen, method: &str) -> Option<Value> {
+        let log = seen.lock().unwrap();
+        log.iter().find(|r| r["method"] == method).cloned()
+    }
+
+    fn compact_result(reason: &str) -> Value {
+        json!({"compacted": false, "beforeTokens": 1, "afterTokens": 1,
+               "summarizedMessages": 0, "reason": reason})
+    }
+
+    async fn act(
+        action: Action,
+        chat: &mut ChatState,
+        client: &mut Option<Client>,
+        int_tx: &mpsc::UnboundedSender<Internal>,
+    ) {
+        let svc = Services {
+            installer: Arc::new(NoInstaller),
+            offer_tx: mpsc::unbounded_channel().0,
+            int_tx: int_tx.clone(),
+            research: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let (mut events, mut mode) = (None, Mode::Chat);
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        let store = MemorySecretStore::default();
+        let done = handle_action(
+            action,
+            chat,
+            client,
+            &mut events,
+            &mut mode,
+            &launcher,
+            &store,
+            &svc,
+        );
+        tokio::time::timeout(Duration::from_secs(5), done)
+            .await
+            .expect("the event loop is blocked");
+    }
+
+    async fn finish_compaction(
+        rx: &mut mpsc::UnboundedReceiver<Internal>,
+        chat: &mut ChatState,
+        client: &Option<Client>,
+    ) {
+        let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        let Ok(Some(Internal::Compacted(sid, r))) = got else {
+            panic!("no compaction result");
+        };
+        compaction_done(chat, client, &sid, r).await;
+    }
+
+    fn chat() -> ChatState {
+        ChatState {
+            session_id: Some("s1".into()),
+            model: Some("model-in-use".into()),
+            turn_id: Some("earlier-turn".into()),
+            empty_new_session: Some("s1".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_can_be_stopped_and_keeps_the_typed_message() {
+        let mut pending = Value::Null;
+        let (client, _events, seen) = fake_core(move |req| match req["method"].as_str() {
+            Some("session.compact") => {
+                pending = req["id"].clone();
+                vec![]
+            }
+            Some("turn.cancel") => vec![
+                (req["id"].clone(), json!({"cancelled": true})),
+                (pending.clone(), compact_result("cancelled")),
+            ],
+            _ => vec![],
+        });
+        let mut client = Some(client);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut chat = chat();
+        let compact = Action::Command(Command::Compact(None));
+        act(compact, &mut chat, &mut client, &tx).await;
+        assert!(chat.busy && chat.compacting);
+        assert_eq!(chat.empty_new_session.as_deref(), Some("s1"));
+
+        let steer = Action::Steer("typed meanwhile".into());
+        act(steer, &mut chat, &mut client, &tx).await;
+        assert_eq!(chat.queued, ["typed meanwhile"]);
+
+        let esc = chat.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(esc, Action::Cancel);
+        act(esc, &mut chat, &mut client, &tx).await;
+        finish_compaction(&mut rx, &mut chat, &client).await;
+
+        assert!(!chat.busy && !chat.compacting);
+        assert_eq!(chat.input.text(), "typed meanwhile");
+        let cancel = request(&seen, "turn.cancel").unwrap();
+        assert_eq!(cancel["params"]["turnId"], "", "{cancel}");
+        let sent = request(&seen, "session.compact").unwrap();
+        assert_eq!(sent["params"]["model"], "model-in-use");
+        assert!(request(&seen, "turn.inject").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_message_typed_during_a_compaction_is_sent_after_it() {
+        let (client, _events, seen) = fake_core(|req| match req["method"].as_str() {
+            Some("session.compact") => vec![(req["id"].clone(), compact_result("too short"))],
+            Some("turn.send") => vec![(req["id"].clone(), json!({"turnId": "t2"}))],
+            _ => vec![],
+        });
+        let mut client = Some(client);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut chat = chat();
+        let compact = Action::Command(Command::Compact(None));
+        act(compact, &mut chat, &mut client, &tx).await;
+        let steer = Action::Steer("typed meanwhile".into());
+        act(steer, &mut chat, &mut client, &tx).await;
+        finish_compaction(&mut rx, &mut chat, &client).await;
+
+        let send = request(&seen, "turn.send").expect("queued message sent");
+        assert_eq!(send["params"]["text"], "typed meanwhile");
+        assert!(chat.queued.is_empty() && chat.busy && !chat.compacting);
+    }
+
+    #[tokio::test]
+    async fn esc_before_the_first_event_names_the_new_turn() {
+        let (client, _events, seen) = fake_core(|req| match req["method"].as_str() {
+            Some("turn.send") => vec![(req["id"].clone(), json!({"turnId": "t2"}))],
+            _ => vec![(req["id"].clone(), json!({"cancelled": true}))],
+        });
+        let mut client = Some(client);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut chat = chat();
+        let send = Action::Submit("second message".into());
+        act(send, &mut chat, &mut client, &tx).await;
+        let esc = chat.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(esc, Action::Cancel);
+        act(esc, &mut chat, &mut client, &tx).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while request(&seen, "turn.cancel").is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("no turn.cancel");
+        let cancel = request(&seen, "turn.cancel").unwrap();
+        assert_eq!(cancel["params"]["turnId"], "t2", "{cancel}");
+    }
+
+    #[test]
+    fn export_and_diff_expand_the_home_folder() {
+        use std::path::Path;
+        let (dir, home) = (Path::new("/work"), Path::new("/home/u"));
+        let at = |a: &str| export_path(Some(a.into()), None, dir, Some(home)).unwrap();
+        assert_eq!(at("~/Desktop/chat.md"), home.join("Desktop/chat.md"));
+        assert_eq!(at("My notes.md"), dir.join("My notes.md"));
+        assert_eq!(
+            export_path(None, Some("4fa83d2a-0000"), dir, None).unwrap(),
+            dir.join("pipishrimp-4fa83d2a.md")
+        );
+        assert_eq!(
+            diff_target(Some("~/a b".into()), dir, Some(home)).unwrap(),
+            Some(home.join("a b").to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            diff_target(Some("all".into()), dir, Some(home)).unwrap(),
+            Some("all".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn discarded_sessions_are_only_deleted_when_empty() {
+        let (client, _events, seen) =
+            fake_core(|req| vec![(req["id"].clone(), json!({"deleted": false}))]);
+        let mut chat = ChatState {
+            discard: vec!["x".into()],
+            ..Default::default()
+        };
+        flush_discards(&client, &mut chat).await;
+        let delete = request(&seen, "session.delete").unwrap();
+        assert_eq!(delete["params"]["onlyIfEmpty"], true);
+    }
+
+    #[tokio::test]
+    async fn continue_latest_skips_sessions_nobody_wrote_to() {
+        let folder = std::env::current_dir().unwrap();
+        let (client, _events, seen) = fake_core(move |req| {
+            let result = match req["method"].as_str() {
+                Some("session.list") => json!({"sessions": [
+                    {"sessionId": "empty", "title": "CLI session", "createdAt": 9,
+                     "updatedAt": 9, "projectFolder": folder},
+                    {"sessionId": "used", "title": "fix it", "createdAt": 1,
+                     "updatedAt": 2, "projectFolder": folder},
+                ]}),
+                _ => json!({"sessionId": "used", "messageCount": 2}),
+            };
+            vec![(req["id"].clone(), result)]
+        });
+        let mut chat = ChatState::default();
+        continue_latest(&client, &mut chat).await;
+        let resume = request(&seen, "session.resume").unwrap();
+        assert_eq!(resume["params"]["sessionId"], "used");
+    }
+}
+
+#[cfg(test)]
+mod saved_settings_tests {
+    use super::*;
+    use crate::onboarding::secrets::{account_for, MemorySecretStore};
+
+    fn temp_config() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = Some(dir.path().to_path_buf()));
+        dir
+    }
+
+    fn openai_config(orchestrator: config::OrchestratorSettings) -> config::Config {
+        config::Config {
+            provider: Some("openai".into()),
+            model: Some("m".into()),
+            orchestrator: Some(orchestrator),
+            ..Default::default()
+        }
+    }
+
+    fn openai_store() -> MemorySecretStore {
+        let store = MemorySecretStore::default();
+        store.set(&account_for("openai"), "sk-test").unwrap();
+        store
+    }
+
+    fn stale_chat() -> ChatState {
+        let mut chat = ChatState::default();
+        chat.agents.cfg.enabled = true;
+        chat.agents.cfg.default_worker_model = Some("old-provider-worker".into());
+        chat
+    }
+
+    fn services() -> Services {
+        Services {
+            installer: Arc::new(NoInstaller),
+            offer_tx: mpsc::unbounded_channel().0,
+            int_tx: mpsc::unbounded_channel().0,
+            research: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    async fn command(chat: &mut ChatState, store: &dyn SecretStore, cmd: Command) {
+        let (mut client, mut events) = (None, None);
+        let mut mode = Mode::Chat;
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        handle_action(
+            Action::Command(cmd),
+            chat,
+            &mut client,
+            &mut events,
+            &mut mode,
+            &launcher,
+            store,
+            &services(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_new_provider_replaces_the_worker_model_in_memory_too() {
+        let _dir = temp_config();
+        config::save(&openai_config(config::OrchestratorSettings {
+            enabled: true,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut chat = stale_chat();
+        let (mut client, mut events) = (None, None);
+        let launcher = crate::demo::DemoLauncher { speed: 0.0 };
+        let store = openai_store();
+        finish_onboarding(&launcher, &mut chat, &mut client, &mut events, &store).await;
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        assert!(chat.agents.enabled());
+        assert_eq!(chat.agents.cfg.default_worker_model, None);
+    }
+
+    #[tokio::test]
+    async fn a_broken_config_is_named_and_retry_reads_the_repaired_one() {
+        let dir = temp_config();
+        std::fs::write(dir.path().join("config.toml"), "provider = [broken\n").unwrap();
+        let store = openai_store();
+        assert!(matches!(
+            try_resolve(&store),
+            Err(ResolveError::Invalid(m)) if m.contains("cannot read") && m.contains("config.toml")
+        ));
+        // The user replaces the file: saving never writes over one that cannot be read.
+        std::fs::remove_file(dir.path().join("config.toml")).unwrap();
+        config::save(&openai_config(config::OrchestratorSettings {
+            enabled: true,
+            default_worker_model: Some("repaired-worker".into()),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut chat = ChatState::default();
+        command(&mut chat, &store, Command::Retry).await;
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        assert_eq!(
+            chat.agents.cfg.default_worker_model.as_deref(),
+            Some("repaired-worker")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_says_when_the_main_agent_does_not_follow() {
+        let _dir = temp_config();
+        let mut chat = ChatState {
+            session_id: Some("s1".into()),
+            model: Some("old-model".into()),
+            price: Some((1.0, 2.0)),
+            ..Default::default()
+        };
+        chat.agents.cfg.enabled = true;
+        chat.agents.cfg.orchestrator_model = Some("pinned-main".into());
+        let store = MemorySecretStore::default();
+        command(&mut chat, &store, Command::Model(Some("new-model".into()))).await;
+        assert_eq!(chat.model.as_deref(), Some("new-model"));
+        assert_eq!(chat.price, Some((1.0, 2.0)));
+        let said = format!("{:?}", chat.blocks);
+        assert!(
+            said.contains("still uses pinned-main") && said.contains("/orchestrate main none"),
+            "{said}"
+        );
+        // Unpinned, the session model is what runs, and what is priced.
+        let unpinned = config::OrchestratorSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        sync_orchestrator(&mut chat, None, &unpinned).await;
+        config::TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = None);
+        assert_eq!(chat.price, price_of("new-model"));
+    }
+
+    #[test]
+    fn skipped_command_files_are_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join("cfg/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("Review.md"), "review").unwrap();
+        let mut options = pipishrimp_plugins::LoadOptions::new("0.0.6", vec![]);
+        options.paths = Some(pipishrimp_plugins::Paths {
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+        });
+        options.workdir = Some(dir.path().to_path_buf());
+        let mut context = session::ContextLoader::default();
+        context.set_plugin_options(options);
+        let lines = context_notices(&context);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("plugin: ") && l.contains("Review.md")),
+            "{lines:?}"
+        );
     }
 }

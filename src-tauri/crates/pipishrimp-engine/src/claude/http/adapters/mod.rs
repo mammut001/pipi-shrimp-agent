@@ -10,6 +10,11 @@ mod openai;
 pub use anthropic::AnthropicAdapter;
 pub use openai::OpenAIAdapter;
 
+tokio::task_local! {
+    /// Names of the tools the current request offers. Unset: not known.
+    pub(crate) static OFFERED_TOOLS: Vec<String>;
+}
+
 /// Unified streaming events emitted to frontend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
@@ -52,6 +57,10 @@ pub struct StreamContext {
     pub no_tools: bool,
     /// Last provider finish/stop reason observed while parsing the stream.
     pub finish_reason: Option<String>,
+    /// The last content block was a tool call that got no arguments (Anthropic).
+    pub blank_call: bool,
+    /// A finished tool call block held broken JSON.
+    pub garbled_call: bool,
     /// A provider usage object was seen. The input estimate alone is not usage.
     pub saw_provider_usage: bool,
 }
@@ -89,6 +98,8 @@ impl StreamContext {
             emitted_tool_calls: 0,
             no_tools,
             finish_reason: None,
+            blank_call: false,
+            garbled_call: false,
             saw_provider_usage: false,
         }
     }
@@ -236,6 +247,33 @@ fn finalize_pending_tool_call(tool_call: &mut ToolCall, fallback_index: usize) -
     }
 
     Ok(())
+}
+
+/// The finish reasons that mean the reply ran into a length limit.
+pub(crate) fn is_output_limit(finish_reason: Option<&str>) -> bool {
+    matches!(
+        finish_reason,
+        Some("length" | "max_tokens" | "model_context_window_exceeded")
+    )
+}
+
+/// A tool call cut off by that limit: sending the same request again would cut it again, so
+/// the caller tells the model instead (it matches on `output_limit_tool_call`).
+fn output_limit_error() -> AppError {
+    AppError::ProcessError(
+        "output_limit_tool_call: The reply reached the output limit inside a tool call."
+            .to_string(),
+    )
+}
+
+/// A tool that takes no arguments may stream none at all; its arguments are the empty object.
+fn default_empty_tool_arguments(ctx: &mut StreamContext) {
+    let start = ctx.emitted_tool_calls;
+    for tool_call in ctx.tool_calls.iter_mut().skip(start) {
+        if tool_call.arguments.trim().is_empty() {
+            tool_call.arguments = "{}".to_string();
+        }
+    }
 }
 
 /// Provider adapter trait implemented by each protocol family.

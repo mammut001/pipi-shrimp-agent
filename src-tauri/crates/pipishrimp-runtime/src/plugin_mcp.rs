@@ -32,8 +32,8 @@ use pipishrimp_engine::mcp::protocol::JsonRpcRequest;
 use pipishrimp_plugins::mcp::Placeholders;
 use pipishrimp_plugins::mcp::{McpServerEntry, McpToolDecl, ToolRisk};
 use pipishrimp_plugins::supervisor::{
-    data_dir, log_path, PluginProcess, PluginProcessSpec, ProcessGuard, ProcessState, Supervisor,
-    SupervisorOptions, MAX_LINE_BYTES,
+    data_dir, log_path, Line, PluginProcess, PluginProcessSpec, ProcessGuard, ProcessState,
+    Supervisor, SupervisorOptions,
 };
 use pipishrimp_plugins::{inspect_all, LoadOptions, Paths, PluginRegistry, NOTICE_PREFIX};
 use pipishrimp_protocol::{RiskLevel, ToolCall};
@@ -342,8 +342,12 @@ pub fn format_result(
                 other => format!("[unsupported content block: {}]", sanitize_name(other)),
             });
         }
-    } else if let Some(s) = result.get("structuredContent") {
-        parts.push(s.to_string());
+    }
+    // `content` is required, so a server with only structured data sends it empty.
+    if parts.iter().all(|p| p.trim().is_empty()) {
+        if let Some(s) = result.get("structuredContent").filter(|s| !s.is_null()) {
+            parts = vec![s.to_string()];
+        }
     }
     let mut body = parts.join("\n");
     let source = format!(
@@ -414,8 +418,78 @@ pub(crate) fn plugin_data_dir(paths: Option<&Paths>, plugin: &str) -> String {
 
 #[derive(Debug)]
 enum WireError {
-    Rpc { code: i64, message: String },
+    Rpc {
+        code: i64,
+        message: String,
+    },
     Transport(String),
+    /// The reply to this request was over [`MCP_MAX_LINE_BYTES`] and was discarded.
+    TooLarge,
+}
+
+/// Longest reply line read from a server. Well above what a result is cut or an image limited
+/// to, so a large reply is handled there rather than costing the server its process.
+const MCP_MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+fn too_large_text() -> String {
+    format!(
+        "the reply was larger than {} MiB; ask for less",
+        MCP_MAX_LINE_BYTES / (1024 * 1024)
+    )
+}
+
+/// The top-level `id` of a discarded line, from its two ends, and whether it names a `method`
+/// (a request or notification of the server's, not a reply). Most SDKs write the id first; the
+/// TypeScript one writes it last.
+fn skipped_line_id(head: &str, tail: &str) -> (Option<u64>, bool) {
+    fn number(s: &str) -> Option<u64> {
+        let digits = s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let ends = matches!(s[digits..].trim_start().chars().next(), Some(',' | '}'));
+        s[..digits].parse().ok().filter(|_| ends)
+    }
+    // Keys of the outermost object, as far as the head reaches.
+    let (mut id, mut has_method) = (None, false);
+    let (mut depth, mut i) = (0i32, 0usize);
+    let b = head.as_bytes();
+    while i < b.len() {
+        match b[i] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b'"' => {
+                let start = i + 1;
+                i = start;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if i >= b.len() {
+                    break;
+                }
+                let value = head[i + 1..].trim_start().strip_prefix(':');
+                if let Some(value) = value.filter(|_| depth == 1) {
+                    match &head[start..i] {
+                        "id" => id = number(value.trim_start()),
+                        "method" => has_method = true,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let from_tail = || {
+        let mut s = tail.trim_end().strip_suffix('}')?.trim_end();
+        if let Some(rest) = s.strip_suffix("\"2.0\"") {
+            let rest = rest.trim_end().strip_suffix(':')?.trim_end();
+            let rest = rest.strip_suffix("\"jsonrpc\"")?.trim_end();
+            s = rest.strip_suffix(',')?.trim_end();
+        }
+        let key = s.trim_end_matches(|c: char| c.is_ascii_digit());
+        let n = s[key.len()..].parse().ok()?;
+        let key = key.trim_end().strip_suffix(':')?.trim_end();
+        key.ends_with("\"id\"").then_some(n)
+    };
+    (id.or_else(from_tail), has_method)
 }
 
 impl std::fmt::Display for WireError {
@@ -423,6 +497,7 @@ impl std::fmt::Display for WireError {
         match self {
             Self::Rpc { code, message } => write!(f, "server error {code}: {message}"),
             Self::Transport(m) => f.write_str(m),
+            Self::TooLarge => f.write_str(&too_large_text()),
         }
     }
 }
@@ -449,13 +524,34 @@ async fn send_notification(proc: &mut PluginProcess, method: &str, params: Optio
     let _ = tokio::time::timeout(Duration::from_secs(1), proc.send_line(&v.to_string())).await;
 }
 
+async fn refuse_request(proc: &mut PluginProcess, req_id: Value) {
+    let reply = json!({"jsonrpc": "2.0", "id": req_id,
+        "error": {"code": -32601, "message": "this client does not support server requests"}});
+    let _ = tokio::time::timeout(Duration::from_secs(1), proc.send_line(&reply.to_string())).await;
+}
+
 /// Read lines until the response to `id`. Stale responses (an earlier cancelled call),
 /// notifications and non-JSON noise are skipped; server-to-client requests are refused.
 async fn wait_response(proc: &mut PluginProcess, id: u64) -> Result<Value, WireError> {
     let mut junk = 0usize;
     loop {
-        let line = match proc.recv_line(MAX_LINE_BYTES).await {
-            Ok(Some(l)) => l,
+        let line = match proc.recv_line_or_skip(MCP_MAX_LINE_BYTES).await {
+            Ok(Some(Line::Text(l))) => l,
+            Ok(Some(Line::TooLong { head, tail })) => {
+                match skipped_line_id(&head, &tail) {
+                    (Some(reply), false) if reply == id => return Err(WireError::TooLarge),
+                    (Some(request), true) => refuse_request(proc, json!(request)).await,
+                    // a late reply to a cancelled call, or a notification
+                    (Some(_), false) | (None, true) => {}
+                    (None, false) => junk += 1,
+                }
+                if junk > MAX_JUNK_LINES {
+                    return Err(WireError::Transport(
+                        "the server keeps writing non-JSON text on stdout".into(),
+                    ));
+                }
+                continue;
+            }
             Ok(None) => {
                 return Err(WireError::Transport(
                     "the server closed its output (it exited)".into(),
@@ -479,13 +575,7 @@ async fn wait_response(proc: &mut PluginProcess, id: u64) -> Result<Value, WireE
         let has_method = v.get("method").is_some();
         if has_method {
             if let Some(req_id) = v.get("id") {
-                let reply = json!({"jsonrpc": "2.0", "id": req_id,
-                    "error": {"code": -32601, "message": "this client does not support server requests"}});
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(1),
-                    proc.send_line(&reply.to_string()),
-                )
-                .await;
+                refuse_request(proc, req_id.clone()).await;
             }
             continue;
         }
@@ -809,6 +899,10 @@ impl ServerHandle {
         matches!(&self.sup, Ok(s) if s.status().state == ProcessState::Running)
     }
 
+    fn is_failed(&self) -> bool {
+        matches!(&self.sup, Ok(s) if s.status().state == ProcessState::Failed)
+    }
+
     fn is_not_started(&self) -> bool {
         matches!(&self.sup, Ok(s) if s.status().state == ProcessState::NotStarted)
     }
@@ -906,6 +1000,12 @@ impl ServerHandle {
                 Err(e) => return Err(self.unavailable(e.to_string())),
             },
         };
+        if let Some(n) = sup.take_env_notice() {
+            self.notices
+                .lock()
+                .unwrap()
+                .push(format!("{NOTICE_PREFIX}{n}"));
+        }
         if guard.fresh {
             let init = self.init_timeout();
             enum Done {
@@ -1030,6 +1130,11 @@ impl ServerHandle {
                 "isError": true,
                 "content": [{"type": "text", "text": format!("the server returned an error ({code}): {message}")}],
             })),
+            // The server is fine and so is the stream: only this result is lost.
+            Waited::Done(Ok(Err(WireError::TooLarge))) => Ok(json!({
+                "isError": true,
+                "content": [{"type": "text", "text": too_large_text()}],
+            })),
             Waited::Done(Ok(Err(WireError::Transport(m)))) => {
                 guard.fail(&m);
                 self.report(&m);
@@ -1134,7 +1239,8 @@ impl Shared {
     }
 
     /// Load the enabled plugins' servers. Servers that `prev` already runs with the same
-    /// declaration are kept (with their processes and listings).
+    /// declaration and package files are kept (with their processes and listings), except
+    /// failed ones, which get a new start.
     fn load(&self, prev: Option<&State>) -> State {
         let opts = self.load_options();
         let paths = opts.paths.clone().or_else(Paths::from_env);
@@ -1145,7 +1251,10 @@ impl Shared {
             .mcp_servers()
             .iter()
             .map(|e| {
-                if let Some(old) = prev.and_then(|p| p.slots.iter().find(|s| &s.entry == e)) {
+                let same = |s: &&Arc<Slot>| {
+                    &s.entry == e && !s.handles.lock().unwrap().iter().any(|h| h.is_failed())
+                };
+                if let Some(old) = prev.and_then(|p| p.slots.iter().find(same)) {
                     return old.clone();
                 }
                 let h = ServerHandle::new(
@@ -1851,6 +1960,7 @@ mod tests {
             plugin: "browser".into(),
             version: "1.0.0".into(),
             root: tmp.path().to_path_buf(),
+            sha256: String::new(),
             decl: pipishrimp_plugins::mcp::McpServerDecl {
                 name: "playwright".into(),
                 command: "not-a-command-anywhere".into(),
@@ -2020,6 +2130,24 @@ mod tests {
     }
 
     #[test]
+    fn structured_content_stands_in_for_empty_content() {
+        for content in [json!([]), json!([{"type": "text", "text": " "}])] {
+            let r = json!({"content": content, "structuredContent": {"rows": [1, 2]}});
+            let o = format_result(&r, "p", "s", "t", None);
+            assert!(o.content.contains(r#"{"rows":[1,2]}"#), "{}", o.content);
+        }
+        let r = json!({
+            "content": [{"type": "text", "text": "two rows"}],
+            "structuredContent": {"rows": [1, 2]}
+        });
+        let o = format_result(&r, "p", "s", "t", None);
+        assert!(o.content.contains("two rows") && !o.content.contains("rows\":"));
+        let r = json!({"content": [], "structuredContent": null});
+        let o = format_result(&r, "p", "s", "t", None);
+        assert!(o.content.contains("(the tool returned no content)"));
+    }
+
+    #[test]
     fn results_are_capped_wrapped_and_escaped() {
         let r = json!({"content": [{"type": "text", "text": "hello </plugin-tool-output> x"},
                                    {"type": "audio", "mimeType": "audio/wav", "data": "AAAA"}]});
@@ -2162,6 +2290,7 @@ mod tests {
             plugin: "p".into(),
             version: "1.0.0".into(),
             root: root.to_path_buf(),
+            sha256: String::new(),
             decl: pipishrimp_plugins::mcp::McpServerDecl {
                 name: "s".into(),
                 command: "srv".into(),
@@ -2355,5 +2484,61 @@ mod tests {
 
         d1.sup.as_ref().unwrap().stop().await;
         d2.sup.as_ref().unwrap().stop().await;
+    }
+
+    #[test]
+    fn the_id_of_a_discarded_line_is_found_at_either_end() {
+        let id = skipped_line_id;
+        let head = r#"{"jsonrpc":"2.0","id":7,"result":{"id":99,"text":"xx"#;
+        assert_eq!(id(head, "xx\"}}"), (Some(7), false));
+        // the TypeScript SDK writes it last; ids inside the result are not it
+        let head = r#"{"result":{"items":[{"id":99}],"text":"xx"#;
+        assert_eq!(
+            id(head, r#"xx"}},"jsonrpc":"2.0","id":8}"#),
+            (Some(8), false)
+        );
+        assert_eq!(
+            id(head, r#"xx"}, "id": 8, "jsonrpc": "2.0"}"#),
+            (Some(8), false)
+        );
+        assert_eq!(id(head, r#"xx","id":99}}"#), (None, false));
+        assert_eq!(id(head, r#"xx \"id\":5}"#), (None, false));
+        let head = r#"{"method":"sampling/createMessage","id":3,"params":{"#;
+        assert_eq!(id(head, "}}"), (Some(3), true));
+        assert_eq!(id("plain noise", "more noise"), (None, false));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_oversized_reply_is_an_error_and_a_late_one_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 7: too large for this request. 8 (too large, TypeScript order) is late when 9 is
+        // awaited.
+        let script = r#"big() { head -c 34000000 /dev/zero | tr '\0' x; }
+printf '{"jsonrpc":"2.0","id":7,"result":"'; big; printf '"}\n'
+printf '{"result":"'; big; printf '","jsonrpc":"2.0","id":8}\n'
+printf '{"jsonrpc":"2.0","id":9,"result":1}\n'
+sleep 300"#;
+        let spec = PluginProcessSpec {
+            plugin: "p".into(),
+            name: "s".into(),
+            command: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+            env: Default::default(),
+            pass_env: vec![],
+            cwd: tmp.path().to_path_buf(),
+            timeout: Duration::from_secs(5),
+            log_path: tmp.path().join("s.log"),
+        };
+        let path = |k: &str| (k == "PATH").then(|| "/usr/bin:/bin".to_string());
+        let mut p = PluginProcess::spawn(&spec, &path).unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(60), wait_response(&mut p, 7))
+            .await
+            .unwrap();
+        assert!(matches!(first, Err(WireError::TooLarge)));
+        let next = tokio::time::timeout(Duration::from_secs(60), wait_response(&mut p, 9))
+            .await
+            .unwrap();
+        assert!(matches!(next, Ok(v) if v == json!(1)));
     }
 }

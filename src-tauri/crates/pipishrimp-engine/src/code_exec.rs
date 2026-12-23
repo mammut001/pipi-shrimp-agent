@@ -10,6 +10,7 @@ use self::responses::{append_warning, build_execute_code_response, build_failed_
 use crate::models::ExecuteCodeResponse;
 use crate::models::ToolExecutionStatus;
 use crate::tools::process_manager::{spawn_shell_process, wait_for_managed_process};
+use crate::tools::self_kill;
 use crate::tools::shell_profile::{resolve_command_shell, WindowsShellProfile};
 use crate::utils::AppResult;
 
@@ -75,6 +76,18 @@ pub fn execute_bash_for_tool(
                 "The selected shell '{}' is not available on this system.",
                 shell_plan.program
             ),
+            shell_plan
+                .display_cwd
+                .as_deref()
+                .or(Some(resolved_cwd.as_str())),
+            requested_execution_id,
+        ));
+    }
+
+    // procps on Linux lets `pkill -f` kill its own ancestors, this process included.
+    if let Some(message) = self_kill::refusal(command, &self_kill::own_command_lines()) {
+        return Ok(build_failed_command_response(
+            &message,
             shell_plan
                 .display_cwd
                 .as_deref()
@@ -223,6 +236,23 @@ mod tests {
     use super::responses::build_execute_code_response;
     use crate::models::ToolExecutionStatus;
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pkill_matching_our_own_command_line_is_not_run() {
+        let argv0 = std::env::args().next().unwrap();
+        let name = argv0.rsplit('/').next().unwrap();
+        // Signal 0 harms nothing should the command run after all.
+        let command = format!("pkill -0 -f {name}");
+        let response = execute_bash_for_tool(&command, None, None, None, None, None, None)
+            .expect("execute pkill");
+        assert_ne!(response.exit_code, 0);
+        assert!(
+            response.stderr.contains("matches pipishrimp itself"),
+            "{}",
+            response.stderr
+        );
+    }
 
     #[test]
     fn slow_command_reports_duration_to_model() {

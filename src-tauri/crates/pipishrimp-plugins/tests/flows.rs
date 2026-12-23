@@ -619,3 +619,17 @@ fn read_skill_behaviour() {
         assert!(reg.read_skill(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn a_finder_file_is_not_tampering_for_old_or_new_locks() {
+    let e = env();
+    let r = install_yes(&e, &fixture());
+    fs::write(r.dir.join(".DS_Store"), "finder").unwrap();
+    assert!(inspect_all(&e.paths, VER).unwrap()[0].problem.is_none());
+
+    // a lock written when the file was still hashed stays valid
+    let mut lock = state::load_lock(&e.paths).unwrap();
+    lock.plugins[0].sha256 = package::sha256_tree(&r.dir).unwrap();
+    state::save_lock(&e.paths, &lock).unwrap();
+    assert!(inspect_all(&e.paths, VER).unwrap()[0].problem.is_none());
+}

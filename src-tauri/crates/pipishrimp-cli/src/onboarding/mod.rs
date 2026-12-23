@@ -1,6 +1,7 @@
 //! First-run provider onboarding: catalog, config, secrets, screens.
 
 pub mod config;
+mod merge;
 pub mod models;
 pub mod providers;
 pub mod render;

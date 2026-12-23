@@ -165,6 +165,7 @@ fn tc(name: &str, args: serde_json::Value) -> ToolCall {
         id: "c1".into(),
         name: name.into(),
         arguments: args.to_string(),
+        extra_content: None,
     }
 }
 
@@ -321,6 +322,7 @@ async fn calls_work_env_is_scrubbed_and_cwd_is_the_session_dir() {
                 id: "x".into(),
                 name: "echo-mcp__tools__echo".into(),
                 arguments: "[1]".into(),
+                extra_content: None,
             },
             &ctx(&rig),
         )
@@ -1211,4 +1213,61 @@ async fn cap_never_evicts_instances_with_calls_in_flight() {
         trimmed,
         "one idle instance should be evicted once calls finish"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_over_the_line_limit_does_not_stop_the_server() {
+    let rig = rig_with(60, RestartPolicy::default(), |_| {});
+    list(&rig.exec).await;
+    // over the old 4 MiB cap: cut like any long result
+    let r = run(&rig, "big", serde_json::json!({"bytes": 5_000_000})).await;
+    assert!(!r.is_error, "{}", r.content);
+    let r = run(&rig, "big", serde_json::json!({"bytes": 34_000_000})).await;
+    assert!(
+        r.is_error && r.content.contains("larger than 32 MiB"),
+        "{}",
+        r.content
+    );
+    let r = run(&rig, "echo", serde_json::json!({"text": "still here"})).await;
+    assert!(r.content.contains("still here"), "{}", r.content);
+    assert_eq!(starts_in_log(&rig), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reinstalling_the_same_version_replaces_the_running_server() {
+    let rig = rig();
+    list(&rig.exec).await;
+    let r = run(&rig, "echo", serde_json::json!({"text": "hi"})).await;
+    assert!(
+        r.content.contains("hello from the manifest: hi"),
+        "{}",
+        r.content
+    );
+
+    // Same manifest and version, another script.
+    let pkg = rig._t.path().join("echo-mcp");
+    let server = pkg.join("bin/server.py");
+    let changed = fs::read_to_string(&server)
+        .unwrap()
+        .replace(r#"+ ": " + str("#, r#"+ " (v2): " + str("#);
+    fs::write(&server, changed).unwrap();
+    install(
+        &rig.paths,
+        &pkg,
+        InstallOptions {
+            link: false,
+            force: true,
+            cli_version: "0.0.6".into(),
+            reserved_commands: vec![],
+            consent: Consent::Yes,
+            extra: Default::default(),
+        },
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .unwrap();
+
+    list(&rig.exec).await;
+    let r = run(&rig, "echo", serde_json::json!({"text": "hi"})).await;
+    assert!(r.content.contains("(v2): hi"), "{}", r.content);
 }

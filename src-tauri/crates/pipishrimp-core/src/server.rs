@@ -19,10 +19,10 @@ use pipishrimp_protocol::{
     ModelsListParams, ModelsListResult, Notification, OrchestratorConfig, PermissionRespondParams,
     PluginInitializeParams, ProviderConfig, Request, RequestId, RunStartParams,
     SessionCompactParams, SessionCompactResult, SessionCreateParams, SessionCreateResult,
-    SessionDeleteResult, SessionListParams, SessionListResult, SessionRef, SessionRenameParams,
-    SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult, TurnSendParams,
-    TurnSendResult, CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER, MIN_PROTOCOL_VERSION,
-    PROTOCOL_VERSION,
+    SessionDeleteParams, SessionDeleteResult, SessionListParams, SessionListResult, SessionRef,
+    SessionRenameParams, SessionResumeResult, SessionSummary, TurnCancelParams, TurnCancelResult,
+    TurnSendParams, TurnSendResult, CONFIG_KEY_ORCHESTRATOR, CONFIG_KEY_PROVIDER,
+    MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -455,6 +455,7 @@ impl From<RuntimeError> for RpcFail {
             RuntimeError::SessionBusy(_)
             | RuntimeError::SessionInUse(_)
             | RuntimeError::WorkersRunning(_) => error_code::SESSION_BUSY,
+            RuntimeError::SessionDeleted(_) => error_code::INVALID_PARAMS,
             RuntimeError::SessionLimit(_) => error_code::LIMIT_EXCEEDED,
             RuntimeError::Store(_) | RuntimeError::Compaction(_) => error_code::INTERNAL_ERROR,
         };
@@ -621,7 +622,7 @@ async fn handle_line(
                 biased;
                 // Dropping the compaction ends its request and frees the slot.
                 _ = closed.cancelled() => return,
-                res = runtime.compact_session(&c.session_id, c.instructions) => match res {
+                res = runtime.compact_session_with_model(&c.session_id, c.instructions, c.model) => match res {
                     Ok(o) => ok_response(
                         &id,
                         serde_json::to_value(SessionCompactResult {
@@ -975,7 +976,7 @@ async fn dispatch(
             let c: SessionCompactParams = params(p)?;
             require_owned(runtime, conn, &c.session_id)?;
             let o = runtime
-                .compact_session(&c.session_id, c.instructions)
+                .compact_session_with_model(&c.session_id, c.instructions, c.model)
                 .await?;
             to_json(SessionCompactResult {
                 compacted: o.compacted,
@@ -1003,6 +1004,14 @@ async fn dispatch(
                         .map(|(p, why)| format!("{}: {why}", p.display()))
                         .collect(),
                     changed: u.changed_since.iter().map(s).collect(),
+                    saved: u
+                        .saved
+                        .iter()
+                        .map(|(path, copy)| pipishrimp_protocol::UndoCopy {
+                            path: s(path),
+                            copy: s(copy),
+                        })
+                        .collect(),
                 },
             })
         }
@@ -1036,9 +1045,14 @@ async fn dispatch(
             Ok(serde_json::json!({}))
         }
         method::SESSION_DELETE => {
-            let r: SessionRef = params(p)?;
-            runtime.delete_session(&r.session_id).await?;
-            to_json(SessionDeleteResult { deleted: true })
+            let r: SessionDeleteParams = params(p)?;
+            let deleted = if r.only_if_empty {
+                runtime.delete_session_if_empty(&r.session_id).await?
+            } else {
+                runtime.delete_session(&r.session_id).await?;
+                true
+            };
+            to_json(SessionDeleteResult { deleted })
         }
         method::TURN_INJECT => {
             let c: pipishrimp_protocol::TurnInjectParams = params(p)?;
@@ -1186,6 +1200,9 @@ async fn dispatch(
                     .config
                     .set(&s.key, to_json(&oc)?)
                     .map_err(internal)?;
+                if !oc.enabled {
+                    runtime.stop_auto_continue();
+                }
             } else {
                 options.config.set(&s.key, s.value).map_err(internal)?;
             }

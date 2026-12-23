@@ -123,7 +123,7 @@ pub(crate) async fn run_start_until(
             biased;
             // Also true at once when the connection closed while the turn was being started.
             _ = closed.cancelled() => {
-                runtime.cancel_turn(&session_id, Some(&turn_id));
+                runtime.abort_turn(&session_id, Some(&turn_id));
                 return Ok(None);
             }
             r = rx.recv() => r,

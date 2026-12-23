@@ -7,6 +7,7 @@
 //! built from [`SessionContext::view`], which swaps that prefix for a single
 //! synthetic user message. See docs/design/core-protocol.md section 7.
 
+use crate::orchestrator::prompts::{RESULTS_PREAMBLE, TOOL_CANCEL, TOOL_SPAWN, TOOL_WAIT};
 use crate::traits::*;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -29,9 +30,42 @@ fn injected_part(content: &str) -> &str {
     content.find(INJECTED_MARKER).map_or("", |i| &content[i..])
 }
 
+/// The call the tool result at `msgs[i]` answers. Only the assistant message directly preceding
+/// its result block counts: providers may reuse call ids across turns.
+fn answered_call(msgs: &[ChatMessage], i: usize) -> Option<&pipishrimp_protocol::ToolCall> {
+    let id = msgs[i].tool_call_id.as_deref()?;
+    let owner = msgs[..i].iter().rev().find(|m| m.role != Role::Tool)?;
+    owner.tool_calls.iter().find(|c| c.id == id)
+}
+
+/// Whether the tool result at `msgs[i]` may be replaced by a placeholder. A `spawn_agent` result
+/// may not: it is short and holds the worker's id.
+pub(crate) fn is_maskable(msgs: &[ChatMessage], i: usize) -> bool {
+    let m = &msgs[i];
+    m.role == Role::Tool
+        && (m.content.len() > TOOL_PLACEHOLDER.len() || !m.images.is_empty())
+        && answered_call(msgs, i).is_none_or(|c| c.name != TOOL_SPAWN)
+}
+
+/// Tools that change something: the placeholder must not ask for them to be run again.
+const CHANGING_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "create_directory",
+    "ssh_exec",
+    "ssh_upload_file",
+    TOOL_SPAWN,
+    TOOL_CANCEL,
+];
+
 /// What replaces an old tool output in the request: which call it was, so the model can run it
-/// again when it still needs the result.
+/// again when it still needs the result (and running it again does no harm).
 pub fn masked_placeholder(tool: &str, arguments: &str) -> String {
+    if tool == TOOL_WAIT {
+        // `wait_agents` hands each report out once.
+        return "[worker reports omitted to save context; call agent_status to read them again]"
+            .to_string();
+    }
     let hint = serde_json::from_str::<serde_json::Value>(arguments)
         .ok()
         .and_then(|v| {
@@ -48,7 +82,12 @@ pub fn masked_placeholder(tool: &str, arguments: &str) -> String {
             }
         })
         .unwrap_or_default();
-    format!("[output of {tool}{hint} omitted to save context; run it again if you still need it]")
+    let again = if CHANGING_TOOLS.contains(&tool) {
+        ""
+    } else {
+        "; run it again if you still need it"
+    };
+    format!("[output of {tool}{hint} omitted to save context{again}]")
 }
 /// Images (tool screenshots) kept in a model request, newest first.
 pub const MAX_IMAGES_IN_VIEW: usize = 4;
@@ -58,6 +97,13 @@ pub const IMAGE_DROPPED_NOTE: &str = "[image no longer shown to save context]";
 pub const IMAGE_TOKENS: u64 = 1_600;
 /// Upper bound on the stored/sent summary text.
 pub const MAX_SUMMARY_CHARS: usize = 24_000;
+/// Ends a stored summary that ran into the output limit even when asked to be short.
+pub const SUMMARY_CUT_NOTE: &str =
+    "[summary was cut off at the output limit; its last sections may be incomplete]";
+/// Added to the summary request after a reply that was cut.
+const SHORTER_SUMMARY_PROMPT: &str = "\n\nAn earlier attempt at this summary was cut off at the \
+output limit. Write a much shorter one, under 600 words, and put the sections \"User preferences \
+and constraints\" and \"Open TODOs and next steps\" first.";
 /// Fallback context window for models not in the table.
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 
@@ -240,17 +286,37 @@ pub fn is_marker_message(m: &ChatMessage) -> bool {
     m.role == Role::System && m.content.starts_with(MARKER_PREFIX)
 }
 
-/// Stored messages without compaction markers (what a UI should show).
+/// How the note about an `/undo` starts (stored as a user-role message).
+pub const UNDO_NOTE_PREFIX: &str = "[pipishrimp note] The user undid the file changes";
+
+/// Stored after a turn the user cancelled, so that the next request does not take the stopped
+/// message for one still open.
+pub const STOPPED_NOTE: &str = "[pipishrimp note] The user stopped the turn above before it was \
+finished. Do not go on with it unless a later message asks for it.";
+
+/// Whether a user-role message with this text is a note of the application, not the user's words.
+pub fn is_note_text(content: &str) -> bool {
+    content == STOPPED_NOTE || content.starts_with(UNDO_NOTE_PREFIX)
+}
+
+fn is_note(m: &ChatMessage) -> bool {
+    m.role == Role::User && is_note_text(&m.content)
+}
+
+/// Stored messages without compaction markers and application notes (what a UI should show).
 pub fn visible_messages(stored: Vec<ChatMessage>) -> Vec<ChatMessage> {
     stored
         .into_iter()
-        .filter(|m| !is_marker_message(m))
+        .filter(|m| !is_marker_message(m) && !is_note(m))
         .collect()
 }
 
 /// Stands in for an assistant message whose tool calls were all lost (it had no text of its own).
 pub const INTERRUPTED_NOTE: &str =
     "[pipishrimp: this turn was interrupted while its tool calls ran; they have no results.]";
+
+/// Stands in for an empty reply that was stored (an older version did).
+pub const EMPTY_REPLY_NOTE: &str = "[pipishrimp: the model replied with nothing here.]";
 
 /// A tool call without a stored result (a hard kill, a closed terminal, a power cut while the tool
 /// ran) makes every provider refuse the whole history, for good. Drop such calls from their
@@ -260,7 +326,13 @@ pub const INTERRUPTED_NOTE: &str =
 /// follow its own assistant message: some providers reuse ids (`call_0`) from turn to turn.
 fn repair_unanswered_calls(raw: &mut [ChatMessage]) {
     for i in 0..raw.len() {
-        if raw[i].role != Role::Assistant || raw[i].tool_calls.is_empty() {
+        if raw[i].role != Role::Assistant {
+            continue;
+        }
+        if raw[i].tool_calls.is_empty() {
+            if raw[i].content.trim().is_empty() {
+                raw[i].content = EMPTY_REPLY_NOTE.to_string();
+            }
             continue;
         }
         let mut answered = std::collections::HashSet::new();
@@ -326,9 +398,6 @@ impl SessionContext {
         if let Some(m) = &self.marker {
             out.push(m.summary_message());
         }
-        // Calls from the assistant message directly preceding this tool-result block:
-        // providers may reuse call ids across turns, so a flat map picks the wrong tool.
-        let mut current_calls: &[pipishrimp_protocol::ToolCall] = &[];
         let mut images_kept = vec![0; self.raw.len()];
         let mut budget = MAX_IMAGES_IN_VIEW;
         for i in (start..self.raw.len()).rev() {
@@ -336,21 +405,9 @@ impl SessionContext {
             budget -= images_kept[i];
         }
         for (i, m) in self.raw.iter().enumerate().skip(start) {
-            if m.role == Role::Assistant {
-                current_calls = &m.tool_calls;
-            } else if m.role != Role::Tool {
-                current_calls = &[];
-            }
-            if i < trunc_upto
-                && m.role == Role::Tool
-                && (m.content.len() > TOOL_PLACEHOLDER.len() || !m.images.is_empty())
-            {
+            if i < trunc_upto && is_maskable(&self.raw, i) {
                 let mut t = m.clone();
-                let placeholder = match m
-                    .tool_call_id
-                    .as_deref()
-                    .and_then(|id| current_calls.iter().find(|c| c.id == id))
-                {
+                let placeholder = match answered_call(&self.raw, i) {
                     Some(c) => masked_placeholder(&c.name, &c.arguments),
                     None => TOOL_PLACEHOLDER.into(),
                 };
@@ -375,8 +432,27 @@ impl SessionContext {
 /// Choose where the kept tail starts inside `live` (messages `[cut..]` stay
 /// verbatim, `[..cut]` get summarised). Never returns an index pointing at a
 /// tool result, so an assistant `tool_calls` message and its results are never
-/// separated. `None` when there is nothing to summarise.
+/// separated. A round is normally kept whole when the budget ends inside it; one that makes
+/// the tail more than twice the budget is summarised instead, if a later message can start
+/// the tail. `None` when there is nothing to summarise.
 pub fn choose_cut(live: &[ChatMessage], keep_budget: u64) -> Option<usize> {
+    let cut = choose_cut_anywhere(live, keep_budget)?;
+    if live[cut].content != STOPPED_NOTE {
+        return Some(cut);
+    }
+    // The note speaks of the turn above it, so the tail cannot start with it: summarise it with
+    // that turn, or, when nothing follows it, keep the turn's end too.
+    if cut + 1 < live.len() {
+        return Some(cut + 1);
+    }
+    let mut b = cut.checked_sub(1)?;
+    while b > 0 && live[b].role == Role::Tool {
+        b -= 1;
+    }
+    (b >= 1).then_some(b)
+}
+
+fn choose_cut_anywhere(live: &[ChatMessage], keep_budget: u64) -> Option<usize> {
     let len = live.len();
     if len < 2 {
         return None;
@@ -397,6 +473,11 @@ pub fn choose_cut(live: &[ChatMessage], keep_budget: u64) -> Option<usize> {
         b -= 1;
     }
     if b >= 1 && b < len {
+        if b < idx && estimate_messages_tokens(&live[b..]) > keep_budget.saturating_mul(2) {
+            if let Some(after) = (idx..len).find(|&i| live[i].role != Role::Tool) {
+                return Some(after);
+            }
+        }
         return Some(b);
     }
     // Otherwise forward (keep less) to the first non-tool message.
@@ -417,15 +498,125 @@ fn truncate_chars(s: &str, max: usize) -> String {
     format!("{head}...[truncated {} chars]", s.chars().count() - max)
 }
 
-/// Plain-text rendering of messages for the summariser.
-pub fn render_transcript(msgs: &[ChatMessage], per_msg_cap: usize) -> String {
+/// Like [`truncate_chars`], but keeps the end too: that is where a long request or report puts
+/// its last requirements or open questions.
+fn truncate_middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let tail = max / 3;
+    let head: String = s.chars().take(max - tail).collect();
+    let end: String = s.chars().skip(n - tail).collect();
+    format!("{head}...[truncated {} chars]...{end}", n - max)
+}
+
+/// Like [`truncate_middle`], but with two thirds of the room for the end.
+fn truncate_keeping_end(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let head_len = max / 3;
+    let head: String = s.chars().take(head_len).collect();
+    let end: String = s.chars().skip(n - (max - head_len)).collect();
+    format!("{head}...[truncated {} chars]...{end}", n - max)
+}
+
+/// An `execute_command` result cut to about `cap` characters: the status fields whole, stderr and
+/// stdout each capped on their own (a failure is usually printed last in either). Notes that
+/// follow the JSON are kept. `None` when `output` is not such a result.
+fn render_command_result(output: &str, cap: usize) -> Option<String> {
+    let mut values = serde_json::Deserializer::from_str(output).into_iter::<serde_json::Value>();
+    let value = values.next()?.ok()?;
+    let notes = output[values.byte_offset()..].trim();
+    let o = value.as_object()?;
+    o.get("exit_code")?;
+    let text = |k: &str| o.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    let mut out = ["status", "exit_code", "timed_out", "output_truncated"]
+        .iter()
+        .filter_map(|k| {
+            let v = o.get(*k)?;
+            let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+            Some(format!("{k}: {v}"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (stderr, stdout) = (text("stderr"), text("stdout"));
+    let notes = truncate_middle(notes, cap / 5);
+    let room = cap.saturating_sub(out.chars().count() + notes.chars().count());
+    // Half each; what a short stream does not need goes to the other.
+    let err_room = (room / 2).max(room.saturating_sub(stdout.chars().count()));
+    let err_used = stderr.chars().count().min(err_room);
+    for (name, body, max) in [
+        ("stderr", stderr, err_room),
+        ("stdout", stdout, room.saturating_sub(err_used)),
+    ] {
+        if !body.is_empty() {
+            out.push_str(&format!("\n{name}:\n{}", truncate_keeping_end(body, max)));
+        }
+    }
+    if !notes.is_empty() {
+        out.push('\n');
+        out.push_str(&notes);
+    }
+    Some(out)
+}
+
+/// Cap each `<agent-result>` block on its own, so one long report does not crowd out the rest
+/// (worker text cannot contain the tag: see `escape_result`).
+fn cap_reports(s: &str, cap: usize) -> String {
+    let mut starts: Vec<usize> = vec![0];
+    starts.extend(s.match_indices("<agent-result ").map(|(i, _)| i));
+    starts.push(s.len());
+    starts
+        .windows(2)
+        .map(|w| s[w[0]..w[1]].trim_end())
+        .filter(|part| !part.is_empty())
+        .map(|part| truncate_middle(part, cap.min(3000)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// A user message that starts with auto-delivered worker results: the results, then what the
+/// user wrote.
+fn split_results(content: &str) -> (&str, &str) {
+    const CLOSE: &str = "</agent-result>";
+    if !content.starts_with(RESULTS_PREAMBLE) {
+        return ("", content);
+    }
+    let mut end = RESULTS_PREAMBLE.len();
+    loop {
+        let rest = content[end..].trim_start();
+        match rest.find(CLOSE) {
+            Some(i) if rest.starts_with("<agent-result ") => {
+                end = content.len() - rest.len() + i + CLOSE.len();
+            }
+            _ => break,
+        }
+    }
+    (&content[..end], content[end..].trim_start())
+}
+
+/// Plain-text rendering of messages for the summariser. `user_cap` limits the user's own words,
+/// `per_msg_cap` everything else.
+pub fn render_transcript(msgs: &[ChatMessage], user_cap: usize, per_msg_cap: usize) -> String {
     let mut out = String::new();
-    for m in msgs {
+    for (i, m) in msgs.iter().enumerate() {
         match m.role {
-            Role::User => out.push_str(&format!(
-                "[user]\n{}\n\n",
-                truncate_chars(&m.content, per_msg_cap)
-            )),
+            Role::User if is_note(m) => out.push_str(&format!("{}\n\n", m.content)),
+            Role::User => {
+                let (reports, words) = split_results(&m.content);
+                if !reports.is_empty() {
+                    out.push_str(&format!(
+                        "[worker results]\n{}\n\n",
+                        cap_reports(reports, per_msg_cap)
+                    ));
+                }
+                if reports.is_empty() || !words.is_empty() {
+                    out.push_str(&format!("[user]\n{}\n\n", truncate_middle(words, user_cap)));
+                }
+            }
             Role::System => {}
             Role::Assistant => {
                 out.push_str("[assistant]\n");
@@ -445,10 +636,19 @@ pub fn render_transcript(msgs: &[ChatMessage], per_msg_cap: usize) -> String {
             Role::Tool => {
                 let injected = injected_part(&m.content);
                 let output = &m.content[..m.content.len() - injected.len()];
+                let tool = answered_call(msgs, i).map(|c| c.name.as_str());
+                let cap = per_msg_cap.min(1500);
+                let body = if tool == Some(TOOL_WAIT) {
+                    cap_reports(output, per_msg_cap)
+                } else {
+                    (tool == Some("execute_command"))
+                        .then(|| render_command_result(output, cap))
+                        .flatten()
+                        .unwrap_or_else(|| truncate_middle(output, cap))
+                };
                 out.push_str(&format!(
-                    "[tool_result{}]\n{}\n\n",
+                    "[tool_result{}]\n{body}\n\n",
                     if m.is_error { " (error)" } else { "" },
-                    truncate_chars(output, per_msg_cap.min(1500))
                 ));
                 if !injected.is_empty() {
                     // The user's words, whole.
@@ -463,16 +663,24 @@ pub fn render_transcript(msgs: &[ChatMessage], per_msg_cap: usize) -> String {
     out
 }
 
-/// Render so the transcript fits `max_chars`: shrink per-message caps, then
-/// drop the oldest part.
+/// Render so the transcript fits `max_chars`: shrink the other messages' caps, then the user's
+/// own words, then drop the oldest part.
 fn fit_transcript(msgs: &[ChatMessage], max_chars: usize) -> String {
-    for cap in [4000usize, 1000, 300] {
-        let t = render_transcript(msgs, cap);
+    const WHOLE: usize = usize::MAX;
+    for (user_cap, cap) in [
+        (WHOLE, 4000),
+        (WHOLE, 1000),
+        (WHOLE, 300),
+        (4000, 300),
+        (1000, 300),
+        (300, 300),
+    ] {
+        let t = render_transcript(msgs, user_cap, cap);
         if t.len() <= max_chars {
             return t;
         }
     }
-    let t = render_transcript(msgs, 300);
+    let t = render_transcript(msgs, 300, 300);
     let mut start = t.len() - max_chars;
     while !t.is_char_boundary(start) {
         start += 1;
@@ -544,6 +752,45 @@ pub struct CompactParams<'a> {
     pub cancel: CancellationToken,
 }
 
+/// One summary call: the reply's text and why it ended early, if it did.
+async fn request_summary(
+    llm: &dyn LlmClient,
+    request: ChatRequest,
+    cancel: &CancellationToken,
+) -> Result<(String, Option<StopReason>), CompactError> {
+    let mut stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(CompactError::Cancelled),
+        r = llm.stream_chat(request) => r.map_err(|e| CompactError::Failed(format!("summary request failed: {e}")))?,
+    };
+    let mut text = String::new();
+    let mut stop = None;
+    loop {
+        let item = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(CompactError::Cancelled),
+            i = stream.next() => i,
+        };
+        match item {
+            None => break,
+            Some(Err(e)) => {
+                return Err(CompactError::Failed(format!("summary stream failed: {e}")))
+            }
+            Some(Ok(LlmChunk::Text(t))) => text.push_str(&t),
+            // The provider layer retried the request: what came before is abandoned.
+            Some(Ok(LlmChunk::Restart(_))) => {
+                text.clear();
+                stop = None;
+            }
+            Some(Ok(LlmChunk::Stop(reason))) => stop = Some(reason),
+            // Its token usage stays out of the turn's total on purpose (that total also drives the
+            // context-size figure; see the `compaction` integration tests).
+            Some(Ok(_)) => {}
+        }
+    }
+    Ok((text, stop))
+}
+
 /// Summarise the older part of `ctx`. `Ok(None)` = nothing old enough.
 /// The returned marker replaces `ctx.marker` (the caller persists it).
 pub async fn compact_context(
@@ -572,38 +819,25 @@ pub async fn compact_context(
         p.instructions.as_deref(),
         p.window,
     );
-    let request = ChatRequest {
+    let mut request = ChatRequest {
         model: p.model,
         system: Some(SUMMARY_SYSTEM_PROMPT.to_string()),
-        messages: vec![ChatMessage::user(prompt)],
+        messages: vec![ChatMessage::user(prompt.clone())],
         tools: vec![],
         provider: p.provider,
         effort: None,
     };
-    let mut stream = tokio::select! {
-        biased;
-        _ = p.cancel.cancelled() => return Err(CompactError::Cancelled),
-        r = p.llm.stream_chat(request) => r.map_err(|e| CompactError::Failed(format!("summary request failed: {e}")))?,
-    };
-    let mut text = String::new();
-    loop {
-        let item = tokio::select! {
-            biased;
-            _ = p.cancel.cancelled() => return Err(CompactError::Cancelled),
-            i = stream.next() => i,
-        };
-        match item {
-            None => break,
-            Some(Err(e)) => {
-                return Err(CompactError::Failed(format!("summary stream failed: {e}")))
-            }
-            Some(Ok(LlmChunk::Text(t))) => text.push_str(&t),
-            // The provider layer retried the request: what came before is abandoned.
-            Some(Ok(LlmChunk::Restart(_))) => text.clear(),
-            // Its token usage stays out of the turn's total on purpose (that total also drives the
-            // context-size figure; see the `compaction` integration tests).
-            Some(Ok(_)) => {}
-        }
+    let (mut text, mut stop) = request_summary(p.llm, request.clone(), &p.cancel).await?;
+    if matches!(stop, Some(StopReason::Cut | StopReason::CutToolCall)) {
+        request.messages = vec![ChatMessage::user(format!(
+            "{prompt}{SHORTER_SUMMARY_PROMPT}"
+        ))];
+        (text, stop) = request_summary(p.llm, request, &p.cancel).await?;
+    }
+    if stop == Some(StopReason::Blocked) {
+        return Err(CompactError::Failed(
+            "the provider refused or filtered the summary".into(),
+        ));
     }
     let summary = text.trim();
     if summary.is_empty() {
@@ -611,9 +845,14 @@ pub async fn compact_context(
             "the model returned an empty summary".into(),
         ));
     }
+    let mut summary = truncate_chars(summary, MAX_SUMMARY_CHARS);
+    // Cut twice: a part is still better than a session that can never be compacted.
+    if stop.is_some() {
+        summary = format!("{summary}\n{SUMMARY_CUT_NOTE}");
+    }
     let marker = CompactionMarker {
         summarized_messages: ctx.live_start() + cut,
-        summary: truncate_chars(summary, MAX_SUMMARY_CHARS),
+        summary,
         before_tokens: before,
         after_tokens: 0,
     };
@@ -636,6 +875,7 @@ mod tests {
             id: id.into(),
             name: "t".into(),
             arguments: "{}".into(),
+            extra_content: None,
         }
     }
 
@@ -662,6 +902,17 @@ mod tests {
             ChatMessage::tool_result("a", "ok", false),
         ]);
         assert_eq!(ok.raw[0].tool_calls.len(), 1);
+    }
+
+    #[test]
+    fn a_stored_empty_reply_gets_a_note() {
+        let ctx = SessionContext::from_stored(vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant("", vec![]),
+            ChatMessage::user("?"),
+        ]);
+        assert_eq!(ctx.raw.len(), 3);
+        assert_eq!(ctx.raw[1].content, EMPTY_REPLY_NOTE);
     }
 
     #[test]
@@ -787,6 +1038,22 @@ mod tests {
     }
 
     #[test]
+    fn the_stop_note_never_starts_the_kept_tail() {
+        let stopped = [
+            ChatMessage::user("first"),
+            ChatMessage::assistant("done", vec![]),
+            ChatMessage::user("count"),
+            ChatMessage::user(STOPPED_NOTE),
+        ];
+        // Nothing follows the note: the message it speaks of stays with it.
+        assert_eq!(choose_cut(&stopped, 1), Some(2));
+        let mut next = stopped.to_vec();
+        next.push(ChatMessage::user("a table"));
+        let keep = estimate_messages_tokens(&next[3..]);
+        assert_eq!(choose_cut(&next, keep), Some(4));
+    }
+
+    #[test]
     fn cut_never_splits_tool_call_from_results() {
         let big = "x".repeat(400);
         let msgs = vec![
@@ -804,6 +1071,58 @@ mod tests {
         }
         // Budget fitting only the tail results lands on the assistant call.
         assert_eq!(choose_cut(&msgs, 210), Some(1));
+    }
+
+    #[test]
+    fn an_oversized_round_is_summarised_once_a_later_message_can_start_the_tail() {
+        let result = |id: &str| ChatMessage::tool_result(id, "x".repeat(400), false);
+        let mut msgs = vec![
+            ChatMessage::user("go"),
+            ChatMessage::assistant("", vec![tc("1"), tc("2"), tc("3")]),
+            result("1"),
+            result("2"),
+            result("3"),
+        ];
+        // nothing after the round: it stays whole
+        assert_eq!(choose_cut(&msgs, 120), Some(1));
+        msgs.push(ChatMessage::user("continue"));
+        assert_eq!(choose_cut(&msgs, 120), Some(5));
+        // not much over the budget: kept
+        assert_eq!(choose_cut(&msgs, 220), Some(1));
+    }
+
+    #[test]
+    fn a_summary_sees_the_end_of_both_command_streams() {
+        let output = serde_json::json!({
+            "exit_code": 101,
+            "status": "error",
+            "stderr": format!("{}error[E0308]: mismatched types", "Compiling\n".repeat(600)),
+            "stdout": format!("{}test the_failing_one ... FAILED", "test ok\n".repeat(600)),
+        })
+        .to_string();
+        let msgs = [
+            ChatMessage::assistant("", vec![call("c", "execute_command")]),
+            ChatMessage::tool_result("c", format!("{output}\nA NOTE"), true),
+        ];
+        for cap in [4000, 300] {
+            let t = render_transcript(&msgs, 300, cap);
+            for part in [
+                "status: error, exit_code: 101",
+                "mismatched types",
+                "the_failing_one ... FAILED",
+                "A NOTE",
+            ] {
+                assert!(t.contains(part), "{cap} {part}: {t}");
+            }
+            assert!(t.len() < cap.min(1500) + 200, "{cap}: {}", t.len());
+        }
+        // other output keeps its end too
+        let other = [ChatMessage::tool_result(
+            "r",
+            format!("{}THE END", "y".repeat(5000)),
+            false,
+        )];
+        assert!(render_transcript(&other, 300, 300).contains("THE END"));
     }
 
     #[test]
@@ -826,7 +1145,7 @@ mod tests {
             masked.ends_with(&format!("{INJECTED_MARKER}use tabs")),
             "{masked}"
         );
-        let t = render_transcript(&ctx.raw, 300);
+        let t = render_transcript(&ctx.raw, 300, 300);
         assert!(t.contains("[user, while the tools ran]\nuse tabs"), "{t}");
     }
 
@@ -872,6 +1191,7 @@ mod tests {
                         id: "call_0".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"src/a.rs"}"#.into(),
+                        extra_content: None,
                     }],
                 ),
                 ChatMessage::tool_result("call_0", "a".repeat(500), false),
@@ -882,6 +1202,7 @@ mod tests {
                         id: "call_0".into(),
                         name: "execute_command".into(),
                         arguments: r#"{"command":"cargo test"}"#.into(),
+                        extra_content: None,
                     }],
                 ),
                 ChatMessage::tool_result("call_0", "b".repeat(500), false),
@@ -942,6 +1263,104 @@ mod tests {
             estimate_message_tokens(&shot("4", 2)),
             estimate_message_tokens(&ChatMessage::tool_result("4", "took a screenshot", false))
                 + 2 * IMAGE_TOKENS
+        );
+    }
+
+    fn call(id: &str, name: &str) -> ToolCall {
+        ToolCall {
+            name: name.into(),
+            ..tc(id)
+        }
+    }
+
+    fn report(id: &str) -> String {
+        format!(
+            "<agent-result id=\"{id}\" role=\"explore\" status=\"done\">\n{}\nend of {id}\n</agent-result>",
+            "f".repeat(2700)
+        )
+    }
+
+    #[test]
+    fn every_worker_report_reaches_the_summary() {
+        let reports = [report("a1"), report("a2"), report("a3")];
+        let waited = [
+            ChatMessage::assistant("", vec![call("w", "wait_agents")]),
+            ChatMessage::tool_result(
+                "w",
+                crate::orchestrator::prompts::results_message(&reports),
+                false,
+            ),
+        ];
+        // delivered automatically, ahead of what the user wrote
+        let words = format!("{} LAST REQUIREMENT", "u".repeat(5000));
+        let delivered = [ChatMessage::user(format!(
+            "{}\n\n{words}",
+            crate::orchestrator::prompts::results_message(&reports)
+        ))];
+        for msgs in [&waited[..], &delivered[..]] {
+            let p = build_summary_prompt(None, msgs, None, 200_000);
+            for id in ["a1", "a2", "a3"] {
+                assert!(p.contains(&format!("end of {id}")), "{id}");
+            }
+            assert!(!p.contains("[truncated"));
+        }
+        assert!(build_summary_prompt(None, &delivered, None, 200_000).contains(&words));
+        // other output that merely mentions the tag is still capped as a whole
+        let file = [
+            ChatMessage::assistant("", vec![call("r", "read_file")]),
+            ChatMessage::tool_result("r", reports.join("\n"), false),
+        ];
+        assert!(!build_summary_prompt(None, &file, None, 200_000).contains("end of a2"));
+    }
+
+    #[test]
+    fn a_long_user_message_is_cut_last_and_keeps_both_ends() {
+        let spec = format!("FIRST {} LAST", "s".repeat(9000));
+        let msgs = [
+            ChatMessage::user(&spec),
+            ChatMessage::assistant("a".repeat(5000), vec![]),
+        ];
+        assert!(fit_transcript(&msgs, 100_000).contains(&spec));
+        // the other messages shrink first
+        let t = fit_transcript(&msgs, 10_000);
+        assert!(t.contains(&spec) && t.contains("[truncated"), "{t}");
+        let t = fit_transcript(&msgs, 2_000);
+        assert!(t.contains("FIRST") && t.contains("LAST"), "{t}");
+        assert!(
+            !t.contains("earlier part of the conversation omitted"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn masked_orchestrator_results_keep_ids_and_do_not_ask_for_a_rerun() {
+        let spawned = r#"{"agentId":"a1","status":"running","note":"Running in the background."}"#;
+        let ctx = SessionContext {
+            raw: vec![
+                ChatMessage::user("q"),
+                ChatMessage::assistant(
+                    "",
+                    vec![
+                        call("s", "spawn_agent"),
+                        call("w", "wait_agents"),
+                        call("e", "edit_file"),
+                    ],
+                ),
+                ChatMessage::tool_result("s", spawned, false),
+                ChatMessage::tool_result("w", "r".repeat(500), false),
+                ChatMessage::tool_result("e", "d".repeat(500), false),
+            ],
+            marker: None,
+        };
+        let v = ctx.view(5);
+        assert_eq!(v[2].content, spawned);
+        assert_eq!(
+            v[3].content,
+            "[worker reports omitted to save context; call agent_status to read them again]"
+        );
+        assert_eq!(
+            v[4].content,
+            "[output of edit_file omitted to save context]"
         );
     }
 }

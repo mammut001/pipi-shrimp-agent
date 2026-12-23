@@ -415,6 +415,10 @@ enum Command {
         /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage (in the starting subdirectory, or the worktree root if missing there)
         #[arg(long)]
         accept: String,
+        /// Seconds each run of --accept may take before it is stopped
+        #[arg(long, value_name = "SECS", default_value_t = 600,
+              value_parser = clap::value_parser!(u64).range(1..))]
+        accept_timeout: u64,
         /// Seconds each agent may take
         #[arg(long, default_value_t = 900)]
         stage_timeout: u64,
@@ -433,6 +437,9 @@ enum Command {
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
+        /// Only runs of the current directory's repository
+        #[arg(long, conflicts_with = "id")]
+        here: bool,
     },
     /// What `relay` runs are doing right now
     #[command(name = "relay-status")]
@@ -442,6 +449,9 @@ enum Command {
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
+        /// Only runs of the current directory's repository
+        #[arg(long, conflicts_with = "id")]
+        here: bool,
     },
     /// Remove the worktrees and empty branches that old `relay` runs left (a preview unless `--yes`)
     #[command(name = "relay-clean")]
@@ -685,6 +695,8 @@ fn main() -> ExitCode {
         }
     };
     let code = rt.block_on(real_main(cli));
+    // External agents run on blocking threads, which dropping the runtime would wait for.
+    pipishrimp_core::external::kill_live_groups();
     // Plugin processes (MCP servers) never outlive the CLI, even if a task held them open.
     pipishrimp_plugins::supervisor::shutdown_all();
     ExitCode::from(code as u8)
@@ -857,6 +869,7 @@ async fn real_main(cli: Cli) -> i32 {
             prompt,
             chain,
             accept,
+            accept_timeout,
             stage_timeout,
             idle_timeout,
             link,
@@ -873,9 +886,11 @@ async fn real_main(cli: Cli) -> i32 {
                 task,
                 chain,
                 accept,
+                accept_timeout: std::time::Duration::from_secs(accept_timeout),
                 stage_timeout: std::time::Duration::from_secs(stage_timeout),
                 idle_timeout: (idle_timeout != 0)
                     .then_some(std::time::Duration::from_secs(idle_timeout)),
+                result_grace: pipishrimp_cli::relay::RESULT_GRACE,
                 repo: std::env::current_dir().unwrap_or_default(),
                 log_root: pipishrimp_cli::relay_log::default_root(),
                 link,
@@ -920,7 +935,7 @@ async fn real_main(cli: Cli) -> i32 {
                 std::process::exit(pipishrimp_cli::skill_cmd::show(&mut std::io::stdout()));
             }
         },
-        Some(Command::RelayLog { id, json }) => {
+        Some(Command::RelayLog { id, json, here }) => {
             let Some(root) = pipishrimp_cli::relay_log::default_root() else {
                 eprintln!("relay-log: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
                 std::process::exit(2);
@@ -928,11 +943,13 @@ async fn real_main(cli: Cli) -> i32 {
             std::process::exit(pipishrimp_cli::relay_log::show(
                 &mut std::io::stdout(),
                 &root,
+                &std::env::current_dir().unwrap_or_default(),
                 id.as_deref(),
+                here,
                 json,
             ));
         }
-        Some(Command::RelayStatus { id, json }) => {
+        Some(Command::RelayStatus { id, json, here }) => {
             let Some(root) = pipishrimp_cli::relay_log::default_root() else {
                 eprintln!("relay-status: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
                 std::process::exit(2);
@@ -940,7 +957,9 @@ async fn real_main(cli: Cli) -> i32 {
             std::process::exit(pipishrimp_cli::relay_status::show(
                 &mut std::io::stdout(),
                 &root,
+                &std::env::current_dir().unwrap_or_default(),
                 id.as_deref(),
+                here,
                 json,
             ));
         }
@@ -1019,8 +1038,10 @@ async fn real_main(cli: Cli) -> i32 {
             EXIT_OK
         }
         Some(Command::Serve) => {
+            #[cfg(unix)]
+            exit_serve_on_signal();
             // stdout carries the protocol; diagnostics go to stderr.
-            report(async {
+            let code = report(async {
                 // The desktop's Agents panel settings live in config.toml, shared with the CLI.
                 let config =
                     std::sync::Arc::new(pipishrimp_cli::serve_config::SavedConfigStore::load());
@@ -1032,7 +1053,11 @@ async fn real_main(cli: Cli) -> i32 {
                 .await
                 .map_err(Into::into)
             })
-            .await
+            .await;
+            // Cancelled turns may not have dropped their commands yet.
+            #[cfg(unix)]
+            kill_all_children();
+            code
         }
         Some(Command::DemoOrchestrator) => report(pipishrimp_cli::demo::run_demo()).await,
         Some(Command::Run {
@@ -1420,10 +1445,22 @@ fn spawn_relay_signal_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
         ) else {
             return;
         };
+        // A closed terminal or lost ssh session does not reach the agent's process group. Under
+        // `nohup` the hangup is ignored, and a handler here would undo that.
+        let mut hup = (!hangup_is_ignored())
+            .then(|| signal(SignalKind::hangup()).ok())
+            .flatten();
         tokio::spawn(async move {
+            let hung_up = async {
+                match hup.as_mut() {
+                    Some(hup) => hup.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
             let first = tokio::select! {
                 _ = int.recv() => 130,
                 _ = term.recv() => 143,
+                _ = hung_up => 129,
             };
             stop.request(first);
             let _ = std::io::Write::write_all(
@@ -1452,6 +1489,16 @@ fn spawn_relay_signal_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
     });
 }
 
+#[cfg(unix)]
+fn hangup_is_ignored() -> bool {
+    // SAFETY: a null new action only reads the current one into a zeroed struct.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// SIGINT/SIGTERM/SIGHUP end a headless run cleanly: tool processes live in their own process
 /// groups (so a timeout can kill them whole), which means neither Ctrl-C in a terminal nor a
 /// `kill` reaches them. Without this they outlive the CLI.
@@ -1478,9 +1525,11 @@ fn resume_command(session: Option<&str>, cd: Option<&std::path::Path>) -> String
     cmd + " \"continue\""
 }
 
-/// Kill tool, acceptance and plugin children so none outlive the CLI.
+/// Kill external agent, tool, acceptance and plugin children so none outlive the CLI.
 #[cfg(unix)]
 fn kill_all_children() {
+    // First: the tool kill below can block, and the bounded variant then gives up.
+    pipishrimp_core::external::kill_live_groups();
     pipishrimp_engine::tools::process_manager::kill_all();
     pipishrimp_core::completion::acceptance::kill_running();
     pipishrimp_plugins::supervisor::shutdown_all();
@@ -1496,6 +1545,28 @@ fn kill_all_children_within(limit: std::time::Duration) {
         let _ = tx.send(());
     });
     let _ = rx.recv_timeout(limit);
+}
+
+/// `serve` ended by a signal: take the running commands (in their own process groups) along.
+#[cfg(unix)]
+fn exit_serve_on_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let code = tokio::select! {
+            _ = int.recv() => 130,
+            _ = term.recv() => 143,
+            _ = hup.recv() => 129,
+        };
+        kill_all_children_within(std::time::Duration::from_millis(500));
+        exit_now(code);
+    });
 }
 
 #[cfg(unix)]
@@ -1532,10 +1603,8 @@ async fn run_json_shutdown(
 
 #[cfg(unix)]
 fn exit_on_signal(
-    json_stop: Option<(
-        pipishrimp_cli::headless::Interrupt,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
+    interrupt: pipishrimp_cli::headless::Interrupt,
+    done_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
     use tokio::signal::unix::{signal, SignalKind};
     let (Ok(mut int), Ok(mut term), Ok(mut hup)) = (
@@ -1566,31 +1635,24 @@ fn exit_on_signal(
             &mut std::io::stderr(),
             format!("\ninterrupted ({name}); resume with: {resume}\n").as_bytes(),
         );
-        if let Some((interrupt, done_rx)) = json_stop {
-            interrupt.trigger(code, name);
-            // Exit within about a second even if stdout is blocked on a single-core runtime.
-            let _ = run_json_shutdown(
-                done_rx,
-                code,
-                std::time::Duration::from_millis(700),
-                kill_all_children,
-                || kill_all_children_within(std::time::Duration::from_millis(500)),
-                exit_now,
-            )
-            .await;
-        } else {
-            kill_all_children();
-            std::process::exit(code);
-        }
+        interrupt.trigger(code, name);
+        // Exit within about a second even if stdout is blocked on a single-core runtime.
+        let _ = run_json_shutdown(
+            done_rx,
+            code,
+            std::time::Duration::from_millis(700),
+            kill_all_children,
+            || kill_all_children_within(std::time::Duration::from_millis(500)),
+            exit_now,
+        )
+        .await;
     });
 }
 
 #[cfg(not(unix))]
 fn exit_on_signal(
-    _json_stop: Option<(
-        pipishrimp_cli::headless::Interrupt,
-        tokio::sync::oneshot::Receiver<()>,
-    )>,
+    _interrupt: pipishrimp_cli::headless::Interrupt,
+    _done_rx: tokio::sync::oneshot::Receiver<()>,
 ) {
 }
 
@@ -1649,21 +1711,22 @@ async fn run(
             return setup_failed(EXIT_USAGE, e.to_string());
         }
     };
-    let (interrupt, done_tx) = if json {
-        let sig = pipishrimp_cli::headless::Interrupt::new();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        exit_on_signal(Some((sig.clone(), rx)));
-        (Some(sig), Some(tx))
-    } else {
-        exit_on_signal(None);
-        (None, None)
-    };
+    let orchestrator = pipishrimp_cli::orchestrator::run_config_for(
+        cfg.as_ref(),
+        resolved.provider.id,
+        ov.model.is_some(),
+        orchestrate,
+        worker_model.as_deref(),
+    );
+    // Without `--json` too: the run has to cancel its turn so the spent usage is stored.
+    let interrupt = pipishrimp_cli::headless::Interrupt::new();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    exit_on_signal(interrupt.clone(), done_rx);
     let setup_or_interrupt = |code: i32, msg: String| {
-        if let Some(sig) = interrupt
-            .as_ref()
-            .and_then(pipishrimp_cli::headless::Interrupt::get)
-        {
-            pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+        if let Some(sig) = interrupt.get() {
+            if json {
+                pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+            }
             return sig.code;
         }
         setup_failed(code, msg)
@@ -1684,11 +1747,10 @@ async fn run(
             return code;
         }
     };
-    if let Some(sig) = interrupt
-        .as_ref()
-        .and_then(pipishrimp_cli::headless::Interrupt::get)
-    {
-        pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+    if let Some(sig) = interrupt.get() {
+        if json {
+            pipishrimp_cli::headless::write_interrupted_record(&mut std::io::stdout(), sig, 0);
+        }
         drop(done_tx);
         return sig.code;
     }
@@ -1701,11 +1763,7 @@ async fn run(
         quiet,
         verbose,
         context: pipishrimp_cli::session::ContextLoader::from_process(),
-        orchestrator: pipishrimp_cli::orchestrator::run_config(
-            cfg.as_ref().and_then(|c| c.orchestrator.as_ref()),
-            orchestrate,
-            worker_model.as_deref(),
-        ),
+        orchestrator,
         max_tool_rounds: max_rounds,
         goal,
         // `--effort`, else PIPISHRIMP_EFFORT (read by the engine), else the saved `effort`.
@@ -1713,7 +1771,7 @@ async fn run(
         session,
         append_system_prompt,
         images,
-        interrupt: interrupt.clone(),
+        interrupt: Some(interrupt.clone()),
         pipe_check: pipishrimp_cli::headless::default_pipe_check(),
         ..RunOptions::new(prompt, permission_mode)
     };
@@ -1728,7 +1786,7 @@ async fn run(
     // The turn was not cancelled: it may have started another command since the first kill, and
     // returning from here can end the process before the signal task gets to kill again.
     #[cfg(unix)]
-    if interrupt.as_ref().is_some_and(|i| i.get().is_some()) {
+    if interrupt.get().is_some() {
         kill_all_children();
     }
     drop(done_tx);
@@ -1739,6 +1797,34 @@ async fn run(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// An `agent:<name>` worker runs through `external`, in a process group of its own.
+    #[cfg(unix)]
+    #[test]
+    fn killing_all_children_takes_external_agents_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "touch ready; exec sleep 30"])
+            .current_dir(dir.path());
+        let agent = std::thread::spawn(move || {
+            pipishrimp_core::external::run_limited(
+                command,
+                std::time::Duration::from_secs(60),
+                None,
+            )
+        });
+        let started = std::time::Instant::now();
+        while !dir.path().join("ready").exists() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        kill_all_children();
+        let outcome = agent.join().unwrap().unwrap();
+        assert_eq!(outcome.exit, None, "the agent was not killed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
 
     #[test]
     fn load_config_from_reports_corrupt_toml() {
@@ -1828,6 +1914,14 @@ mod tests {
             for sub in ["run", "doctor", "plugin", "completions"] {
                 assert!(text.contains(sub), "{shell}: {sub}");
             }
+        }
+    }
+
+    #[test]
+    fn here_conflicts_with_a_run_id() {
+        for cmd in ["relay-status", "relay-log"] {
+            assert!(Cli::try_parse_from(["pipishrimp", cmd, "--here"]).is_ok());
+            assert!(Cli::try_parse_from(["pipishrimp", cmd, "last", "--here"]).is_err());
         }
     }
 

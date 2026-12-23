@@ -10,10 +10,11 @@
 use crate::relay_log::{self, RunLog};
 use pipishrimp_core::agent_stream::{parse_line, AgentEvent, StreamState};
 use pipishrimp_core::external::{
-    clean_command, git, run_limited, run_watched, scan, tail, unattended_argv_with_model, Found,
-    Outcome, Settled, Worktree,
+    capped_stat, clean_command, commit_failure, git, run_limited, run_watched_until_result, scan,
+    tail, unattended_argv_with_model, Found, Outcome, Settled, Worktree,
 };
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::Write;
@@ -65,10 +66,14 @@ pub struct RelayOptions {
     pub task: String,
     pub chain: Vec<String>,
     pub accept: String,
+    /// Time limit of each run of `accept`, the one before the first agent included.
+    pub accept_timeout: Duration,
     pub stage_timeout: Duration,
     /// Stop a streaming agent that has printed no event for this long and is not waiting on a
     /// command it started. `None` turns the limit off.
     pub idle_timeout: Option<Duration>,
+    /// See [`RESULT_GRACE`].
+    pub result_grace: Duration,
     pub repo: PathBuf,
     /// Where the record of this run goes (`None`: no record). See [`crate::relay_log`].
     pub log_root: Option<PathBuf>,
@@ -109,6 +114,42 @@ pub fn handoff_packet(
          Finish when the acceptance command exits 0.",
         tail(acceptance_output.trim(), 2500)
     )
+}
+
+/// The changed files for the packet. The packet is one command-line argument, so a large change
+/// is cut short and the agent is told how to see the rest.
+fn handoff_stat(stat: &str, base: &str) -> String {
+    let capped = capped_stat(stat);
+    if capped == stat.trim() {
+        return capped;
+    }
+    format!("{capped}\n(This list is cut short; all of it: git diff --stat {base} HEAD)")
+}
+
+/// The `--accept` command. It runs in a background process group, where reading the terminal
+/// stops it, so it gets no stdin. stderr joins stdout in the order printed, so the end of the
+/// output is the end of what happened.
+fn acceptance_command(dir: &std::path::Path, script: &str) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .args(["-c", &format!("exec 2>&1\n{script}")]);
+    command
+}
+
+/// Say in the packet that the acceptance output is partial, on the line before it.
+fn attach_stopped_note(mut packet: String, task: &str, limit: Duration) -> String {
+    const MARK: &str = "(run by the relay, still failing):\n";
+    // Searched after the task, which may contain any text.
+    if let Some(at) = packet[task.len()..].find(MARK) {
+        let note = format!(
+            "(The command was stopped at the {}s time limit, so this output is partial.)\n",
+            limit.as_secs()
+        );
+        packet.insert_str(task.len() + at + MARK.len(), &note);
+    }
+    packet
 }
 
 /// After a stage that left no claim, the next agent gets the last stderr line. One line, cut short,
@@ -161,6 +202,7 @@ fn spoken_on_line(line: &str) -> Vec<String> {
         let text = match event {
             AgentEvent::Text(text)
             | AgentEvent::Retry(text)
+            | AgentEvent::UsageLimit(text)
             | AgentEvent::Finished { text, .. } => text,
             AgentEvent::Started { .. }
             | AgentEvent::ToolStarted { .. }
@@ -551,6 +593,7 @@ fn signal_name(code: i32) -> &'static str {
     match code {
         130 => "interrupted (SIGINT)",
         143 => "interrupted (SIGTERM)",
+        129 => "interrupted (SIGHUP)",
         _ => "interrupted",
     }
 }
@@ -584,6 +627,24 @@ fn finish_interrupted<W: Write>(
     code
 }
 
+/// How long an agent that has given its final result may stay alive (and silent) before relay
+/// stops it: long enough to write its session files.
+pub const RESULT_GRACE: Duration = Duration::from_secs(12);
+/// What [`Settled::Adopted`] holds when the commits were on no branch.
+const DETACHED: &str = "(a detached commit)";
+
+/// The path of a `git status --porcelain` line.
+fn status_path(line: &str) -> &str {
+    line.get(3..).unwrap_or(line)
+}
+
+/// A few of `paths`, for a note.
+fn some_of(paths: &[String]) -> String {
+    let shown: Vec<&str> = paths.iter().take(4).map(String::as_str).collect();
+    let more = if paths.len() > 4 { ", ..." } else { "" };
+    format!("{}{more}", shown.join(", "))
+}
+
 /// The longest task relay passes on (the prompt is one argument of the agent's command line).
 const MAX_TASK_BYTES: usize = 100_000;
 
@@ -594,8 +655,8 @@ pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
     run_with_stop(w, path_var, opts, &stop)
 }
 
-/// Like [`run`], but stops cleanly when `stop` is requested (for SIGINT/SIGTERM or tests).
-/// Returns 130/143 (or the code passed to [`StopFlag::request`]) when interrupted.
+/// Like [`run`], but stops cleanly when `stop` is requested (for a signal or tests).
+/// Returns 130/143/129 (or the code passed to [`StopFlag::request`]) when interrupted.
 pub fn run_with_stop<W: Write>(
     w: &mut W,
     path_var: &OsStr,
@@ -674,14 +735,7 @@ pub fn run_with_stop<W: Write>(
     }
     // Started from a subdirectory (a package of a monorepo): the agent and the acceptance command
     // work in the same subdirectory of the worktree, as they would in the user's checkout.
-    let prefix = git(&opts.repo, &["rev-parse", "--show-prefix"])
-        .trim()
-        .to_string();
-    let (work_dir, missing_prefix) = if !prefix.is_empty() && wt.path.join(&prefix).is_dir() {
-        (wt.path.join(&prefix), false)
-    } else {
-        (wt.path.clone(), !prefix.is_empty())
-    };
+    let (work_dir, prefix, missing_prefix) = wt.work_dir_for(&opts.repo);
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
     if work_dir != wt.path {
         let _ = writeln!(w, "working in {prefix} (where you started it)");
@@ -703,6 +757,12 @@ pub fn run_with_stop<W: Write>(
                 "base": wt.base,
                 "branch": wt.branch,
                 "worktree": wt.path.display().to_string(),
+                // Still there when the directory relay was started from is gone.
+                "git_dir": git(
+                    &wt.repo,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .trim(),
             }),
         )
     });
@@ -711,6 +771,7 @@ pub fn run_with_stop<W: Write>(
     let mut previous: Option<(String, Outcome, bool)> = None;
     let mut accepted = false;
     let mut acceptance_output = String::new();
+    let mut accept_timed_out = false;
     let mut preflight_passes = false;
     // Set when the stage we accepted was killed while it was still working.
     let mut accepted_stop: Option<&'static str> = None;
@@ -724,13 +785,22 @@ pub fn run_with_stop<W: Write>(
         return finish_interrupted(w, &wt, &mut log, code);
     }
     {
-        let mut pre = Command::new("sh");
-        pre.current_dir(&work_dir).args(["-c", &opts.accept]);
-        match run_limited(pre, Duration::from_secs(600), Some(stop.as_cancel())) {
+        let pre = acceptance_command(&work_dir, &opts.accept);
+        match run_limited(pre, opts.accept_timeout, Some(stop.as_cancel())) {
             Ok(o) if o.cancelled => {
                 return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
             }
-            Ok(o) if o.exit == Some(0) && !o.timed_out => {
+            Ok(o) if o.timed_out => {
+                let _ = writeln!(
+                    w,
+                    "note: the acceptance command did not finish within {}s on the untouched checkout; use --accept-timeout to give it longer",
+                    opts.accept_timeout.as_secs()
+                );
+                if let Some(l) = log.as_mut() {
+                    l.set("preflight", json!("timed out"));
+                }
+            }
+            Ok(o) if o.exit == Some(0) => {
                 let _ = writeln!(
                     w,
                     "note: the acceptance command already passes before any agent ran, so a pass will not show the task was done"
@@ -757,6 +827,21 @@ pub fn run_with_stop<W: Write>(
     if let Some(code) = stop.exit_code() {
         return finish_interrupted(w, &wt, &mut log, code);
     }
+    // The tree was fresh: whatever differs now would be committed as the first agent's work.
+    let left = wt.status_lines();
+    if !left.is_empty() {
+        let paths: Vec<String> = left.iter().map(|l| status_path(l).to_string()).collect();
+        let _ = writeln!(
+            w,
+            "note: the acceptance command changed files on the untouched checkout ({}); they were restored",
+            some_of(&paths)
+        );
+        wt.restore();
+    }
+    // Branches an earlier stage made: a later one may go back to them.
+    let mut adopted: Vec<String> = Vec::new();
+    // What the accepted stage's result depends on that is not on the relay branch.
+    let mut accepted_off_branch: Vec<String> = Vec::new();
     let mut index = 0usize;
     let mut stage = 0usize;
     let mut retried = false;
@@ -780,10 +865,15 @@ pub fn run_with_stop<W: Write>(
                     &opts.task,
                     name,
                     stage,
-                    &wt.diff_stat(),
+                    &handoff_stat(&wt.diff_stat(), &wt.base),
                     &acceptance_output,
                     claim,
                 );
+                let packet = if accept_timed_out {
+                    attach_stopped_note(packet, &opts.task, opts.accept_timeout)
+                } else {
+                    packet
+                };
                 if claim.is_none() {
                     attach_last_error(packet, &outcome.stderr)
                 } else {
@@ -805,7 +895,17 @@ pub fn run_with_stop<W: Write>(
         // Events make silence meaningful. Without them a quiet agent and a long command look the
         // same, so the idle limit stays off. stderr is not activity either way.
         let idle = f.agent.stream_args.and(opts.idle_timeout);
+        for name in &adopted {
+            wt.fast_forward(name);
+        }
         let before = wt.branch_names();
+        let earlier: Vec<(String, String)> = adopted
+            .iter()
+            .map(|name| {
+                let tip = git(&wt.path, &["rev-parse", name]).trim().to_string();
+                (name.clone(), tip)
+            })
+            .collect();
         let ignored_before = ignored_entries(&wt.path);
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
@@ -815,29 +915,38 @@ pub fn run_with_stop<W: Write>(
         // Only the tail is kept: an agent that prints for the whole stage must not fill memory.
         let mut spoken = TailText::default();
         let mut plain_lines = TailText::default();
+        let streams = f.agent.stream_args.is_some();
+        let result_seen = Cell::new(false);
         // `live` must not outlive this block: the stage record below borrows `log` again.
         let watched = {
             let mut live = log
                 .as_mut()
                 .map(|l| l.start_stage(stage, f.agent.binary, model.as_deref()));
-            run_watched(
+            run_watched_until_result(
                 command,
                 opts.stage_timeout,
                 idle,
                 Some(stop.as_cancel()),
+                (&result_seen, opts.result_grace),
                 &mut |line| {
                     state.push_line(line);
+                    let waiting = state.background_running();
+                    result_seen.set(streams && state.finished().is_some() && !waiting);
                     if let Some(live) = live.as_mut() {
                         live.line(line, state.last_action(), state.tool_calls());
                     }
                     note_stdout_line(&mut spoken, &mut plain_lines, line);
-                    state.tool_running()
+                    state.tool_running() || waiting
                 },
             )
         };
         let start_failed = watched.is_err();
+        let mut lingered = false;
         let mut outcome = match watched {
-            Ok(o) => o,
+            Ok((o, stopped)) => {
+                lingered = stopped;
+                o
+            }
             Err(e) => {
                 let _ = writeln!(w, "note: {} could not be started: {e}", f.agent.binary);
                 Outcome {
@@ -852,6 +961,15 @@ pub fn run_with_stop<W: Write>(
         };
         let last_action = state.last_action().map(str::to_string);
         let tool_calls = state.tool_calls();
+        // The answer is in: a process that then did not leave says nothing about the work.
+        let left_running = streams
+            && state.finished().is_some()
+            && (lingered || (outcome.timed_out && !state.background_running()))
+            && !outcome.cancelled;
+        if left_running {
+            outcome.exit = Some(0);
+            outcome.timed_out = false;
+        }
         // Exited 0 with events but no result: it stopped before answering (a headless run cannot
         // ask for approval, and the process then ends). Not a clean finish and not a stall.
         let ended_early = state.saw_events()
@@ -900,6 +1018,7 @@ pub fn run_with_stop<W: Write>(
                         "secs": secs,
                         "files": 0,
                         "accepted": false,
+                        "accept_timed_out": false,
                         "usage_limit": json!(null),
                         "settled": "Skipped",
                         "ignored_new": Vec::<String>::new(),
@@ -915,12 +1034,20 @@ pub fn run_with_stop<W: Write>(
         let settled = if worktree_gone {
             Settled::Unrelated
         } else {
-            wt.settle(&before, &format!("relay stage {stage}: {}", f.agent.binary))
+            let label = format!("relay stage {stage}: {}", f.agent.binary);
+            wt.settle(&before, &earlier, &tip_before, &label)
         };
         let taken = !matches!(
             settled,
-            Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed
+            Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed(_)
         );
+        // A branch left aside is still the agent's: a later one may go back to it.
+        if let Settled::Adopted(b) | Settled::LeftAside(b) = &settled {
+            if b != DETACHED {
+                adopted.push(b.clone());
+            }
+        }
+        let status_before = if taken { wt.status_lines() } else { Vec::new() };
         let files = if taken {
             git(&wt.path, &["diff", "--name-only", &tip_before, "HEAD"])
                 .lines()
@@ -931,9 +1058,8 @@ pub fn run_with_stop<W: Write>(
         let (accept_interrupted, accept_outcome) = if stop.is_requested() {
             (true, None)
         } else {
-            let mut accept = Command::new("sh");
-            accept.current_dir(&work_dir).args(["-c", &opts.accept]);
-            let verdict = run_limited(accept, Duration::from_secs(600), Some(stop.as_cancel()));
+            let accept = acceptance_command(&work_dir, &opts.accept);
+            let verdict = run_limited(accept, opts.accept_timeout, Some(stop.as_cancel()));
             let cancelled = matches!(&verdict, Ok(o) if o.cancelled) || stop.is_requested();
             (cancelled, verdict.ok())
         };
@@ -973,6 +1099,7 @@ pub fn run_with_stop<W: Write>(
                         "secs": secs,
                         "files": files,
                         "accepted": false,
+                        "accept_timed_out": false,
                         "usage_limit": json!(null),
                         "settled": format!("{settled:?}"),
                         "ignored_new": Vec::<String>::new(),
@@ -981,8 +1108,22 @@ pub fn run_with_stop<W: Write>(
             }
             return finish_interrupted(w, &wt, &mut log, code);
         }
+        let accept_changed: Vec<String> = if taken {
+            wt.status_lines()
+                .iter()
+                .filter(|l| !status_before.contains(l))
+                .map(|l| status_path(l).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let nested: Vec<String> = status_before
+            .iter()
+            .map(|l| status_path(l).to_string())
+            .collect();
         // Passing on files that are not on the relay branch is not a result the user can keep.
         accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
+        accept_timed_out = !accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
         acceptance_output = accept_outcome.map(|o| o.output()).unwrap_or_default();
         let idle_secs = match idle {
             Some(d) => d.as_secs(),
@@ -1019,7 +1160,10 @@ pub fn run_with_stop<W: Write>(
         let spoken = spoken.into_string();
         let limit = (!accepted && (outcome.exit != Some(0) || ended_early || result_error))
             .then(|| {
-                if files == 0 {
+                // The stream's own report is not a quoted phrase, so changed files do not matter.
+                if let Some(limit) = state.usage_limit() {
+                    Some(limit.to_string())
+                } else if files == 0 {
                     let text = words_for_limit(&spoken, &outcome.stderr);
                     relay_log::usage_limit_line(&text)
                 } else {
@@ -1027,11 +1171,20 @@ pub fn run_with_stop<W: Write>(
                 }
             })
             .flatten();
+        let verdict = if accepted {
+            "PASSED".to_string()
+        } else if accept_timed_out {
+            format!(
+                "FAILED (stopped at the {}s limit; see --accept-timeout)",
+                opts.accept_timeout.as_secs()
+            )
+        } else {
+            "FAILED".to_string()
+        };
         let _ = writeln!(
             w,
-            "stage {stage}  {:<13} {how}, {secs}s, {files} file(s) changed, acceptance: {}{}",
+            "stage {stage}  {:<13} {how}, {secs}s, {files} file(s) changed, acceptance: {verdict}{}",
             f.agent.binary,
-            if accepted { "PASSED" } else { "FAILED" },
             limit
                 .as_deref()
                 .map(|l| format!("  (looks like a usage limit: \"{l}\")"))
@@ -1044,6 +1197,10 @@ pub fn run_with_stop<W: Write>(
                 "note: {name} left the relay branch (it worked on {b}); its work was moved onto {}",
                 wt.branch
             )),
+            Settled::LeftAside(b) => Some(format!(
+                "note: {name} committed on {b}, which does not build on the earlier work on {}; it was not taken (look: git log -p {}..{b})",
+                wt.branch, wt.base
+            )),
             Settled::UserBranch(b) => Some(format!(
                 "note: {name} switched its worktree to your branch {b}; nothing was committed there and nothing was taken from it"
             )),
@@ -1053,10 +1210,17 @@ pub fn run_with_stop<W: Write>(
             Settled::Unrelated => Some(format!(
                 "note: {name} left its worktree on a commit that does not come from where it started; nothing was taken from it"
             )),
-            Settled::CommitFailed => Some(format!(
-                "note: a hook or setting refused the commit of what {name} left; its edits are uncommitted in the worktree"
+            Settled::CommitFailed(why) => Some(format!(
+                "note: what {name} left could not be committed ({}); its edits are uncommitted in the worktree",
+                commit_failure(why)
             )),
         };
+        if left_running {
+            let _ = writeln!(
+                w,
+                "note: {name} gave its final answer but did not exit; relay stopped it"
+            );
+        }
         if let Some(n) = &settle_note {
             let _ = writeln!(w, "{n}");
         }
@@ -1082,6 +1246,22 @@ pub fn run_with_stop<W: Write>(
                 if ignored_new.len() == 1 { "it" } else { "them" },
             );
         }
+        let mut off_branch = Vec::new();
+        if !nested.is_empty() {
+            off_branch.push(format!(
+                "edits inside {} (a submodule or nested repository) are not on the relay branch; the acceptance command may have passed only thanks to them",
+                some_of(&nested)
+            ));
+        }
+        if !accept_changed.is_empty() {
+            off_branch.push(format!(
+                "the acceptance command changed files that are not on the relay branch: {}",
+                some_of(&accept_changed)
+            ));
+        }
+        for n in &off_branch {
+            let _ = writeln!(w, "note: {n}");
+        }
         if let Some(log) = log.as_mut() {
             log.stage(
                 stage,
@@ -1101,6 +1281,7 @@ pub fn run_with_stop<W: Write>(
                     "secs": secs,
                     "files": files,
                     "accepted": accepted,
+                    "accept_timed_out": accept_timed_out,
                     "usage_limit": limit,
                     "settled": format!("{settled:?}"),
                     "ignored_new": ignored_new,
@@ -1108,6 +1289,7 @@ pub fn run_with_stop<W: Write>(
             );
         }
         if accepted {
+            accepted_off_branch = off_branch;
             accepted_early = ended_early;
             accepted_stop = if outcome.stalled {
                 Some("stalled")
@@ -1131,7 +1313,10 @@ pub fn run_with_stop<W: Write>(
             accepted_cut_off = ended.map(|ended| {
                 // Prefer stderr over spoken text: a real limit error arrives there while
                 // stdout may mention limit phrases from code the agent worked on.
-                let line = relay_log::usage_limit_line(&outcome.stderr)
+                let line = state
+                    .usage_limit()
+                    .map(str::to_string)
+                    .or_else(|| relay_log::usage_limit_line(&outcome.stderr))
                     .or_else(|| relay_log::usage_limit_line(&spoken));
                 let suffix = line
                     .map(|l| format!(" (looks like a usage limit: \"{l}\")"))
@@ -1158,6 +1343,9 @@ pub fn run_with_stop<W: Write>(
             };
             let _ = writeln!(w, "note: {name} {why}; trying it once more");
             retried = true;
+            if !accept_changed.is_empty() {
+                wt.restore();
+            }
             previous = Some((name.to_string(), outcome, ended_early));
             continue;
         }
@@ -1168,6 +1356,10 @@ pub fn run_with_stop<W: Write>(
         }
         previous = Some((name.to_string(), outcome, ended_early || result_error));
         index += 1;
+        // Or the next checkpoint would commit them as the next agent's work.
+        if index < chain.len() && !accept_changed.is_empty() {
+            wt.restore();
+        }
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
     let mut cautions: Vec<String> = Vec::new();
@@ -1190,6 +1382,7 @@ pub fn run_with_stop<W: Write>(
         } else if let Some(caution) = accepted_cut_off {
             cautions.push(caution);
         }
+        cautions.append(&mut accepted_off_branch);
         if wt.changed_files().is_empty() {
             cautions.push(format!(
                 "the acceptance command passed but no file differs from {}: the agent changed nothing, so `--accept` may not test this task",
@@ -1427,12 +1620,80 @@ mod tests {
             task: "make state.txt say fixed".into(),
             chain: chain.iter().map(|s| s.to_string()).collect(),
             accept: "grep -q fixed state.txt".into(),
+            accept_timeout: Duration::from_secs(600),
             stage_timeout: timeout,
             idle_timeout: None,
+            result_grace: RESULT_GRACE,
             repo: repo.to_path_buf(),
             log_root: None,
             link: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_acceptance_stopped_at_its_limit_is_said_so_and_handed_on() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo slow > state.txt");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept =
+            "echo partial; if grep -q slow state.txt; then sleep 30; fi; grep -q fixed state.txt"
+                .into();
+        o.accept_timeout = Duration::from_secs(1);
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("acceptance: FAILED (stopped at the 1s limit; see --accept-timeout)"),
+            "{text}"
+        );
+        assert!(!text.contains("on the untouched checkout"), "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(
+            prompt.contains(
+                "(The command was stopped at the 1s time limit, so this output is partial.)\npartial"
+            ),
+            "{prompt}"
+        );
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["stages"][0]["accept_timed_out"], true);
+        assert_eq!(run["stages"][1]["accept_timed_out"], false);
+    }
+
+    #[test]
+    fn a_pre_run_that_hits_the_limit_is_noted_and_the_relay_goes_on() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "if grep -q broken state.txt; then sleep 30; fi; grep -q fixed state.txt".into();
+        o.accept_timeout = Duration::from_secs(1);
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let note = "note: the acceptance command did not finish within 1s on the untouched checkout; use --accept-timeout to give it longer";
+        assert_eq!(text.matches(note).count(), 1, "{text}");
+        assert!(text.find(note) < text.find("stage 1"), "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+        assert_eq!(
+            crate::relay_log::runs(logs.path())[0]["preflight"],
+            "timed out"
+        );
     }
 
     #[test]
@@ -1459,6 +1720,7 @@ mod tests {
         assert_eq!(code, 0, "{text}");
         assert!(text.contains("stage 1") && text.contains("acceptance: FAILED"));
         assert!(text.contains("stage 2") && text.contains("acceptance: PASSED"));
+        assert!(!text.contains("--accept-timeout"), "{text}");
         let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
         assert!(
             prompt.contains("(no file was changed)"),
@@ -2534,14 +2796,12 @@ mod tests {
         let bin = tempfile::tempdir().unwrap();
         let rec = tempfile::tempdir().unwrap();
         let retry = r#"{"type":"retry","message":"rate limit reached, resets at 5pm"}"#;
-        let stopped = r#"{"type":"result","is_error":true,"result":"stopped"}"#;
         script(
             bin.path(),
             "agy",
             &format!(
-                "{}\n{}\necho x >> {}/starts.txt\nsleep 30",
+                "{}\necho x >> {}/starts.txt\nsleep 30",
                 echo_json(retry),
-                echo_json(stopped),
                 rec.path().display()
             ),
         );
@@ -3428,5 +3688,397 @@ exit 0\n",
             crate::relay_log::runs(logs.path()).is_empty(),
             "RunLog::create must not run"
         );
+    }
+
+    const RESULT_OK: &str = r#"{"type":"result","is_error":false,"result":"all done"}"#;
+
+    #[test]
+    fn an_agent_that_does_not_exit_after_its_result_is_finished_not_silent() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!("echo fixed > state.txt\n{}\nsleep 60", echo_json(RESULT_OK)),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(40));
+        o.idle_timeout = Some(Duration::from_secs(1));
+        o.result_grace = Duration::from_secs(2);
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("finished"), "{text}");
+        assert!(text.contains("did not exit; relay stopped it"), "{text}");
+        assert!(!text.contains("no activity"), "{text}");
+        assert!(!text.contains("still working"), "{text}");
+    }
+
+    #[test]
+    fn a_claude_waiting_for_a_background_task_is_not_stopped_after_its_first_result() {
+        let bin = tempfile::tempdir().unwrap();
+        let first = [
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","description":"slow build"}]}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Started."}"#,
+        ];
+        let second = [
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"built"}"#,
+        ];
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "cat <<'EOF'\n{}\nEOF\nsleep 4\necho fixed > state.txt\ncat <<'EOF'\n{}\nEOF\nsleep 60",
+                first.join("\n"),
+                second.join("\n"),
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["claude"], Duration::from_secs(40));
+        o.idle_timeout = Some(Duration::from_secs(1));
+        o.result_grace = Duration::from_secs(2);
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+        assert!(text.contains("did not exit; relay stopped it"), "{text}");
+        assert!(!text.contains("no activity"), "{text}");
+    }
+
+    #[test]
+    fn a_time_limit_after_the_result_is_not_an_unfinished_task() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!("echo fixed > state.txt\n{}\nsleep 30", echo_json(RESULT_OK)),
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy"], Duration::from_millis(2000));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("time limit"), "{text}");
+        assert!(!text.contains("still working"), "{text}");
+    }
+
+    #[test]
+    fn files_the_acceptance_command_changes_are_called_out() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "echo gen > Cargo.lock; grep -q fixed state.txt".into();
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("they were restored"), "{text}");
+        assert!(text.contains("1 file(s) changed"), "{text}");
+        assert!(text.contains("Accepted, but check these first:"), "{text}");
+        assert!(
+            text.contains("changed files that are not on the relay branch: Cargo.lock"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn what_a_failed_acceptance_left_is_not_the_next_agents_work() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "true");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept = "echo x >> generated.txt; exit 1".into();
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("stage 2"), "{text}");
+        assert_eq!(text.matches("0 file(s) changed").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn edits_inside_a_nested_repository_do_not_fail_the_stage() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo fixed > state.txt\ngit init -q sub && cd sub && echo a > f && git add f && git -c user.name=a -c user.email=a@a commit -qm s && echo dirty > g",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+        assert!(
+            text.contains("edits inside sub (a submodule or nested repository) are not on"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_later_stage_may_go_back_to_the_branch_an_earlier_one_made() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q -b fix/foo && echo half > state.txt && git -c user.name=a -c user.email=a@a commit -qam half",
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            "git checkout -q fix/foo && grep -q half state.txt && echo fixed > state.txt",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("your branch"), "{text}");
+    }
+
+    #[test]
+    fn a_later_stage_that_undoes_an_earlier_branch_keeps_the_undo() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q -b fix/foo && echo half > state.txt && git -c user.name=a -c user.email=a@a commit -qam half",
+        );
+        script(bin.path(), "cursor-agent", "echo broken > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept = format!(
+            "cat state.txt >> {}/seen; grep -q fixed state.txt",
+            rec.path().display()
+        );
+        let mut out = Vec::new();
+        run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        let seen = std::fs::read_to_string(rec.path().join("seen")).unwrap();
+        assert_eq!(seen.lines().last(), Some("broken"), "{seen}{text}");
+    }
+
+    #[test]
+    fn a_later_stages_own_branch_is_taken_after_an_earlier_stage_changed_files() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo half > state.txt");
+        script(
+            bin.path(),
+            "cursor-agent",
+            "git checkout -q -b fix/bar && echo fixed > state.txt && git -c user.name=a -c user.email=a@a commit -qam done && git checkout -q -",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("it worked on fix/bar"), "{text}");
+        // the empty checkpoint is not kept as if it were work
+        let kept = git(r.path(), &["for-each-ref", "refs/pipishrimp/kept/"]);
+        assert!(kept.trim().is_empty(), "{kept}");
+    }
+
+    #[test]
+    fn a_later_branch_without_the_earlier_work_is_named_and_not_taken() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo half > state.txt");
+        script(
+            bin.path(),
+            "cursor-agent",
+            "git checkout -q -b fix/bar HEAD~1 && echo fixed > state.txt && git -c user.name=a -c user.email=a@a commit -qam done && git checkout -q -",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("committed on fix/bar"), "{text}");
+        let branch = git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .trim_start_matches(['*', '+', ' '])
+            .to_string();
+        assert_eq!(
+            git(r.path(), &["show", &format!("{branch}:state.txt")]).trim(),
+            "half"
+        );
+    }
+
+    #[test]
+    fn the_acceptance_command_gets_no_stdin_and_keeps_the_order_of_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = acceptance_command(
+            dir.path(),
+            "[ /dev/stdin -ef /dev/null ] || exit 3\necho one >&2; echo two; echo three >&2",
+        );
+        let o = run_limited(command, Duration::from_secs(20), None).unwrap();
+        assert_eq!(o.exit, Some(0));
+        assert_eq!(o.output().trim(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn a_failure_on_stdout_is_not_pushed_out_by_noise_on_stderr() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo changed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.accept = "printf '%04000d\\n' 0 >&2; echo 'assertion failed: the-thing'; exit 1".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("assertion failed: the-thing"), "{text}");
+    }
+
+    #[test]
+    fn a_large_change_is_cut_short_in_the_hand_off() {
+        let short = " a.py | 2 +-\n 1 file changed\n";
+        assert_eq!(handoff_stat(short, "abc"), short.trim());
+        assert_eq!(handoff_stat("", "abc"), "");
+
+        let mut long: String = (0..3000).map(|i| format!(" f{i} | 1 +\n")).collect();
+        long.push_str(" 3000 files changed\n");
+        let cut = handoff_stat(&long, "abc");
+        assert!(cut.len() < 1500, "{}", cut.len());
+        assert!(cut.contains("3000 files changed"), "{cut}");
+        assert!(cut.contains("git diff --stat abc HEAD"), "{cut}");
+    }
+
+    #[test]
+    fn new_work_on_an_earlier_branch_is_taken_after_switching_back() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q -b fix/foo && echo half > state.txt && git -c user.name=a -c user.email=a@a commit -qam half",
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            "echo broken > state.txt && git -c user.name=a -c user.email=a@a commit -qam undo && git checkout -q fix/foo && echo fixed > state.txt && git -c user.name=a -c user.email=a@a commit -qam done && git checkout -q -",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("acceptance: PASSED"), "{text}");
+    }
+
+    const CLAUDE_STREAM: &str = include_str!("../../pipishrimp-core/testdata/claude_stream.jsonl");
+
+    #[test]
+    fn claude_is_read_as_events_and_its_answer_is_handed_on() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        // Stop with `Bash` and `Write` open, keep what status reads, then finish.
+        let lines: Vec<&str> = CLAUDE_STREAM.lines().collect();
+        let (head, tail) = (lines[..9].join("\n"), lines[9..].join("\n"));
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "echo \"$*\" > {rec}/args.txt\ncat <<'EOF'\n{head}\nEOF\nsleep 2\ncp {logs}/*/live.json {rec}/live.json\ncat <<'EOF'\n{tail}\nEOF",
+                rec = rec.path().display(),
+                logs = logs.path().display(),
+            ),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let mut o = opts(
+            r.path(),
+            &["claude", "cursor-agent"],
+            Duration::from_secs(20),
+        );
+        // Shorter than the sleep: the open tools must hold the idle limit off.
+        o.idle_timeout = Some(Duration::from_secs(1));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("no activity"), "{text}");
+        assert!(!text.contains("usage limit"), "{text}");
+        let args = std::fs::read_to_string(rec.path().join("args.txt")).unwrap();
+        assert!(
+            args.contains("--output-format stream-json --verbose"),
+            "{args}"
+        );
+        let live = std::fs::read_to_string(rec.path().join("live.json")).unwrap();
+        let live: serde_json::Value = serde_json::from_str(&live).unwrap();
+        assert_eq!(live["last_action"], "Write: /work/b.txt");
+        assert_eq!(live["tool_calls"], 3);
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(
+            prompt.contains("Done.") && !prompt.contains("rate_limit"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_rejected_claude_rate_limit_is_named_even_after_files_changed() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "claude",
+            "echo half > state.txt\ncat <<'EOF'\n{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":1797991200}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"stopped\"}\nEOF\nexit 1",
+        );
+        let r = repo();
+        let o = opts(r.path(), &["claude"], Duration::from_secs(20));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("looks like a usage limit: \"usage limit reached, resets at 20"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_older_claude_that_prints_plain_text_is_still_handed_on() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(bin.path(), "claude", "echo plain-answer-7c1");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let o = opts(
+            r.path(),
+            &["claude", "cursor-agent"],
+            Duration::from_secs(20),
+        );
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("without a final answer"), "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(prompt.contains("plain-answer-7c1"), "{prompt}");
     }
 }

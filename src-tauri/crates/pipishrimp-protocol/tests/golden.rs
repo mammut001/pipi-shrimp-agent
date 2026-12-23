@@ -18,6 +18,7 @@ fn call() -> ToolCall {
         id: "c1".into(),
         name: "bash".into(),
         arguments: "{\"cmd\":\"ls\"}".into(),
+        extra_content: None,
     }
 }
 
@@ -952,6 +953,7 @@ fn session_compact_messages() {
         SessionCompactParams {
             session_id: "s1".into(),
             instructions: None,
+            model: None,
         },
         json!({"sessionId":"s1"}),
     );
@@ -959,8 +961,31 @@ fn session_compact_messages() {
         SessionCompactParams {
             session_id: "s1".into(),
             instructions: Some("keep API notes".into()),
+            model: None,
         },
         json!({"sessionId":"s1","instructions":"keep API notes"}),
+    );
+    pin(
+        SessionCompactParams {
+            session_id: "s1".into(),
+            instructions: None,
+            model: Some("m2".into()),
+        },
+        json!({"sessionId":"s1","model":"m2"}),
+    );
+    pin(
+        SessionDeleteParams {
+            session_id: "s1".into(),
+            only_if_empty: false,
+        },
+        json!({"sessionId":"s1"}),
+    );
+    pin(
+        SessionDeleteParams {
+            session_id: "s1".into(),
+            only_if_empty: true,
+        },
+        json!({"sessionId":"s1","onlyIfEmpty":true}),
     );
     pin(
         SessionCompactResult {

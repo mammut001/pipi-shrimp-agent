@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use super::width::{clusters, width as columns};
 
 pub const HISTORY_MAX: usize = 500;
 
@@ -140,18 +140,10 @@ impl InputBuffer {
         !self.text[self.cursor..].contains('\n')
     }
     fn col_width(&self) -> usize {
-        self.text[self.line_start()..self.cursor].width()
+        columns(&self.text[self.line_start()..self.cursor])
     }
     fn byte_at_col(line: &str, col: usize) -> usize {
-        let mut w = 0;
-        for (i, c) in line.char_indices() {
-            let cw = c.width().unwrap_or(0);
-            if w + cw > col {
-                return i;
-            }
-            w += cw;
-        }
-        line.len()
+        super::width::prefix(line, col).0.len()
     }
     /// Move to the previous logical line keeping the display column.
     pub fn up(&mut self) -> bool {
@@ -190,19 +182,21 @@ pub fn layout_input(text: &str, cursor: usize, width: usize) -> (Vec<String>, (u
         let mut w = 0;
         let mut row = rows.len();
         let mut placed = false;
-        for (i, ch) in line.char_indices() {
-            let cw = ch.width().unwrap_or(0);
-            if w + cw > width {
+        let mut i = 0;
+        for (g, gw) in clusters(line) {
+            if w + gw > width && w > 0 {
                 rows.push(std::mem::take(&mut cur));
                 row += 1;
                 w = 0;
             }
-            if base + i == cursor {
+            // A cursor inside a cluster is shown where the cluster starts.
+            if (base + i..base + i + g.len()).contains(&cursor) {
                 pos = (row, w);
                 placed = true;
             }
-            cur.push(ch);
-            w += cw;
+            cur.push_str(g);
+            i += g.len();
+            w += gw;
         }
         if !placed && base + line.len() == cursor {
             if w >= width {
@@ -278,8 +272,11 @@ impl History {
             }
         }
     }
-    pub fn stop_browsing(&mut self) {
-        self.idx = None;
+    /// Leave browsing after an edit: the unsent draft becomes the newest entry, so Up still
+    /// reaches it (slash commands and secret-looking text are not recorded).
+    pub fn keep_draft(&mut self) {
+        let draft = std::mem::take(&mut self.draft);
+        self.push(&draft);
     }
 }
 
@@ -623,5 +620,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_cursor_counts_emoji_clusters_as_drawn() {
+        let text = "⚠️ab";
+        let (_, pos) = layout_input(text, text.len(), 8);
+        assert_eq!(pos, (0, 4));
+        // between the sign and its selector: where the cluster starts
+        assert_eq!(layout_input(text, "⚠".len(), 8).1, (0, 0));
+        let (rows, pos) = layout_input("abc⚠️", "abc⚠️".len(), 4);
+        assert_eq!(rows, vec!["abc", "⚠️"]);
+        assert_eq!(pos, (1, 2));
+        let mut b = buf("⚠️x\nabcd");
+        b.home();
+        b.right();
+        b.right();
+        assert!(b.up());
+        assert_eq!(b.cursor(), "⚠️".len());
     }
 }

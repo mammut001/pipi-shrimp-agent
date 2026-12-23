@@ -62,6 +62,7 @@ fn call(args: serde_json::Value) -> ToolCall {
         id: "c".into(),
         name: LOAD_SKILL_TOOL.into(),
         arguments: args.to_string(),
+        extra_content: None,
     }
 }
 

@@ -11,12 +11,14 @@
  * - Layer 4: Tauri command exposure (commands/tools.rs)
  */
 pub mod execution_policy;
+pub mod login_path;
 pub mod memory_guard;
 pub mod output_sanitizer;
 pub mod paper_tools;
 pub mod process_manager;
 pub mod registry;
 pub mod scheduler;
+pub(crate) mod self_kill;
 pub mod shell_profile;
 pub mod ssh_bridge;
 pub mod test_barrier;

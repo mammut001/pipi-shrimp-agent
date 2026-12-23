@@ -1,25 +1,14 @@
 //! Compact, human-readable summaries of tool calls and results.
 
-use unicode_width::UnicodeWidthChar;
+use super::width::{prefix, width as columns};
 
 /// Truncate to `max` display columns, appending an ellipsis when cut.
 pub fn truncate(s: &str, max: usize) -> String {
-    let total: usize = s.chars().map(|c| c.width().unwrap_or(0)).sum();
-    if total <= max {
+    let s = &s.replace('\t', "    ");
+    if columns(s) <= max {
         return s.to_string();
     }
-    let mut w = 0;
-    let mut out = String::new();
-    for c in s.chars() {
-        let cw = c.width().unwrap_or(0);
-        if w + cw > max.saturating_sub(1) {
-            break;
-        }
-        out.push(c);
-        w += cw;
-    }
-    out.push('…');
-    out
+    format!("{}…", prefix(s, max.saturating_sub(1)).0)
 }
 
 fn first_line(s: &str) -> &str {
@@ -142,7 +131,7 @@ pub fn prompt_summary(name: &str, args: &str, max: usize) -> String {
         Some(cmd) => format!("{}: {cmd}", short_tool_name(name)),
         None => summarize_tool(name, args),
     };
-    let width = |s: &str| s.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+    let width = columns;
     if width(&text) <= max {
         return text;
     }
@@ -157,16 +146,7 @@ pub fn prompt_summary(name: &str, args: &str, max: usize) -> String {
         width(&format!("…[+{total}]"))
     };
     let keep = max.saturating_sub(suffix_w).max(max / 2);
-    let mut head = String::new();
-    let mut w = 0;
-    for c in text.chars() {
-        let cw = c.width().unwrap_or(0);
-        if w + cw > keep {
-            break;
-        }
-        head.push(c);
-        w += cw;
-    }
+    let head = prefix(&text, keep).0;
     let hidden = total - head.chars().count();
     if long_form {
         format!("{head}… [+{hidden} more characters]")
@@ -256,7 +236,8 @@ fn visible_char(c: char, tabs: bool) -> String {
 /// `sign` + `line` in at most `width` columns, starting near character `focus` (the first one that
 /// differs from the line it is paired with). What is cut off at the end is always said.
 fn change_line(sign: char, line: &[String], focus: usize, width: usize) -> String {
-    let w = |s: &str| s.chars().map(|c| c.width().unwrap_or(0)).sum::<usize>();
+    // One cell per char: an emoji selector widens the sign before it, so it counts a column.
+    let w = |s: &str| if s == "\u{fe0f}" { 1 } else { columns(s) };
     let room = width.saturating_sub(2);
     let total: usize = line.iter().map(|s| w(s)).sum();
     if total <= room {

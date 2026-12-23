@@ -1,5 +1,7 @@
 //! Recognise "your model is gone" provider errors and suggest the fix.
 
+const RATE_LIMITED: &str = "hint: rate limited by the provider. Wait a minute and retry, or use a cheaper/less busy model.";
+
 /// If `error_text` looks like a model-not-found / retired / deprecated /
 /// invalid-model error, return a one-line hint for `model`.
 pub fn model_error_hint(error_text: &str, model: &str) -> Option<String> {
@@ -65,6 +67,17 @@ pub fn error_hint(error_text: &str, model: &str) -> Option<String> {
     {
         return Some("hint: the provider rejected the API key. Run `pipishrimp login` to enter it again (or check the key's environment variable).".into());
     }
+    // A per-minute limit can speak of quota and billing too (Gemini's does), and it recovers.
+    if !any(&["insufficient_quota"])
+        && any(&[
+            "rate limited (retry_after",
+            "resource_exhausted",
+            "retrydelay",
+            "retry in ",
+        ])
+    {
+        return Some(RATE_LIMITED.into());
+    }
     if any(&[
         "insufficient_quota",
         "insufficient balance",
@@ -83,7 +96,7 @@ pub fn error_hint(error_text: &str, model: &str) -> Option<String> {
         return Some("hint: the key is valid but not allowed to use this model or endpoint. Check the key's permissions, or pick another model (`pipishrimp models`).".into());
     }
     if status("429") || any(&["rate limit", "rate_limit", "too many requests"]) {
-        return Some("hint: rate limited by the provider. Wait a minute and retry, or use a cheaper/less busy model.".into());
+        return Some(RATE_LIMITED.into());
     }
     if status("529")
         || any(&["overloaded"])
@@ -135,6 +148,21 @@ mod tests {
         assert!(
             h("You exceeded your current quota, please check your plan").contains("out of credit")
         );
+    }
+
+    #[test]
+    fn a_limit_that_recovers_is_not_called_out_of_credit() {
+        let h = |e: &str| error_hint(e, "m").unwrap_or_default();
+        let gemini = "You exceeded your current quota, please check your plan and billing details";
+        assert!(h(&format!(
+            "rate limited (retry_after=None): HTTP 429: {gemini}"
+        ))
+        .contains("rate limited"));
+        assert!(h(&format!("{gemini}. RESOURCE_EXHAUSTED")).contains("rate limited"));
+        assert!(h(&format!(
+            "provider http error: insufficient_quota: HTTP 429: {gemini}"
+        ))
+        .contains("out of credit"));
     }
 
     #[test]

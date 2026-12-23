@@ -245,6 +245,9 @@ pub struct ToolCall {
     pub tool_call_id: String,
     pub name: String,
     pub arguments: String,
+    /// Provider data that has to come back with the call (Gemini's thought signature).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<serde_json::Value>,
 }
 
 /**

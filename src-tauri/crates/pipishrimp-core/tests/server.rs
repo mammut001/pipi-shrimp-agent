@@ -1105,6 +1105,65 @@ async fn session_compact_over_the_wire() {
 }
 
 #[tokio::test]
+async fn session_compact_uses_the_model_it_is_given() {
+    let steps = vec![MockStep::text("hi"), MockStep::text("SUMMARY")];
+    let (mut c, llm, _) = Client::start(steps, tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let sid = c
+        .call("session.create", json!({"model": "model-at-creation"}))
+        .await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.call(
+        "turn.send",
+        json!({"sessionId": sid, "text": "x".repeat(4000)}),
+    )
+    .await;
+    c.events_until_terminal().await;
+    let r = c
+        .call(
+            "session.compact",
+            json!({"sessionId": sid, "model": "model-in-use"}),
+        )
+        .await;
+    assert_eq!(r["compacted"], true);
+    assert_eq!(llm.requests()[1].model.as_deref(), Some("model-in-use"));
+}
+
+#[tokio::test]
+async fn session_delete_only_if_empty_keeps_a_used_session() {
+    let (mut c, _llm, _) = Client::start(vec![MockStep::text("hi")], tools(), Arc::new(PolicyGate));
+    c.init().await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let r = c.call("session.create", json!({})).await;
+        ids.push(r["sessionId"].as_str().unwrap().to_string());
+    }
+    c.call("turn.send", json!({"sessionId": ids[0], "text": "keep me"}))
+        .await;
+    c.events_until_terminal().await;
+
+    let kept = c
+        .call(
+            "session.delete",
+            json!({"sessionId": ids[0], "onlyIfEmpty": true}),
+        )
+        .await;
+    assert_eq!(kept, json!({"deleted": false}));
+    let gone = c
+        .call(
+            "session.delete",
+            json!({"sessionId": ids[1], "onlyIfEmpty": true}),
+        )
+        .await;
+    assert_eq!(gone, json!({"deleted": true}));
+    let listed = c.call("session.list", json!({})).await;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["sessionId"], ids[0].as_str());
+}
+
+#[tokio::test]
 async fn a_compaction_in_progress_can_be_cancelled_over_the_wire() {
     // The summary request hangs: before, the connection read nothing more until it returned,
     // so the cancel meant to stop it was never seen.

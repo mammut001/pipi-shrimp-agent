@@ -6,7 +6,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as UiBlock, Borders, Paragraph};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
 
 use super::agents::{cost_label, fmt_usd};
 use super::input::layout_input;
@@ -16,6 +15,7 @@ use super::state::{Block, ChatState, UsageReport};
 use super::tools::{
     plugin_reply, prompt_summary, relative_to_cwd, result_preview_in, summarize_tool, truncate,
 };
+use super::width::{clusters, each_cluster, wrap_ranges};
 
 const TOOL_BODY_MAX_LINES: usize = 200;
 const INPUT_MAX_ROWS: usize = 6;
@@ -27,19 +27,32 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 pub fn wrap_text(s: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
-    for raw in s.split('\n') {
+    // A tab has no width here but takes a cell on screen, where it is drawn as U+FFFD.
+    for raw in s.replace('\t', "    ").split('\n') {
         let mut cur = String::new();
         let mut w = 0;
-        for ch in raw.chars() {
-            let cw = ch.width().unwrap_or(0);
-            if w + cw > width {
+        each_cluster(raw, |g, gw| {
+            if w + gw > width {
                 out.push(std::mem::take(&mut cur));
                 w = 0;
             }
-            cur.push(ch);
-            w += cw;
-        }
+            cur.push_str(g);
+            w += gw;
+            true
+        });
         out.push(cur);
+    }
+    out
+}
+
+/// Word-wrap prose to `width` display columns, honouring newlines (see [`wrap_ranges`]).
+fn wrap_words(s: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in s.replace('\t', "    ").split('\n') {
+        let parts = clusters(raw);
+        for row in wrap_ranges(&parts, width) {
+            out.push(parts[row].iter().map(|p| p.0).collect());
+        }
     }
     out
 }
@@ -63,43 +76,43 @@ fn wrap_text_limited(s: &str, width: usize, max_lines: usize) -> (Vec<String>, u
         }
         let mut cur = String::new();
         let mut w = 0;
-        for ch in raw.chars() {
-            let cw = ch.width().unwrap_or(0);
-            if w + cw > width {
+        let mut full = false;
+        each_cluster(&raw.replace('\t', "    "), |g, gw| {
+            if w + gw > width {
                 out.push(std::mem::take(&mut cur));
                 if out.len() == max_lines {
-                    return (out, 1 + raw_iter.count(), true);
+                    full = true;
+                    return false;
                 }
                 w = 0;
             }
-            cur.push(ch);
-            w += cw;
+            cur.push_str(g);
+            w += gw;
+            true
+        });
+        if full {
+            return (out, 1 + raw_iter.count(), true);
         }
         out.push(cur);
     }
     (out, 0, false)
 }
 
+/// How [`push_wrapped`] breaks a text that is too long for one row.
+type Wrap = fn(&str, usize) -> Vec<String>;
+
+/// `text` behind `prefix`, later rows indented to match. `wrap` is [`wrap_words`] for prose and
+/// [`wrap_text`] for text that must not be reflowed.
 fn push_wrapped(
     lines: &mut Vec<Line<'static>>,
-    prefix: &str,
+    (prefix, prefix_style): (&str, Style),
     text: &str,
     width: usize,
     style: Style,
-) {
-    push_wrapped_p(lines, prefix, style, text, width, style);
-}
-
-fn push_wrapped_p(
-    lines: &mut Vec<Line<'static>>,
-    prefix: &str,
-    prefix_style: Style,
-    text: &str,
-    width: usize,
-    style: Style,
+    wrap: Wrap,
 ) {
     let pw = prefix.chars().count();
-    for (i, l) in wrap_text(text, width.saturating_sub(pw).max(1))
+    for (i, l) in wrap(text, width.saturating_sub(pw).max(1))
         .into_iter()
         .enumerate()
     {
@@ -137,15 +150,17 @@ pub fn scrollback_lines(
                 if i > 0 {
                     lines.push(Line::default());
                 }
-                push_wrapped_p(
+                let mark = Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD);
+                // As typed or pasted: it may be code.
+                push_wrapped(
                     &mut lines,
-                    "❯ ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
+                    ("❯ ", mark),
                     t,
                     width,
                     Style::default().add_modifier(Modifier::BOLD),
+                    wrap_text,
                 );
                 lines.push(Line::default());
             }
@@ -163,14 +178,11 @@ pub fn scrollback_lines(
                     lines.push(l);
                 }
             }
-            Block::Reasoning(t) => push_wrapped(
-                &mut lines,
-                "· ",
-                t,
-                width,
-                dim.add_modifier(Modifier::ITALIC),
-            ),
-            Block::Notice(t) => push_wrapped(&mut lines, "• ", t, width, dim),
+            Block::Reasoning(t) => {
+                let st = dim.add_modifier(Modifier::ITALIC);
+                push_wrapped(&mut lines, ("· ", st), t, width, st, wrap_words);
+            }
+            Block::Notice(t) => push_wrapped(&mut lines, ("• ", dim), t, width, dim, wrap_words),
             Block::Usage(r) => lines.extend(usage_lines(r, width)),
             Block::Diff(p) => lines.extend(diff_lines(p, width)),
             Block::Plan(steps) => {
@@ -190,16 +202,14 @@ pub fn scrollback_lines(
                         ),
                         _ => ("☐", Style::default()),
                     };
-                    push_wrapped(&mut lines, &format!("  {mark} "), step, width, style);
+                    let mark = format!("  {mark} ");
+                    push_wrapped(&mut lines, (&mark, style), step, width, style, wrap_words);
                 }
             }
-            Block::Error(t) => push_wrapped(
-                &mut lines,
-                "error: ",
-                t,
-                width,
-                Style::default().fg(Color::Red),
-            ),
+            Block::Error(t) => {
+                let st = Style::default().fg(Color::Red);
+                push_wrapped(&mut lines, ("error: ", st), t, width, st, wrap_words);
+            }
             Block::Agent { status, text } => {
                 let (mark, color) = match status {
                     None | Some(AgentStatus::Running) => ("↳", Color::Cyan),
@@ -265,7 +275,7 @@ pub fn scrollback_lines(
                     }
                 }
                 if !*collapsed {
-                    push_wrapped(&mut lines, "    args: ", args, width, dim);
+                    push_wrapped(&mut lines, ("    args: ", dim), args, width, dim, wrap_text);
                     if let Some((content, _)) = result {
                         let st = if is_err {
                             Style::default().fg(Color::Red)
@@ -300,6 +310,9 @@ pub fn scrollback_lines(
 fn completion_label(s: &ChatState) -> String {
     if s.cancel_requested {
         return "cancelling".into();
+    }
+    if s.compacting {
+        return "compacting".into();
     }
     match s.completion {
         Some(CompletionState::Running) => "running",
@@ -448,15 +461,19 @@ fn status_spans_in(
             dim,
         ));
     }
+    let used: usize = out
+        .iter()
+        .map(|sp| super::cwd::width(sp.content.as_ref()))
+        .sum();
+    let status = s.status.as_ref().and_then(|m| {
+        fit_words(
+            m.lines().next().unwrap_or(""),
+            width.saturating_sub(used + 3),
+        )
+    });
     if let Some(cwd) = &s.cwd {
         let full = super::cwd::display_path(cwd, home);
-        let others: usize = out
-            .iter()
-            .map(|sp| super::cwd::width(sp.content.as_ref()))
-            .sum::<usize>()
-            + s.status
-                .as_ref()
-                .map_or(0, |m| 3 + super::cwd::width(m.lines().next().unwrap_or("")));
+        let others = used + status.as_ref().map_or(0, |m| 3 + super::cwd::width(m));
         let room = width.saturating_sub(others + 3);
         let text = super::cwd::shorten_left(&full, room);
         if room >= MIN_CWD_COLS.min(super::cwd::width(&full)) {
@@ -464,11 +481,25 @@ fn status_spans_in(
             out.push(Span::raw(text));
         }
     }
-    if let Some(m) = &s.status {
+    if let Some(m) = status {
         out.push(sep());
-        out.push(Span::raw(m.lines().next().unwrap_or("").to_string()));
+        out.push(Span::raw(m));
     }
     out
+}
+
+/// `text` in at most `room` columns: whole, or its first words and an ellipsis. `None` when
+/// not even the first word fits.
+fn fit_words(text: &str, room: usize) -> Option<String> {
+    if super::cwd::width(text) <= room {
+        return Some(text.to_string());
+    }
+    let end = text
+        .match_indices(' ')
+        .map(|(i, _)| i)
+        .take_while(|&i| super::cwd::width(&text[..i]) < room)
+        .last()?;
+    Some(format!("{}\u{2026}", text[..end].trim_end()))
 }
 
 const BAR_MAX: usize = 24;
@@ -815,7 +846,7 @@ fn draw_screen(f: &mut Frame, s: &ChatState) {
         s.input.is_empty(),
     ) {
         if crow + 1 == rows.len() && crow >= top && crow - top < shown_rows.len() {
-            let used = unicode_width::UnicodeWidthStr::width(rows[crow].as_str());
+            let used = super::cwd::width(&rows[crow]);
             if let Some(sp) = super::menu::ghost_span(g, used, inner_w) {
                 shown_rows[crow - top].spans.push(sp);
             }
@@ -916,6 +947,23 @@ mod tests {
     }
 
     #[test]
+    fn a_status_that_does_not_fit_is_cut_between_words_or_left_out() {
+        let s = ChatState {
+            status: Some("your message was passed".into()),
+            ..Default::default()
+        };
+        let base = spans_text(&status_spans_in(&ChatState::default(), 200, None));
+        let at = |room: usize| {
+            let w = super::super::cwd::width(&base) + 3 + room;
+            spans_text(&status_spans_in(&s, w, None))
+        };
+        assert_eq!(at(23), format!("{base} | your message was passed"));
+        assert_eq!(at(22), format!("{base} | your message was\u{2026}"));
+        assert_eq!(at(12), format!("{base} | your\u{2026}"));
+        assert_eq!(at(4), base);
+    }
+
+    #[test]
     fn footer_counts_cjk_as_two_columns() {
         let s = cwd_state("/home/me/项目/应用");
         let h = Some(std::path::Path::new("/home/me"));
@@ -990,6 +1038,33 @@ mod tests {
     fn wraps() {
         assert_eq!(wrap_text("abcdef", 4), vec!["abcd", "ef"]);
         assert_eq!(wrap_text("a\nb", 4), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn prose_wraps_at_spaces_and_code_does_not() {
+        let rows = |b: Block| -> Vec<String> {
+            scrollback_lines(&[b], 16, 0, false)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+        let t = "read it before acting\n\n  then stop";
+        assert_eq!(
+            rows(Block::Reasoning(t.into())),
+            ["· read it before", "  acting", "  ", "    then stop"]
+        );
+        assert_eq!(
+            rows(Block::Notice("read it before acting".into())),
+            ["• read it before", "  acting"]
+        );
+        assert_eq!(
+            rows(Block::User("read it before acting".into()))[0],
+            "❯ read it before"
+        );
+        assert_eq!(
+            rows(Block::User("read it, then act".into()))[..2],
+            ["❯ read it, then ", "  act"]
+        );
     }
 
     #[test]
@@ -1092,6 +1167,7 @@ mod tests {
                     id: "c".into(),
                     name: "rm".into(),
                     arguments: "{}".into(),
+                    extra_content: None,
                 },
                 risk: RiskLevel::High,
             }),
@@ -1114,6 +1190,7 @@ mod tests {
                     arguments:
                         r#"{"path":"cart.py","old_text":"return 1","new_text":"return 2\u001b[2J"}"#
                             .into(),
+                    extra_content: None,
                 },
                 risk: RiskLevel::Medium,
             }),
@@ -1210,6 +1287,17 @@ mod tests {
         s.blocks.push(Block::Notice("new tail line".into()));
         dump(&s, 40, 12);
         assert_eq!(s.scroll.get(), 5 + (s.last_total.get() - before));
+    }
+
+    #[test]
+    fn tabs_are_expanded_before_wrapping_and_truncating() {
+        assert_eq!(wrap_text("a\tbc", 5), ["a    ", "bc"]);
+        assert_eq!(
+            wrap_text_limited("\tx", 10, 2),
+            (vec!["    x".to_string()], 0, false)
+        );
+        assert_eq!(truncate("a\tb", 10), "a    b");
+        assert_eq!(truncate("a\tbcd", 6), "a    …");
     }
 
     #[test]
@@ -1497,6 +1585,7 @@ mod tests {
                 id: "c1".into(),
                 name: "grep_search".into(),
                 arguments: r#"{"pattern":"login"}"#.into(),
+                extra_content: None,
             },
         }));
         s.apply_event(wenv(Event::ToolResult {
@@ -1637,6 +1726,7 @@ mod tests {
                         id: "c".into(),
                         name: ["rm", "execute_command", "write_file"][(next() % 3) as usize].into(),
                         arguments: "{\"command\":\"rm -rf x\"}".into(),
+                        extra_content: None,
                     },
                     risk: RiskLevel::High,
                 });
@@ -1857,5 +1947,14 @@ mod tests {
                 .sum();
             assert!(w <= 40, "{w}");
         }
+    }
+
+    #[test]
+    fn wrap_text_keeps_emoji_clusters_within_the_width() {
+        assert_eq!(wrap_text("ab⚠️c", 3), vec!["ab", "⚠️c"]);
+        assert_eq!(
+            wrap_text_limited("ab⚠️c", 3, 1),
+            (vec!["ab".to_string()], 1, true)
+        );
     }
 }

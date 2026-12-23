@@ -9,7 +9,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::commands::{
     arg_candidates, clip, common_prefix, model_candidates, rank, role_candidates, ArgData, ArgKind,
@@ -146,6 +145,23 @@ fn profile_stage(argtext: &str, data: &ArgData) -> Option<ProfileStage> {
         ["profile", "prompt", _] => free("prompt <name> <instructions|none>"),
         _ => return None,
     })
+}
+
+/// Whether the last word of `text` (`typed`) is a value the command takes although the list
+/// does not show it (`/mode ro`): Enter must keep it, not swap in a subsequence match.
+fn accepted_alias(text: &str, typed: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let command = words
+        .first()
+        .and_then(|w| super::commands::canonical_builtin(w.trim_start_matches('/')));
+    let switch = || matches!(typed, "true" | "enable" | "false" | "disable");
+    match (command, words.as_slice()) {
+        (Some("mode"), _) => super::state::ChatMode::parse(typed).is_some(),
+        (Some("mouse" | "orchestrate"), [_, _]) => switch(),
+        (Some("orchestrate"), [_, "profile", _]) => matches!(typed, "ls" | "remove" | "delete"),
+        (Some("agents"), _) => typed == "ls",
+        _ => false,
+    }
 }
 
 /// Derive the menu for `text` with the cursor at byte `cursor`.
@@ -473,7 +489,7 @@ impl ChatState {
                                 ..
                             }
                         ));
-                    if (self.menu_ui.touched || closed)
+                    if (self.menu_ui.touched || (closed && !accepted_alias(&text, argtext)))
                         && !argtext.eq_ignore_ascii_case(&item.insert)
                     {
                         let ins = item.insert.clone();
@@ -537,7 +553,7 @@ impl ChatState {
 }
 
 fn cw(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
+    super::width::width(s)
 }
 
 fn pad(s: &str, w: usize) -> String {
@@ -695,16 +711,7 @@ pub fn draw_popup(f: &mut Frame, bounds: Rect, input_area: Rect, v: &MenuView) {
 /// Display width helper for the ghost suffix clip.
 pub fn ghost_span(ghost: &str, used_cols: usize, inner_w: usize) -> Option<Span<'static>> {
     let room = inner_w.saturating_sub(used_cols);
-    let mut w = 0;
-    let mut out = String::new();
-    for c in ghost.chars() {
-        let x = c.width().unwrap_or(0);
-        if w + x > room {
-            break;
-        }
-        out.push(c);
-        w += x;
-    }
+    let out = super::width::prefix(ghost, room).0.to_string();
     (!out.is_empty()).then(|| Span::styled(out, Style::default().add_modifier(Modifier::DIM)))
 }
 
@@ -1530,6 +1537,16 @@ mod tests {
             s.input.set(typed);
             assert_eq!(names(&s), want, "{typed:?} vs {ascii:?}");
             assert_eq!(want, expected, "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn enter_keeps_an_accepted_value_the_list_only_matches_loosely() {
+        for line in ["/mode ro", "/permissions ro", "/mode RO"] {
+            let mut s = st();
+            type_str(&mut s, line);
+            press(&mut s, key(KeyCode::Enter));
+            assert_eq!(s.mode, crate::tui::state::ChatMode::ReadOnly, "{line}");
         }
     }
 }

@@ -294,6 +294,17 @@ impl Client {
         Ok(serde_json::from_value(arr)?)
     }
 
+    /// `session.messages`: the whole stored conversation, oldest first.
+    pub async fn session_messages(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<pipishrimp_protocol::HistoryMessage>, ClientError> {
+        let r: pipishrimp_protocol::SessionMessagesResult = self
+            .call_typed(method::SESSION_MESSAGES, json!({ "sessionId": session_id }))
+            .await?;
+        Ok(r.messages)
+    }
+
     /// `config.set` { key, value }. Cores that do not implement it answer
     /// method-not-found; callers may ignore that.
     pub async fn config_set(&self, key: &str, value: Value) -> Result<(), ClientError> {
@@ -319,15 +330,28 @@ impl Client {
             .map(|_| ())
     }
 
+    /// `session.delete` with `onlyIfEmpty`: a session with messages is left alone.
+    pub async fn session_delete_if_empty(&self, session_id: &str) -> Result<(), ClientError> {
+        let p = pipishrimp_protocol::SessionDeleteParams {
+            session_id: session_id.to_string(),
+            only_if_empty: true,
+        };
+        self.call(method::SESSION_DELETE, serde_json::to_value(p)?)
+            .await
+            .map(|_| ())
+    }
+
     /// `session.compact`: summarise the older part of the session's context.
     pub async fn session_compact(
         &self,
         session_id: &str,
         instructions: Option<String>,
+        model: Option<String>,
     ) -> Result<pipishrimp_protocol::SessionCompactResult, ClientError> {
         let p = pipishrimp_protocol::SessionCompactParams {
             session_id: session_id.to_string(),
             instructions,
+            model,
         };
         self.call_typed(method::SESSION_COMPACT, serde_json::to_value(p)?)
             .await

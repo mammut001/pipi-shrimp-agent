@@ -90,8 +90,10 @@ pnpm install
 pnpm run tauri:dev     # 或：pnpm run tauri:build
 ```
 
-桌面端使用命令行保存的服务商和模型，所以请先运行一次 `pipishrimp`。开发构建只会连接已安装并签名的命令行
-（`tools/dev-install-cli.sh`，或用 `PIPISHRIMP_BIN` 指定），这样 macOS 只会问一次钥匙串权限，而不是每次重新编译都问。
+桌面端使用命令行保存的服务商和模型，所以请先运行一次 `pipishrimp`。开发构建的核心来自 `src-tauri/target/`，
+所以运行 `tauri:dev` 之前要先在 `src-tauri` 目录执行 `cargo build -p pipishrimp-cli`（或用 `PIPISHRIMP_BIN` 指定）。
+保存的 key 只通过已安装并签名的命令行读取（`tools/dev-install-cli.sh`，或用 `PIPISHRIMP_BIN` 指定），
+这样 macOS 只会问一次钥匙串权限，而不是每次重新编译都问。
 
 如果想在普通浏览器里对着真实核心开发界面，见 `tools/dev/README.md`
 （`pnpm dev:core` + `pnpm dev`）。

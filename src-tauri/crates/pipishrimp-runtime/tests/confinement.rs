@@ -13,6 +13,7 @@ fn call(name: &str, args: Value) -> ToolCall {
         id: format!("c-{name}"),
         name: name.into(),
         arguments: args.to_string(),
+        extra_content: None,
     }
 }
 

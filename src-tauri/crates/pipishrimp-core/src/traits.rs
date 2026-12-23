@@ -36,6 +36,10 @@ pub struct ChatMessage {
     /// For `Role::Tool`: images the tool returned (screenshots), shown to vision models.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ToolImage>,
+    /// For `Role::Assistant` with tool calls: the model's reasoning, kept because some providers
+    /// (Moonshot / Kimi) refuse the history without it. Not part of the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -51,6 +55,7 @@ impl ChatMessage {
             tool_call_id: None,
             is_error: false,
             images: vec![],
+            reasoning: None,
         }
     }
     pub fn assistant(text: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -61,6 +66,7 @@ impl ChatMessage {
             tool_call_id: None,
             is_error: false,
             images: vec![],
+            reasoning: None,
         }
     }
     pub fn tool_result(id: impl Into<String>, content: impl Into<String>, is_error: bool) -> Self {
@@ -71,6 +77,7 @@ impl ChatMessage {
             tool_call_id: Some(id.into()),
             is_error,
             images: vec![],
+            reasoning: None,
         }
     }
 }
@@ -104,9 +111,28 @@ pub enum LlmChunk {
     /// a malformed tool call, or the provider refused an attachment): the text streamed so far
     /// for this request was part of the dropped attempt and is not the answer.
     Restart(String),
+    /// The reply did not end normally.
+    Stop(StopReason),
+}
+
+/// Why a reply ended early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The text ran into the output limit.
+    Cut,
+    /// The provider refused or filtered the reply.
+    Blocked,
+    /// The output limit cut a tool call: there is no call to run.
+    CutToolCall,
 }
 
 pub type LlmStream = BoxStream<'static, anyhow::Result<LlmChunk>>;
+
+tokio::task_local! {
+    /// Where a client leaves the provider-reported usage of a request whose stream is dropped
+    /// before its end (a cancel). Set around `LlmClient::stream_chat`.
+    pub static ABANDONED_USAGE: Arc<std::sync::Mutex<Option<TokenUsage>>>;
+}
 
 #[async_trait]
 pub trait LlmClient: Send + Sync {
@@ -336,6 +362,7 @@ mod tests {
             id: "c1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
+            extra_content: None,
         }
     }
 

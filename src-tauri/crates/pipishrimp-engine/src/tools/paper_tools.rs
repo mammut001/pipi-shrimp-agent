@@ -66,7 +66,7 @@ fn require_string_arg(args: &Value, keys: &[&str], message: &str) -> AppResult<S
 
 /// Longest a PDF text extraction may run.
 const PDF_TIMEOUT: Duration = Duration::from_secs(60);
-/// Most characters of a PDF's text returned (the text is returned twice in the result).
+/// Most characters of a PDF's text returned.
 const MAX_PDF_TEXT_CHARS: usize = 100_000;
 
 /// `text` cut to `max` characters, with a note saying how much was left out.
@@ -120,6 +120,18 @@ fn extract_arxiv_tag(entry: &str, tag: &str) -> Option<String> {
 fn parse_arxiv_atom_feed(feed: &str) -> AppResult<Vec<PaperReference>> {
     let author_regex = Regex::new(r"<name>([^<]+)</name>")
         .map_err(|error| AppError::InternalError(format!("Invalid arXiv author regex: {error}")))?;
+
+    // A query arXiv cannot run is answered with a feed holding one entry that says why.
+    if let Some(entry) = feed
+        .split("<entry>")
+        .skip(1)
+        .find(|entry| extract_arxiv_tag(entry, "id").is_some_and(|id| id.contains("/api/errors")))
+    {
+        let why = extract_arxiv_tag(entry, "summary").unwrap_or_default();
+        return Err(AppError::InvalidInput(format!(
+            "arXiv rejected the query: {why}"
+        )));
+    }
 
     Ok(feed
         .split("<entry>")
@@ -212,13 +224,19 @@ async fn execute_pdf_read_tool(args: &Value, work_dir: Option<&str>) -> AppResul
     }
 
     let text = cap_pdf_text(&output_string(&output.stdout), MAX_PDF_TEXT_CHARS);
-    Ok(json!({
-        "filePath": resolved_path.to_string_lossy(),
-        "text": text,
-        "sections": [{ "heading": "Document", "text": text }],
-    })
-    .to_string())
+    Ok(pdf_result(&resolved_path, &text))
 }
+
+/// The text goes in once: the whole result stays in the conversation and is sent with every request.
+fn pdf_result(path: &Path, text: &str) -> String {
+    json!({
+        "filePath": path.to_string_lossy(),
+        "text": text,
+    })
+    .to_string()
+}
+
+const ARXIV_API: &str = "https://export.arxiv.org/api/query";
 
 async fn execute_arxiv_search_tool(args: &Value) -> AppResult<String> {
     let query = require_string_arg(args, &["query"], "arxiv_search requires query")?;
@@ -227,14 +245,129 @@ async fn execute_arxiv_search_tool(args: &Value) -> AppResult<String> {
         .and_then(Value::as_u64)
         .unwrap_or(5)
         .clamp(1, 20);
-    let url = format!(
-        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results={}",
-        urlencoding::encode(&query),
-        limit
-    );
-    let feed = fetch_arxiv_feed(&url, ARXIV_TIMEOUT).await?;
-    let papers = parse_arxiv_atom_feed(&feed)?;
+    let papers = search_arxiv(ARXIV_API, &query, limit).await?;
     Ok(json!({ "papers": papers }).to_string())
+}
+
+/// How many hits are fetched for plain words: arXiv may rank the paper of that very title low.
+const ARXIV_TITLE_POOL: u64 = 20;
+
+/// The first of [`arxiv_queries`] that finds something. For plain words, papers titled exactly
+/// like the query come first.
+async fn search_arxiv(api: &str, query: &str, limit: u64) -> AppResult<Vec<PaperReference>> {
+    let plain = !is_fielded(query) && !is_boolean(query);
+    let wanted = title_key(query);
+    let max_results = if plain {
+        limit.max(ARXIV_TITLE_POOL)
+    } else {
+        limit
+    };
+    for search in arxiv_queries(query) {
+        let url = format!(
+            "{api}?search_query={}&start=0&max_results={max_results}",
+            urlencoding::encode(&search)
+        );
+        let feed = fetch_arxiv_feed(&url, ARXIV_TIMEOUT).await?;
+        let mut papers = parse_arxiv_atom_feed(&feed)?;
+        if !papers.is_empty() {
+            if plain {
+                // Stable: the others keep arXiv's order.
+                papers.sort_by_key(|paper| title_key(&paper.title) != wanted);
+                papers.truncate(limit as usize);
+            }
+            return Ok(papers);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// A title without case, punctuation or extra spaces.
+fn title_key(title: &str) -> String {
+    title
+        .replace("&amp;", "&")
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const ARXIV_FIELDS: [&str; 9] = [
+    "ti:", "au:", "abs:", "co:", "jr:", "cat:", "rn:", "id:", "all:",
+];
+const ARXIV_OPERATORS: [&str; 3] = ["AND", "OR", "ANDNOT"];
+/// Words arXiv does not index: `AND`ing them in finds nothing.
+const STOP_WORDS: [&str; 24] = [
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it", "of",
+    "on", "or", "that", "the", "this", "to", "via", "we", "with",
+];
+
+fn is_fielded(query: &str) -> bool {
+    query.split_whitespace().any(|word| {
+        let word = word.trim_start_matches(['(', '"']);
+        ARXIV_FIELDS.iter().any(|field| word.starts_with(field))
+    })
+}
+
+fn is_boolean(query: &str) -> bool {
+    query
+        .split_whitespace()
+        .any(|word| ARXIV_OPERATORS.contains(&word.trim_matches(['(', ')'])))
+}
+
+/// The `search_query` values to try, in order. A bare `all:several words` is an OR of each word,
+/// so plain words are tried as a title or phrase, then all together, and only then as before.
+fn arxiv_queries(query: &str) -> Vec<String> {
+    if is_fielded(query) {
+        return vec![query.to_string()];
+    }
+    if is_boolean(query) {
+        return vec![arxiv_boolean_query(query)];
+    }
+    let as_before = format!("all:{query}");
+    if query.split_whitespace().count() < 2 {
+        return vec![as_before];
+    }
+    let phrase = query.replace(['"', '\\'], " ");
+    let phrase = phrase.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut queries = vec![format!("ti:\"{phrase}\" OR all:\"{phrase}\"")];
+    let words: Vec<String> = query
+        .replace(['"', '(', ')'], " ")
+        .split_whitespace()
+        .filter(|word| !STOP_WORDS.contains(&word.to_lowercase().as_str()))
+        .map(|word| format!("all:{word}"))
+        .collect();
+    if !words.is_empty() {
+        queries.push(words.join(" AND "));
+    }
+    queries.push(as_before);
+    queries
+}
+
+/// `a AND (b OR "c d")` -> `all:a AND (all:b OR all:"c d")`. Words with no operator between
+/// them must all match.
+fn arxiv_boolean_query(query: &str) -> String {
+    static TOKEN_RE: once_cell::sync::Lazy<Regex> = once_cell::sync::Lazy::new(|| {
+        Regex::new(r#""[^"]*"|[()]|[^\s()"]+"#).expect("valid arXiv token regex")
+    });
+    let mut out = String::new();
+    // Whether the next term needs an operator before it.
+    let mut after_term = false;
+    for token in TOKEN_RE.find_iter(query).map(|m| m.as_str()) {
+        let operator = ARXIV_OPERATORS.contains(&token);
+        if !operator && token != ")" && after_term {
+            out.push_str(" AND");
+        }
+        if !out.is_empty() && !out.ends_with('(') && token != ")" {
+            out.push(' ');
+        }
+        if !operator && token != "(" && token != ")" {
+            out.push_str("all:");
+        }
+        out.push_str(token);
+        after_term = !operator && token != "(";
+    }
+    out
 }
 
 /// GET the arXiv feed; `timeout` bounds the whole request including the body read.
@@ -326,5 +459,118 @@ mod tests {
         assert!(execute_tool("arxiv_search", &json!({}), None)
             .await
             .is_err());
+    }
+
+    #[test]
+    fn pdf_text_is_in_the_result_once() {
+        let out = pdf_result(Path::new("/tmp/p.pdf"), "unmistakable text");
+        assert_eq!(out.matches("unmistakable text").count(), 1, "{out}");
+        assert!(!out.contains("sections"), "{out}");
+    }
+
+    #[test]
+    fn plain_words_are_not_an_or_of_each_word() {
+        assert_eq!(
+            arxiv_queries("attention is all you need"),
+            [
+                r#"ti:"attention is all you need" OR all:"attention is all you need""#,
+                "all:attention AND all:all AND all:you AND all:need",
+                "all:attention is all you need",
+            ]
+        );
+        assert_eq!(arxiv_queries("distillation"), ["all:distillation"]);
+        for fielded in [
+            "au:Hinton AND ti:distilling",
+            "(cat:cs.LG OR cat:stat.ML)",
+            r#"ti:"label smoothing""#,
+        ] {
+            assert_eq!(arxiv_queries(fielded), [fielded]);
+        }
+        assert_eq!(
+            arxiv_queries(r#"bert AND (pruning OR "weight sharing") ANDNOT vision"#),
+            [r#"all:bert AND (all:pruning OR all:"weight sharing") ANDNOT all:vision"#]
+        );
+    }
+
+    #[test]
+    fn an_arxiv_error_entry_is_an_error_not_a_paper() {
+        let feed = r#"<feed><entry><id>https://arxiv.org/api/errors</id><title>Error</title>
+<summary>Invalid query string</summary></entry></feed>"#;
+        let error = parse_arxiv_atom_feed(feed).unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid query string"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_moves_on_to_the_next_query() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/q", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for body in ["<feed></feed>", FEED] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let n = stream.read(&mut request).unwrap();
+                seen.push(String::from_utf8_lossy(&request[..n]).into_owned());
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        let papers = search_arxiv(&api, "label smoothing", 5).await.unwrap();
+        assert_eq!(papers.len(), 2);
+        let seen = server.join().unwrap();
+        assert!(
+            seen[0].contains("search_query=ti%3A%22label"),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            seen[1].contains("search_query=all%3Alabel%20AND%20all%3Asmoothing&"),
+            "{}",
+            seen[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_paper_with_that_very_title_comes_first() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}/q", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let body = "<feed><entry><title>Attention Is All You Need In 2026</title></entry>\
+                <entry><title>Another</title></entry>\
+                <entry><title>Attention  Is All\n You Need.</title></entry></feed>";
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        let papers = search_arxiv(&api, "attention is all you need", 2)
+            .await
+            .unwrap();
+        let titles: Vec<&str> = papers.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Attention  Is All\n You Need.",
+                "Attention Is All You Need In 2026"
+            ]
+        );
+        let seen = server.join().unwrap();
+        assert!(seen.contains("max_results=20 "), "{seen}");
     }
 }

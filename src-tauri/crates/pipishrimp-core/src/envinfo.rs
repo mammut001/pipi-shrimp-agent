@@ -248,6 +248,12 @@ fn probe_cached(dir: Option<&Path>) -> Option<String> {
     out
 }
 
+/// The PATH handling of the agent's shell, the same source file the engine spawns it with (the
+/// core does not depend on the engine).
+#[cfg(unix)]
+#[path = "../../pipishrimp-engine/src/tools/login_path.rs"]
+mod login_path;
+
 /// The probe's last line: output without it (a login profile that exited early) says nothing.
 const PROBE_END: &str = "probe-end";
 
@@ -265,8 +271,13 @@ fn probe_commands(dir: Option<&Path>) -> Option<String> {
          sed --version >/dev/null 2>&1 || echo bsd-sed; echo {PROBE_END}"
     );
     let mut cmd = Command::new("bash");
-    cmd.args(["-lc", &script])
-        .stdin(Stdio::null())
+    match login_path::keep_parent_path(&script, std::env::var_os("PATH")) {
+        Some((script, path)) => cmd
+            .args(["-lc", &script])
+            .env(login_path::PARENT_PATH_VAR, path),
+        None => cmd.args(["-lc", &script]),
+    };
+    cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         // Its own process group, so a timeout also ends whatever the login profile started.

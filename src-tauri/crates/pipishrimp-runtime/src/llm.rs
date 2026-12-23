@@ -11,10 +11,13 @@
 use crate::provider::{ProviderConfig, ProviderStyle, SharedProvider};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use pipishrimp_core::{ChatRequest, LlmChunk, LlmClient, LlmStream, Role};
+use pipishrimp_core::{
+    ChatRequest, LlmChunk, LlmClient, LlmStream, Role, StopReason, ABANDONED_USAGE,
+};
 use pipishrimp_engine::claude::http::executor::{
     build_streaming_http_client, send_streaming_request,
 };
+use pipishrimp_engine::claude::http::request_builder::host_of;
 use pipishrimp_engine::claude::http::{ClaudeHttpError, EXTRA_TOOLS, REQUEST_EFFORT};
 use pipishrimp_engine::claude::message::{
     ChatResponse, ImageAttachment, Message, ToolCall as EngineToolCall,
@@ -33,7 +36,7 @@ struct ChannelSink {
     request_id: String,
     /// Latest `claude-usage` for this attempt. Not forwarded until the attempt
     /// fails: a success already sends the `ChatResponse` total once.
-    usage: Mutex<Option<TokenUsage>>,
+    usage: Arc<Mutex<Option<TokenUsage>>>,
 }
 
 fn event_tokens(payload: &serde_json::Value, key: &str) -> u64 {
@@ -127,11 +130,28 @@ impl EventSink for ChannelSink {
     }
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop {
+    task: tokio::task::JoinHandle<()>,
+    /// The sink's stash alone: the sink also holds the sender, and the stream only ends once
+    /// every sender is gone.
+    stash: Arc<Mutex<Option<TokenUsage>>>,
+    /// The caller's [`ABANDONED_USAGE`] slot, when it set one.
+    abandoned: Option<Arc<Mutex<Option<TokenUsage>>>>,
+    model: String,
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
+        // Every finished or failed attempt has emptied the stash: what is left was never sent.
+        let Some(slot) = &self.abandoned else { return };
+        let Some(mut usage) = self.stash.lock().unwrap().take() else {
+            return;
+        };
+        if reported(&usage) {
+            usage.model.get_or_insert_with(|| self.model.clone());
+            *slot.lock().unwrap() = Some(usage);
+        }
     }
 }
 
@@ -181,6 +201,7 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
             Role::Assistant => {
                 let mut msg = plain("assistant", m.content.clone());
                 if !m.tool_calls.is_empty() {
+                    msg.reasoning = m.reasoning.clone();
                     msg.tool_calls = Some(
                         m.tool_calls
                             .iter()
@@ -188,6 +209,7 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
                                 tool_call_id: c.id.clone(),
                                 name: c.name.clone(),
                                 arguments: c.arguments.clone(),
+                                extra_content: c.extra_content.clone(),
                             })
                             .collect(),
                     );
@@ -216,6 +238,34 @@ fn convert_messages(request: &ChatRequest) -> (Vec<Message>, Option<String>) {
     }
     let system = (!system.is_empty()).then(|| system.join("\n\n"));
     (out, system)
+}
+
+/// Sent for a tool call whose reasoning is not stored (older history, another model's). The
+/// engine leaves out blank values, so it has to say something.
+const NO_REASONING: &str = "(reasoning not recorded)";
+
+/// Moonshot / Kimi refuse a tool-call message without `reasoning_content`. Other strict
+/// servers (Groq) refuse the field itself.
+fn needs_reasoning_passback(cfg: &ProviderConfig, model: &str) -> bool {
+    let host = host_of(&cfg.base_url);
+    let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    cfg.style == ProviderStyle::OpenAi
+        && !on("groq.com")
+        && (on("moonshot.cn")
+            || on("moonshot.ai")
+            || on("kimi.com")
+            || model.to_ascii_lowercase().contains("kimi"))
+}
+
+/// Keep the reasoning on tool-call messages only for an endpoint that needs it.
+fn pass_back_reasoning(messages: &mut [Message], needed: bool) {
+    for m in messages.iter_mut().filter(|m| m.tool_calls.is_some()) {
+        if !needed {
+            m.reasoning = None;
+        } else if m.reasoning.as_deref().is_none_or(|r| r.trim().is_empty()) {
+            m.reasoning = Some(NO_REASONING.to_string());
+        }
+    }
 }
 
 /// A tool's image in the engine's attachment shape (the engine leaves it out for models
@@ -268,6 +318,11 @@ fn refuses_image_input(error: &ClaudeHttpError) -> bool {
     let ClaudeHttpError::Validation { message, .. } = error else {
         return false;
     };
+    says_images_unsupported(message)
+}
+
+/// The wording of "this model takes no images", as opposed to one bad image.
+fn says_images_unsupported(message: &str) -> bool {
     let e = message.to_lowercase();
     if !mentions_images(&e) {
         return false;
@@ -311,6 +366,21 @@ fn refuses_image_input(error: &ClaudeHttpError) -> bool {
         "unknown type \"image",
     ];
     UNSUPPORTED.iter().any(|k| e.contains(k))
+}
+
+/// Whether a failed request may be sent again without its images. Rate limit and server error
+/// texts carry the provider's body, which can name a "vision" model or an image service.
+fn retry_without_images(error: &ClaudeHttpError) -> bool {
+    match error {
+        ClaudeHttpError::RateLimit { .. } => false,
+        ClaudeHttpError::Network { detail, .. } => {
+            detail.as_deref().is_some_and(says_images_unsupported)
+        }
+        ClaudeHttpError::Provider { message, .. } if message.starts_with("insufficient_quota") => {
+            false
+        }
+        _ => mentions_images(&error.to_string()),
+    }
 }
 
 /// Known provider ids the engine can use as a hint. Any other OpenAI-style provider stays
@@ -381,6 +451,7 @@ impl LlmClient for EngineLlmClient {
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| cfg.model.clone());
         let (mut messages, system) = convert_messages(&request);
+        pass_back_reasoning(&mut messages, needs_reasoning_passback(&cfg, &model));
         // An endpoint that refused images once gets none for the rest of the process.
         let image_key = format!("{}|{model}", cfg.base_url);
         if refuses_images().lock().unwrap().contains(&image_key) {
@@ -408,9 +479,11 @@ impl LlmClient for EngineLlmClient {
         let sink = Arc::new(ChannelSink {
             tx: tx.clone(),
             request_id: request_id.clone(),
-            usage: Mutex::new(None),
+            usage: Arc::default(),
         });
         let http = self.http.clone();
+        let abandoned = ABANDONED_USAGE.try_with(Arc::clone).ok();
+        let (guard_stash, guard_model) = (sink.usage.clone(), model.clone());
 
         let effort = request.effort.clone();
         let send = EXTRA_TOOLS.scope(extra_tools, async move {
@@ -454,7 +527,7 @@ impl LlmClient for EngineLlmClient {
                     }
                     // A model we guessed reads images may not: retry once without them.
                     // Only remember the endpoint as non-vision when a 400/422 says so.
-                    Err(e) if mentions_images(&e.to_string()) && drop_images(&mut messages) => {
+                    Err(e) if retry_without_images(e) && drop_images(&mut messages) => {
                         if refuses_image_input(e) {
                             refuses_images().lock().unwrap().insert(image_key.clone());
                         }
@@ -481,6 +554,14 @@ impl LlmClient for EngineLlmClient {
                     // is not counted a second time.
                     sink.usage.lock().unwrap().take();
                     let usage = usage_of(&resp, &model);
+                    // Not `truncated`: that is also set for harmless reasons we do not know.
+                    let stop = match resp.finish_reason.as_deref() {
+                        Some("length" | "max_tokens" | "model_context_window_exceeded") => {
+                            Some(StopReason::Cut)
+                        }
+                        Some("refusal" | "content_filter") => Some(StopReason::Blocked),
+                        _ => None,
+                    };
                     for c in resp.tool_calls {
                         let _ = tx.send(Ok(LlmChunk::ToolCall(ToolCall {
                             id: c.tool_call_id,
@@ -490,9 +571,18 @@ impl LlmClient for EngineLlmClient {
                             } else {
                                 c.arguments
                             },
+                            extra_content: c.extra_content,
                         })));
                     }
+                    if let Some(stop) = stop {
+                        let _ = tx.send(Ok(LlmChunk::Stop(stop)));
+                    }
                     let _ = tx.send(Ok(LlmChunk::Usage(usage)));
+                }
+                // Not retried as it is: the core tells the model why its call was lost.
+                Err(e) if e.to_string().contains("output_limit_tool_call") => {
+                    forward_stashed_usage(&sink, &tx, &model);
+                    let _ = tx.send(Ok(LlmChunk::Stop(StopReason::CutToolCall)));
                 }
                 Err(e) => {
                     forward_stashed_usage(&sink, &tx, &model);
@@ -503,7 +593,12 @@ impl LlmClient for EngineLlmClient {
         // The turn's thinking effort (`ChatRequest::effort`) for the engine's request body.
         let handle = tokio::spawn(REQUEST_EFFORT.scope(effort, send));
 
-        let guard = AbortOnDrop(handle);
+        let guard = AbortOnDrop {
+            task: handle,
+            stash: guard_stash,
+            abandoned,
+            model: guard_model,
+        };
         Ok(Box::pin(futures::stream::unfold(
             (rx, guard),
             |(mut rx, guard)| async move { rx.recv().await.map(|item| (item, (rx, guard))) },
@@ -520,6 +615,59 @@ mod tests {
     use pipishrimp_protocol::RiskLevel;
     use wiremock::matchers::{header, method, path};
 
+    #[tokio::test]
+    async fn reasoning_is_passed_back_to_kimi_only() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        for (model, expected) in [("kimi-k3", true), ("llama-3.3-70b", false)] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(sse(&[
+                    r#"data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+                    "data: [DONE]",
+                ]))
+                .mount(&server)
+                .await;
+            let c = client(ProviderStyle::OpenAi, "moonshot", server.uri());
+            let mut request = req();
+            request.model = Some(model.into());
+            request.messages = vec![
+                ChatMessage::user("go"),
+                ChatMessage {
+                    reasoning: Some("I should read it.".into()),
+                    ..ChatMessage::assistant("", vec![call.clone()])
+                },
+                ChatMessage::tool_result("c1", "out", false),
+                // stored before reasoning was kept
+                ChatMessage::assistant("", vec![call.clone()]),
+                ChatMessage::tool_result("c1", "out", false),
+            ];
+            let mut s = c.stream_chat(request).await.unwrap();
+            while let Some(i) = s.next().await {
+                i.unwrap();
+            }
+            let sent = &server.received_requests().await.unwrap()[0];
+            let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+            let reasoning: Vec<_> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "assistant")
+                .map(|m| m.get("reasoning_content").and_then(|r| r.as_str()))
+                .collect();
+            let want = if expected {
+                vec![Some("I should read it."), Some(NO_REASONING)]
+            } else {
+                vec![None, None]
+            };
+            assert_eq!(reasoning, want, "{model}");
+        }
+    }
+
     #[test]
     fn a_tool_call_id_with_a_colon_does_not_eat_the_result() {
         let req = ChatRequest {
@@ -532,6 +680,7 @@ mod tests {
                         id: "functions.get_weather:0".into(),
                         name: "get_weather".into(),
                         arguments: "{}".into(),
+                        extra_content: None,
                     }],
                 ),
                 ChatMessage::tool_result("functions.get_weather:0", "sunny: 21C", false),
@@ -643,6 +792,34 @@ mod tests {
         assert_eq!(reqs.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
         body["tools"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_at_the_output_limit_says_so() {
+        for (finish, delta, stop) in [
+            ("length", r#"{"content":"half"}"#, StopReason::Cut),
+            ("content_filter", r#"{"content":"no"}"#, StopReason::Blocked),
+            (
+                "length",
+                r#"{"tool_calls":[{"index":0,"id":"c","function":{"name":"read_file","arguments":"{\"pa"}}]}"#,
+                StopReason::CutToolCall,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let first = format!(r#"data: {{"choices":[{{"index":0,"delta":{delta}}}]}}"#);
+            let last = format!(
+                r#"data: {{"choices":[{{"index":0,"delta":{{}},"finish_reason":"{finish}"}}]}}"#
+            );
+            Mock::given(method("POST"))
+                .respond_with(sse(&[&first, &last, "data: [DONE]"]))
+                // never the same request again
+                .expect(1)
+                .mount(&server)
+                .await;
+            let c = client(ProviderStyle::OpenAi, "custom", server.uri());
+            let chunks = collect(&c).await;
+            assert!(chunks.contains(&LlmChunk::Stop(stop)), "{chunks:?}");
+        }
     }
 
     #[tokio::test]
@@ -1270,6 +1447,7 @@ mod tests {
             id: "c1".into(),
             name: "browser_take_screenshot".into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         let mut r = req();
         r.messages = vec![
@@ -1349,6 +1527,7 @@ mod tests {
             id: "c1".into(),
             name: "shot".into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         let mut r = req();
         r.messages = vec![
@@ -1451,7 +1630,8 @@ mod tests {
             "unsupported image format: image/bmp"
         )));
         assert!(!refuses_image_input(&ClaudeHttpError::RateLimit {
-            retry_after: Some(1)
+            retry_after: Some(1),
+            detail: None,
         }));
         assert!(!refuses_image_input(&ClaudeHttpError::Network {
             retryable: true,
@@ -1497,6 +1677,7 @@ mod tests {
             id: "c1".into(),
             name: "shot".into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         let mut r = req();
         r.messages = vec![
@@ -1536,6 +1717,74 @@ mod tests {
     }
 
     #[test]
+    fn a_server_error_drops_images_only_when_it_says_they_are_unsupported() {
+        let server = |d: &str| ClaudeHttpError::Network {
+            retryable: true,
+            detail: Some(d.into()),
+        };
+        assert!(!retry_without_images(&server(
+            "HTTP 503: image service unavailable"
+        )));
+        assert!(retry_without_images(&server(
+            "HTTP 500: this model does not support image input"
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_or_empty_account_naming_vision_keeps_the_images() {
+        for body in [
+            r#"{"error":{"message":"Rate limit reached for model `x-vision`"}}"#,
+            r#"{"error":{"message":"No credit for `x-vision`","code":"insufficient_quota"}}"#,
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(429)
+                        .insert_header("retry-after", "0")
+                        .set_body_string(body),
+                )
+                .mount(&server)
+                .await;
+            let p = new_shared();
+            *p.write().unwrap() = Some(ProviderConfig {
+                id: "custom".into(),
+                style: ProviderStyle::OpenAi,
+                base_url: format!("{}/v1", server.uri()),
+                model: "some/claude-vision-429-test".into(),
+                api_key: "k".into(),
+            });
+            let call = ToolCall {
+                id: "c1".into(),
+                name: "shot".into(),
+                arguments: "{}".into(),
+                extra_content: None,
+            };
+            let mut r = req();
+            r.messages = vec![
+                ChatMessage::user("look"),
+                ChatMessage::assistant("", vec![call]),
+                ChatMessage {
+                    images: vec![pipishrimp_core::ToolImage {
+                        mime_type: "image/png".into(),
+                        data: "iVBORw0KGgo=".into(),
+                    }],
+                    ..ChatMessage::tool_result("c1", "[image attached]", false)
+                },
+            ];
+            let mut s = EngineLlmClient::new(p).stream_chat(r).await.unwrap();
+            let mut failed = false;
+            while let Some(item) = s.next().await {
+                failed |= item.is_err();
+            }
+            assert!(failed, "{body}");
+            for sent in server.received_requests().await.unwrap() {
+                let sent = String::from_utf8_lossy(&sent.body).into_owned();
+                assert!(sent.contains("image_url"), "{sent}");
+            }
+        }
+    }
+
+    #[test]
     fn tool_results_become_engine_tool_messages() {
         let r = ChatRequest {
             model: None,
@@ -1548,6 +1797,7 @@ mod tests {
                         id: "c1".into(),
                         name: "n".into(),
                         arguments: "{}".into(),
+                        extra_content: None,
                     }],
                 ),
                 ChatMessage::tool_result("c1", "out", false),
@@ -1562,5 +1812,42 @@ mod tests {
         assert_eq!(m[2].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(m[2].content, "__TOOL_RESULT__:c1:out");
         assert_eq!(m[1].tool_calls.as_ref().unwrap()[0].tool_call_id, "c1");
+    }
+
+    #[tokio::test]
+    async fn dropping_an_anthropic_reply_leaves_its_reported_usage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8192];
+            let _ = socket.read(&mut request).await;
+            let reply = concat!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+                r#"data: {"type":"message_start","message":{"id":"m","model":"test-model","usage":{"input_tokens":17,"output_tokens":0}}}"#,
+                "\n\n",
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}"#,
+                "\n\n",
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            // The reply stays open until the test ends.
+            std::future::pending::<()>().await;
+            drop(socket);
+        });
+        let c = client(
+            ProviderStyle::Anthropic,
+            "anthropic",
+            format!("http://{addr}/v1"),
+        );
+        let slot = Arc::new(Mutex::new(None));
+        let mut s = ABANDONED_USAGE
+            .scope(slot.clone(), c.stream_chat(req()))
+            .await
+            .unwrap();
+        assert!(matches!(s.next().await, Some(Ok(LlmChunk::Text(_)))));
+        drop(s);
+        let usage: TokenUsage = slot.lock().unwrap().take().expect("usage left behind");
+        assert_eq!(usage.input_tokens, 17);
     }
 }

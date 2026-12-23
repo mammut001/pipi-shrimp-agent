@@ -69,6 +69,135 @@ pub fn sanitize_url_for_log(url: &str) -> String {
     }
 }
 
+async fn post_with_retry(
+    client: &reqwest::Client,
+    url: &std::sync::Arc<String>,
+    headers: &std::sync::Arc<reqwest::header::HeaderMap>,
+    body: std::sync::Arc<serde_json::Value>,
+    api_key: &str,
+) -> Result<reqwest::Response, ClaudeHttpError> {
+    run_with_retry(
+        |_| {
+            let url = std::sync::Arc::clone(url);
+            let headers = std::sync::Arc::clone(headers);
+            let body = std::sync::Arc::clone(&body);
+            async move {
+                let response = tokio::time::timeout(
+                    Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
+                    client
+                        .post((*url).clone())
+                        .headers((*headers).clone())
+                        .json(&*body)
+                        .send(),
+                )
+                .await
+                .map_err(|_| ClaudeHttpError::Timeout { retryable: true })?
+                .map_err(ClaudeHttpError::from)?;
+
+                let status = response.status();
+                if status.is_success() {
+                    Ok(response)
+                } else {
+                    let retry_after = response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok());
+                    let mut body_text = response.text().await.unwrap_or_default();
+                    // A gateway may echo the request: no key format is assumed.
+                    if api_key.len() >= 8 {
+                        body_text = body_text.replace(api_key, "[redacted]");
+                    }
+                    Err(map_http_status(status.as_u16(), Some(&body_text))
+                        .with_retry_after_header(retry_after))
+                }
+            }
+        },
+        DEFAULT_RETRY_POLICY,
+    )
+    .await
+}
+
+/// Swap `max_tokens` and `max_completion_tokens` when a refusal asks for it; false when the
+/// message is about something else.
+fn rename_output_limit(body: &mut serde_json::Value, message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    let Some(record) = body.as_object_mut() else {
+        return false;
+    };
+    let (old, new) = if record.contains_key("max_tokens") {
+        ("max_tokens", "max_completion_tokens")
+    } else {
+        ("max_completion_tokens", "max_tokens")
+    };
+    // A server that does not know the new name; a value it finds too large is not that.
+    let unknown_name = [
+        "unsupported",
+        "unrecognized",
+        "unknown",
+        "not supported",
+        "extra",
+    ]
+    .iter()
+    .any(|k| message.contains(k));
+    if !message.contains("max_completion_tokens") || (new == "max_tokens" && !unknown_name) {
+        return false;
+    }
+    let Some(value) = record.remove(old) else {
+        return false;
+    };
+    record.insert(new.to_string(), value);
+    true
+}
+
+/// Remove the output limit when a refusal says the model or server allows less; false when the
+/// message is about something else (a prompt that is too long on its own, a rename).
+fn drop_output_limit(body: &mut serde_json::Value, message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| message.contains(w));
+    let too_large = has(&[
+        "max_tokens",
+        "max_completion_tokens",
+        "maximum context length",
+    ]) && has(&[
+        "too large",
+        "at most",
+        "exceed",
+        "less than or equal",
+        "valid range",
+        // DashScope: "Range of max_tokens should be [1, 8192]"
+        "range of max_",
+    ]);
+    // "maximum context length is N, however you requested M (.. in the completion)"
+    let asked_too_much =
+        has(&["maximum context length"]) && has(&["in the completion", "in the output"]);
+    let Some(record) = body.as_object_mut() else {
+        return false;
+    };
+    (too_large || asked_too_much)
+        && (record.remove("max_tokens").is_some()
+            || record.remove("max_completion_tokens").is_some())
+}
+
+/// Names of the tools a request body offers.
+fn offered_tool_names(body: &serde_json::Value) -> Vec<String> {
+    body.get("tools")
+        .and_then(|value| value.as_array())
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| {
+                    tool.get("function")
+                        .and_then(|value| value.get("name"))
+                        .or_else(|| tool.get("name"))
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn send_request_impl(
     client: &reqwest::Client,
@@ -195,22 +324,7 @@ pub async fn send_request_impl(
     }
     #[cfg(debug_assertions)]
     {
-        let tool_names = body
-            .get("tools")
-            .and_then(|value| value.as_array())
-            .map(|tools| {
-                tools
-                    .iter()
-                    .filter_map(|tool| {
-                        tool.get("function")
-                            .and_then(|value| value.get("name"))
-                            .or_else(|| tool.get("name"))
-                            .and_then(|value| value.as_str())
-                            .map(|value| value.to_string())
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let tool_names = offered_tool_names(&body);
 
         crate::engine_log!(
             "[claude-http] request_summary={}",
@@ -233,46 +347,35 @@ pub async fn send_request_impl(
     // AUDIT-FIX [fix-2#4][fix-2#9] — Share the request body across retries
     // via `Arc<serde_json::Value>` so each retry attempt clones the Arc
     // (O(1)) rather than deep-cloning the entire JSON payload.
-    let body = std::sync::Arc::new(body);
+    let mut body = std::sync::Arc::new(body);
     let url = std::sync::Arc::new(url);
     let headers = std::sync::Arc::new(headers);
 
-    let response = run_with_retry(
-        |_| {
-            let url = std::sync::Arc::clone(&url);
-            let headers = std::sync::Arc::clone(&headers);
-            let body = std::sync::Arc::clone(&body);
-            async move {
-                let response = tokio::time::timeout(
-                    Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
-                    client
-                        .post((*url).clone())
-                        .headers((*headers).clone())
-                        .json(&*body)
-                        .send(),
-                )
-                .await
-                .map_err(|_| ClaudeHttpError::Timeout { retryable: true })?
-                .map_err(ClaudeHttpError::from)?;
-
-                let status = response.status();
-                if status.is_success() {
-                    Ok(response)
-                } else {
-                    let retry_after = response
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.trim().parse::<u64>().ok());
-                    let body_text = response.text().await.unwrap_or_default();
-                    Err(map_http_status(status.as_u16(), Some(&body_text))
-                        .with_retry_after_header(retry_after))
-                }
-            }
-        },
-        DEFAULT_RETRY_POLICY,
-    )
-    .await;
+    let api_key = config.api_key.trim();
+    let post = |body| post_with_retry(client, &url, &headers, body, api_key);
+    let mut response = post(std::sync::Arc::clone(&body)).await;
+    // Azure and proxies differ in which name of the output limit they take.
+    let renamed = match &response {
+        Err(ClaudeHttpError::Validation { message, .. }) => {
+            config.api_format == super::ApiFormat::OpenAI
+                && rename_output_limit(std::sync::Arc::make_mut(&mut body), message)
+        }
+        _ => false,
+    };
+    if renamed {
+        response = post(std::sync::Arc::clone(&body)).await;
+    }
+    // Then, once, a value the model or server finds too large (Azure may first ask for the rename).
+    let dropped = match &response {
+        Err(ClaudeHttpError::Validation { message, .. }) => {
+            config.api_format == super::ApiFormat::OpenAI
+                && drop_output_limit(std::sync::Arc::make_mut(&mut body), message)
+        }
+        _ => false,
+    };
+    if dropped {
+        response = post(std::sync::Arc::clone(&body)).await;
+    }
 
     let response = match response {
         Ok(response) => response,
@@ -284,16 +387,18 @@ pub async fn send_request_impl(
     };
 
     let result = if streaming {
-        stream_response(
+        let stream = stream_response(
             response,
             &config,
             window,
             estimated_input,
             session_id.map(|value| value.to_string()),
             no_tools,
-        )
-        .await
-        .map_err(|error| map_app_error(provider_label(config.provider_id), error))
+        );
+        super::adapters::OFFERED_TOOLS
+            .scope(offered_tool_names(&body), stream)
+            .await
+            .map_err(|error| map_app_error(provider_label(config.provider_id), error))
     } else {
         let value: serde_json::Value = response.json().await.map_err(ClaudeHttpError::from)?;
         parse_plain_response(value, &config)
@@ -531,6 +636,7 @@ mod tests {
                 tool_call_id: "call_1".to_string(),
                 name: "read_file".to_string(),
                 arguments: "{}".to_string(),
+                extra_content: None,
             }]),
             tool_call_id: None,
             reasoning: None,
@@ -558,6 +664,7 @@ mod tests {
                 tool_call_id: "call_1".to_string(),
                 name: "read_file".to_string(),
                 arguments: "{}".to_string(),
+                extra_content: None,
             }]),
             tool_call_id: None,
             reasoning: None,
@@ -572,5 +679,107 @@ mod tests {
         };
         let messages = vec![assistant_with_tools, tool_result];
         assert!(validate_messages(messages, "test").is_ok());
+    }
+
+    #[test]
+    fn the_output_limit_is_dropped_only_when_it_is_too_large() {
+        for message in [
+            "max_tokens is too large: 32768. This model supports at most 16384 completion tokens",
+            "This model's maximum context length is 32768 tokens. However, you requested 33000 \
+             tokens (232 in the messages, 32768 in the completion).",
+            "<400> InternalError.Algo.InvalidParameter: Range of max_tokens should be [1, 8192]",
+        ] {
+            let mut body = serde_json::json!({ "max_tokens": 32768 });
+            assert!(drop_output_limit(&mut body, message), "{message}");
+            assert_eq!(body, serde_json::json!({}));
+            assert!(!drop_output_limit(&mut body, message), "nothing left");
+        }
+        for message in [
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            "This model's maximum context length is 8192 tokens. However, your messages resulted \
+             in 9000 tokens.",
+            "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead",
+            "<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 30720]",
+        ] {
+            let mut body = serde_json::json!({ "max_tokens": 32768 });
+            assert!(!drop_output_limit(&mut body, message), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_too_large_output_limit_is_renamed_then_dropped() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let refusal = |m: &str| {
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": {"message": m}}))
+        };
+        Mock::given(method("POST"))
+            .respond_with(refusal(
+                "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead",
+            ))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(refusal("max_completion_tokens is too large: 32768"))
+            .up_to_n_times(1)
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+            })))
+            .with_priority(3)
+            .mount(&server)
+            .await;
+        let response = send_request_impl(
+            &build_http_client(),
+            &[],
+            "test-key",
+            "some-model",
+            Some(&server.uri()),
+            None,
+            false,
+            true,
+            None,
+            None,
+            Some("custom"),
+            Some("openai"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.content, "ok");
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 3);
+        let last: serde_json::Value = serde_json::from_slice(&sent[2].body).unwrap();
+        assert!(last.get("max_tokens").is_none(), "{last}");
+        assert!(last.get("max_completion_tokens").is_none(), "{last}");
+    }
+
+    #[test]
+    fn the_output_limit_is_renamed_when_the_refusal_asks_for_it() {
+        let asks = "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead";
+        let mut body = serde_json::json!({ "max_tokens": 10 });
+        assert!(rename_output_limit(&mut body, asks));
+        assert_eq!(body, serde_json::json!({ "max_completion_tokens": 10 }));
+        assert!(rename_output_limit(
+            &mut body,
+            "Unrecognized request argument: max_completion_tokens"
+        ));
+        assert_eq!(body, serde_json::json!({ "max_tokens": 10 }));
+
+        let mut body = serde_json::json!({ "max_completion_tokens": 10 });
+        assert!(!rename_output_limit(
+            &mut body,
+            "max_completion_tokens is too large"
+        ));
+        assert!(!rename_output_limit(&mut body, "bad request"));
     }
 }

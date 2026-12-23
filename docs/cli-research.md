@@ -55,12 +55,16 @@ pipishrimp research run --model claude-haiku-5-5   # cheaper experiment agents f
    warnings, errors), not just the number.
 3. Better than the best by more than `minDelta` -> the branch is kept and becomes the new base. Otherwise the
    worktree and branch are deleted and the next experiment starts again from the best version.
-4. Stops at `patience` experiments in a row without improvement (the plateau), at `maxExperiments`, or on Ctrl-C. An interrupted experiment is not logged and does not count toward patience. An agent step or eval that exceeds `agentTimeoutSecs` / `evalTimeoutSecs` is killed (with everything it started) and counts as a failed experiment.
+4. Stops at `patience` experiments in a row without improvement (the plateau), at `maxExperiments`, or on Ctrl-C. `maxExperiments` counts the experiments in the current log, so those run for another metric do not use it up. An interrupted experiment is not logged and does not count toward patience. An agent step or eval that exceeds `agentTimeoutSecs` / `evalTimeoutSecs` is killed (with everything it started) and counts as a failed experiment. A stopped agent first gets SIGTERM and about 2 seconds to end the commands it is running, then SIGKILL. What an eval leaves running in the background (a server under test) is stopped when the eval ends, so it cannot be measured by the next one.
 
 Your checkout is never touched (experiments branch from the last commit; uncommitted changes are not included,
 and you get a note if there are any, untracked files included: commit what the eval needs). State is in `.pipishrimp/research/` (kept out of `git status` through
 `.git/info/exclude`) and runs are resumable: run it again and it continues from the log, keeping the best so far.
 When it stops, review the best branch and merge it: `git merge research/exp-N`.
+
+If you change `evalCmd`, `metricPrefix` or `direction`, old metrics no longer compare: the next run renames the log to
+`log-<time>.jsonl` once the new baseline has given a number (until then the log stays). Going back to an earlier
+combination restores its log. A new `goal` keeps the best and restarts the patience count.
 
 Experiments run as `pipishrimp run --permission-mode allow-all` inside the worktree, so the usual rules apply:
 destructive calls (`rm`, force pushes...) are refused there because nobody can confirm them.

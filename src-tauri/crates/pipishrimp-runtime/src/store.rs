@@ -9,6 +9,7 @@
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use pipishrimp_core::compaction::is_note_text;
 use pipishrimp_core::{ChatMessage, Role, SessionMeta, SessionStore};
 use pipishrimp_engine::database::{self, DbMessage, DbSession};
 use pipishrimp_protocol::{TokenUsage, ToolCall};
@@ -168,7 +169,7 @@ pub fn to_db_message(session_id: &str, m: &ChatMessage) -> DbMessage {
         session_id: session_id.to_string(),
         role: role.to_string(),
         content,
-        reasoning: None,
+        reasoning: m.reasoning.clone().filter(|_| m.role == Role::Assistant),
         // Tool screenshots and images sent with a message, as `[{mimeType, data}]`.
         attachments: (matches!(m.role, Role::Tool | Role::User) && !m.images.is_empty())
             .then(|| serde_json::to_string(&m.images).unwrap_or_else(|_| "[]".to_string())),
@@ -201,12 +202,19 @@ pub fn from_db_message(m: DbMessage) -> ChatMessage {
                                     serde_json::Value::String(s) => s.clone(),
                                     other => other.to_string(),
                                 },
+                                extra_content: v
+                                    .get("extra_content")
+                                    .filter(|e| !e.is_null())
+                                    .cloned(),
                             })
                         })
                         .collect()
                 })
                 .unwrap_or_default();
-            ChatMessage::assistant(m.content, calls)
+            ChatMessage {
+                reasoning: m.reasoning.filter(|r| !r.trim().is_empty()),
+                ..ChatMessage::assistant(m.content, calls)
+            }
         }
         "system" => ChatMessage {
             role: Role::System,
@@ -291,7 +299,11 @@ impl SessionStore for SqliteSessionStore {
                 if s.title == DEFAULT_TITLE {
                     if let Some(t) = rows
                         .iter()
-                        .find(|r| r.role == "user" && !r.content.starts_with(TOOL_RESULT_PREFIX))
+                        .find(|r| {
+                            r.role == "user"
+                                && !r.content.starts_with(TOOL_RESULT_PREFIX)
+                                && !is_note_text(&r.content)
+                        })
                         .and_then(|r| auto_title(&r.content))
                     {
                         s.title = encode_title(&t, None);
@@ -540,6 +552,7 @@ mod tests {
                 id: id.into(),
                 name: "read_file".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             };
             let msgs = vec![
                 ChatMessage::assistant("", vec![call]),
@@ -557,6 +570,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_thought_signature_survives_a_reload() {
+        let s = store();
+        s.create_session(meta("sig-1")).await.unwrap();
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            extra_content: Some(serde_json::json!({"google": {"thought_signature": "s"}})),
+        };
+        let msgs = vec![
+            ChatMessage::assistant("", vec![call]),
+            ChatMessage::tool_result("c1", "ok", false),
+        ];
+        s.append_messages("sig-1", &msgs).await.unwrap();
+        assert_eq!(s.load_messages("sig-1").await.unwrap(), msgs);
+    }
+
+    #[tokio::test]
     async fn tool_screenshots_survive_a_reload() {
         let s = store();
         s.create_session(meta("img-1")).await.unwrap();
@@ -568,6 +599,7 @@ mod tests {
             id: "c1".into(),
             name: "browser_take_screenshot".into(),
             arguments: "{}".into(),
+            extra_content: None,
         };
         let msgs = vec![
             ChatMessage::assistant("", vec![call]),
@@ -582,6 +614,23 @@ mod tests {
         assert_eq!(back[1].images, vec![shot]);
         assert_eq!(back[1].content, "[image attached]");
         assert!(back[2].images.is_empty());
+    }
+
+    #[test]
+    fn the_reasoning_of_a_tool_call_message_is_stored() {
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        let m = ChatMessage {
+            reasoning: Some("I should read it.".into()),
+            ..ChatMessage::assistant("", vec![call])
+        };
+        let row = to_db_message("s", &m);
+        assert_eq!(row.reasoning.as_deref(), Some("I should read it."));
+        assert_eq!(from_db_message(row), m);
     }
 
     #[test]
@@ -668,6 +717,7 @@ mod tests {
             id: "c1".into(),
             name: "read_file".into(),
             arguments: "{\"path\":\"a\"}".into(),
+            extra_content: None,
         };
         let msgs = vec![
             ChatMessage::user("hi"),

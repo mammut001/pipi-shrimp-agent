@@ -145,6 +145,8 @@ Params `{sessionId, turnId?}`. With `turnId`, cancels only if it is the active t
 {"id":6,"result":{"cancelled":true}}
 ```
 A cancelled turn emits `status_update "turn cancelled"` then `turn_complete`.
+While a manual compaction runs, `turn.cancel` stops only the compaction: workers and automatic continuation go on.
+`turnId: ""` names the compaction, so a cancel that arrives after it ended does nothing.
 
 ### session.compact
 
@@ -158,7 +160,9 @@ are reported in a `status_update` starting "not delivered (the turn ended first)
 session's latest file-changing turn wrote with write_file / edit_file (the core saves each file before a turn's
 first write to it, when the host gave it a checkpoint folder). Refused while a turn runs. Shell commands are not
 tracked.
-Params `{sessionId, instructions?}`. Manual context compaction (see section 7): the older part of the
+Params `{sessionId, instructions?, model?}`. `model` writes the summary (and sets the context window); send
+the model in use. Without it: the one the session was created with. `turn.cancel` with `turnId: ""` (or none) stops it.
+Manual context compaction (see section 7): the older part of the
 session's model context is summarised with one model call; stored history is untouched. `-32001` while
 a turn is running. Emits a `compaction` event and a `status_update`.
 ```json
@@ -176,8 +180,11 @@ Params `{sessionId, title}` (the title is trimmed; empty is `-32602`). Result `{
 ```
 
 ### session.delete
-Params `{sessionId}`. Removes the session, its stored messages and its orchestrator worker sessions for
-good. Result `{"deleted":true}`; `-32001` while a turn of the session or one of its workers is running;
+Params `{sessionId, onlyIfEmpty?}`. Removes the session, its stored messages and its orchestrator worker
+sessions for good. With `onlyIfEmpty: true` a session that has stored messages is left alone and the result is
+`{"deleted":false}` (for clients discarding a session they made and never used). A `turn.send` to a session that
+another process deleted meanwhile is `-32602` "deleted by another process", except that a session this core
+created and has not run a turn in yet is stored again. Otherwise the result is `{"deleted":true}`; `-32001` while a turn of the session or one of its workers is running;
 `-32602` for an unknown session. The client is expected to confirm with the user first.
 ```json
 {"id":6,"method":"session.delete","params":{"sessionId":"s1"}}
@@ -439,7 +446,9 @@ The core keeps long runs inside the model's context window.
 * **Trigger**: before each model call when the estimate exceeds `window * 0.8 - reserve` (reserve
   default 8192 tokens), or on `session.compact`.
 * **Action**: the system prompt and the most recent ~25% of the window are kept verbatim (a cut never
-  falls between an assistant `tool_calls` message and its tool results); everything older is replaced
+  falls between an assistant `tool_calls` message and its tool results, and a round that alone makes
+  the kept tail more than twice that size is summarised once a later message can start the tail);
+  everything older is replaced
   in model requests by ONE synthetic user message holding a structured summary
   (`[Conversation summary ...]`). One extra model call produces the summary (its usage is not added
   to the turn's `tokenUsage`).
@@ -450,7 +459,12 @@ The core keeps long runs inside the model's context window.
   raw rows (the desktop app) should hide `system` rows with that prefix.
 * **Failure**: if summarising fails, the oldest tool-result bodies are replaced by a short
   placeholder in the request (store unchanged); if the request still exceeds the window minus the
-  reserve, the turn ends with an `error` event.
+  reserve, the latest round's results are replaced too, oldest first and only until the request
+  fits, with a line asking the model for fewer or smaller calls. If it still does not fit, the turn
+  ends with an `error` event.
+* **Cut or filtered summary**: a summary stopped by the provider's filter is a failure. One cut at
+  the output limit is asked for once more, shorter; if that is cut too, it is kept and marked as
+  cut off.
 
 ## 8. Orchestrator mode
 
@@ -533,6 +547,7 @@ rest waits for the next user message. Never after a cancel.
 * `agent.cancel {agentId}` -> `{cancelled}`: the worker's turn ends, status `cancelled`.
 * `turn.cancel` on an orchestrator (also when it is idle and no `turnId` is given), session end and
   connection loss cancel ALL of its workers and suppress auto-continuation until the next user turn.
+  A `turn.cancel` that stops a manual compaction is the exception: it leaves them running.
 
 ### Cost
 `agent_finished.costUsd` and `cost_update` use the host's `PricingProvider` (the CLI wires the engine

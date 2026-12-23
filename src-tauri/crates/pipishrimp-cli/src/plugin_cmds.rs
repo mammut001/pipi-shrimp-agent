@@ -59,7 +59,12 @@ pub fn reserved_commands() -> Vec<String> {
 
 /// Registry for this process: honours `PIPISHRIMP_NO_PLUGINS` (set by `--no-plugins`).
 pub fn load_registry() -> PluginRegistry {
-    PluginRegistry::load(LoadOptions::new(CLI_VERSION, reserved_commands()))
+    PluginRegistry::load(load_options())
+}
+
+/// The options [`load_registry`] uses: the current folder is the project.
+pub fn load_options() -> LoadOptions {
+    LoadOptions::new(CLI_VERSION, reserved_commands())
 }
 
 /// Autocomplete entries for the TUI. A command another plugin also defines is only reachable as
@@ -477,10 +482,20 @@ pub fn info_cmd(paths: &Paths, name: &str, out: &mut dyn Write, err: &mut dyn Wr
     if !s.env.is_empty() {
         let _ = writeln!(out, "  set with `plugin env`:");
         for (k, v) in &s.env {
-            let _ = writeln!(out, "    {k}={v}");
+            let _ = writeln!(out, "    {k}={}", shown_value(k, v));
         }
     }
     0
+}
+
+/// A `plugin env` value as printed: credentials are only said to be there (the output ends up in
+/// bug reports and in what the agent reads).
+fn shown_value(name: &str, value: &str) -> String {
+    if pipishrimp_plugins::mcp::is_secret_name(name) && !value.is_empty() {
+        format!("(set, {} characters)", value.chars().count())
+    } else {
+        value.to_string()
+    }
 }
 
 /// Start of the description `mcp add` writes into `plugin.toml`. The temp folder is deleted, so
@@ -599,7 +614,7 @@ pub fn env_cmd(
                 );
             }
             for (k, v) in &env {
-                let _ = writeln!(out, "{k}={v}");
+                let _ = writeln!(out, "{k}={}", shown_value(k, v));
             }
             if !set.is_empty() || !unset.is_empty() {
                 let _ = writeln!(
@@ -797,5 +812,20 @@ mod source_label_tests {
         let info = String::from_utf8(out).unwrap();
         assert!(info.contains("source:   added with `mcp add`"), "{info}");
         assert!(!info.contains("gone-mcp-src"), "{info}");
+    }
+}
+
+#[cfg(test)]
+mod shown_value_tests {
+    use super::*;
+
+    #[test]
+    fn credentials_are_not_printed() {
+        assert_eq!(
+            shown_value("GITHUB_TOKEN", "ghp_abc"),
+            "(set, 7 characters)"
+        );
+        assert_eq!(shown_value("PLAYWRIGHT_MCP_BROWSER", "msedge"), "msedge");
+        assert_eq!(shown_value("API_TOKEN", ""), "");
     }
 }

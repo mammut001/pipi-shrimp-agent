@@ -17,6 +17,8 @@ pub enum DiffView {
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        // Non-ASCII file names as they are, not as quoted octal escapes.
+        .args(["-c", "core.quotePath=false"])
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -234,6 +236,40 @@ mod tests {
             DiffView::Patch(p) => assert!(p.contains("+new") && p.contains("b.txt"), "{p}"),
             DiffView::Text(t) => panic!("{t}"),
         }
+    }
+
+    #[test]
+    fn tracked_non_ascii_names_are_not_quoted() {
+        let d = repo();
+        std::fs::write(d.path().join("你好.md"), "1\n").unwrap();
+        let g = |args: &[&str]| {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(d.path())
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        g(&["add", "."]);
+        g(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "cjk",
+        ]);
+        std::fs::write(d.path().join("你好.md"), "2\n").unwrap();
+        match view(d.path(), None) {
+            DiffView::Text(t) => assert!(t.contains("\n  你好.md  +1 -1"), "{t}"),
+            DiffView::Patch(p) => panic!("{p}"),
+        }
+        assert!(
+            matches!(view(d.path(), Some("你好.md")), DiffView::Patch(p) if p.contains("b/你好.md"))
+        );
     }
 
     #[test]

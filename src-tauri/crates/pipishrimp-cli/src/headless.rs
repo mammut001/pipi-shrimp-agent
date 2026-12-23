@@ -20,6 +20,9 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
+/// How long an interrupted run waits for the cancelled turn to report its usage.
+const INTERRUPT_DRAIN: Duration = Duration::from_millis(400);
+
 pub struct RunOptions {
     pub prompt: String,
     pub json: bool,
@@ -447,6 +450,32 @@ impl<O: Write, E: Write> Reporter<'_, O, E> {
     }
 }
 
+/// A mistyped plugin command would otherwise cost a turn as plain text. Only a prompt that is
+/// nothing but the word is stopped: `/preview returns a 500` is a message, and gets a hint.
+/// A word some uninstalled plugin provides is not a typo; it gets the install hint.
+/// `Some`: the exit code to stop with.
+fn check_typo<O: Write, E: Write>(opts: &RunOptions, rep: &mut Reporter<O, E>) -> Option<i32> {
+    let typo = crate::plugin_cmds::command_typo(&opts.prompt, opts.context.plugins())
+        .filter(|_| crate::plugin_cmds::missing_plugin(&opts.prompt).is_none());
+    let mut words = opts.prompt.split_whitespace();
+    let typed = words.next().unwrap_or_default();
+    let alone = words.next().is_none();
+    if let Some(name) = typo.as_deref().filter(|_| !alone) {
+        if rep.notes {
+            rep.error(&format!(
+                "note: {typed} is not a command, so this is sent as a message (did you mean /{name}?)"
+            ));
+        }
+    }
+    let name = typo.filter(|_| alone)?;
+    let msg = format!("unknown command {typed}; did you mean /{name}?");
+    rep.error(&format!("error: {msg}"));
+    if opts.json {
+        write_failure_record(rep.out, EXIT_USAGE, &msg);
+    }
+    Some(EXIT_USAGE)
+}
+
 static SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The session of the headless run in this process, once it has one (for the signal message).
@@ -457,7 +486,7 @@ pub fn current_session_id() -> Option<String> {
 pub async fn run_headless<O: Write, E: Write>(
     client: Client,
     mut events: EventRx,
-    opts: RunOptions,
+    mut opts: RunOptions,
     out: &mut O,
     err: &mut E,
 ) -> i32 {
@@ -478,28 +507,10 @@ pub async fn run_headless<O: Write, E: Write>(
         open_line: false,
         pipe_closed: false,
     };
-    // A mistyped plugin command would otherwise cost a turn as plain text. Only a prompt that is
-    // nothing but the word is stopped: `/preview returns a 500` is a message, and gets a hint.
-    // A word some uninstalled plugin provides is not a typo; it gets the install hint.
-    let typo = crate::plugin_cmds::command_typo(&opts.prompt, opts.context.plugins())
-        .filter(|_| crate::plugin_cmds::missing_plugin(&opts.prompt).is_none());
-    let mut words = opts.prompt.split_whitespace();
-    let typed = words.next().unwrap_or_default();
-    let alone = words.next().is_none();
-    if let Some(name) = typo.as_deref().filter(|_| !alone) {
-        if rep.notes {
-            rep.error(&format!(
-                "note: {typed} is not a command, so this is sent as a message (did you mean /{name}?)"
-            ));
-        }
-    }
-    if let Some(name) = typo.filter(|_| alone) {
-        let msg = format!("unknown command {typed}; did you mean /{name}?");
-        rep.error(&format!("error: {msg}"));
-        if opts.json {
-            write_failure_record(rep.out, EXIT_USAGE, &msg);
-        }
-        return EXIT_USAGE;
+    // A continued session may work elsewhere, with its own commands: checked once that is known.
+    let new_session = opts.session == session::SessionPick::New;
+    if let Some(code) = new_session.then(|| check_typo(&opts, &mut rep)).flatten() {
+        return code;
     }
     let sid = tokio::select! {
         biased;
@@ -551,6 +562,7 @@ pub async fn run_headless<O: Write, E: Write>(
                         usage: None,
                         cost_usd: None,
                         duration_ms: started.elapsed().as_millis() as u64,
+                        stop_reason: None,
                     }
                     .write(rep.out);
                 }
@@ -575,6 +587,18 @@ pub async fn run_headless<O: Write, E: Write>(
             }
             session_folder = Some(PathBuf::from(folder));
         }
+    }
+    if let Some(folder) = &session_folder {
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if std::env::current_dir().is_ok_and(|cwd| real(&cwd) != real(folder)) {
+            opts.context.move_to(folder);
+        }
+    }
+    if let Some(code) = (!new_session)
+        .then(|| check_typo(&opts, &mut rep))
+        .flatten()
+    {
+        return code;
     }
     let work_dir = opts
         .work_dir
@@ -667,6 +691,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     usage: None,
                     cost_usd: None,
                     duration_ms: started.elapsed().as_millis() as u64,
+                    stop_reason: None,
                 }
                 .write(rep.out);
             }
@@ -691,6 +716,8 @@ pub async fn run_headless<O: Write, E: Write>(
     let (mut spawned, mut running) = (0usize, 0usize);
     let mut grace_deadline: Option<tokio::time::Instant> = None;
     let mut cost: Option<CostSplit> = None;
+    // A worker used tokens on a model without a known price.
+    let mut unpriced_worker = false;
     // `--goal`: the text of the turn in progress, the turns taken, and why the loop ended.
     let mut reply = String::new();
     let mut goal_turns = 1u32;
@@ -703,6 +730,8 @@ pub async fn run_headless<O: Write, E: Write>(
     let mut write_paths: HashMap<(String, String), String> = HashMap::new();
     let mut files_changed: Vec<String> = Vec::new();
     let mut tool_calls = 0usize;
+    // Set when the answer ended early (`cutOff` / `blocked` in the --json record).
+    let mut stop_reason: Option<&'static str> = None;
     // The repair round of `--accept` asks for a [[DELIVERY]] block: it is for the gate, not the reader.
     let mut delivery = pipishrimp_core::completion::DeliveryFilter::default();
     // Why the run failed (rejection, core error, or early EOF), for the --json record.
@@ -786,6 +815,17 @@ pub async fn run_headless<O: Write, E: Write>(
             // model has answered at all) the core's note that worker results were delivered.
             let continuation_note = matches!(&env.event, Event::StatusUpdate { message }
                 if message.ends_with(pipishrimp_core::runtime::AGENT_RESULTS_DELIVERED));
+            // Delivered inside the running turn (before the `--accept` check): what follows is
+            // the answer, not more of the text before it.
+            if continuation_note && !finished && !last_text.trim().is_empty() {
+                rep.text(&delivery.finish());
+                rep.close_line();
+                last_block = std::mem::take(&mut last_text);
+            }
+            // Worker results start a new answer: how the one before it ended no longer counts.
+            if continuation_note {
+                stop_reason = None;
+            }
             if continuation_note
                 || matches!(
                     env.event,
@@ -796,6 +836,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 if finished {
                     last_text.clear();
                     last_block.clear();
+                    stop_reason = None;
                 }
                 grace_deadline = None;
                 finished = false;
@@ -816,8 +857,10 @@ pub async fn run_headless<O: Write, E: Write>(
                     status,
                     elapsed_ms,
                     cost_usd,
+                    usage: worker_usage,
                     ..
                 } => {
+                    unpriced_worker |= worker_usage.is_some() && cost_usd.is_none();
                     running = running.saturating_sub(1);
                     rep.note(&worker_finished_line(
                         &agent_id, status, elapsed_ms, cost_usd,
@@ -858,6 +901,7 @@ pub async fn run_headless<O: Write, E: Write>(
                     }
                 }
                 Event::ToolCall { tool } => {
+                    stop_reason = None;
                     // Narration before a tool call ends its line on stdout.
                     rep.text(&delivery.finish());
                     rep.close_line();
@@ -884,6 +928,8 @@ pub async fn run_headless<O: Write, E: Write>(
                     is_error,
                     ..
                 } => {
+                    // Another reply follows: a cut before this result is not the answer's.
+                    stop_reason = None;
                     let (name, summary) = pending
                         .remove(&id)
                         .unwrap_or_else(|| ("tool".into(), String::new()));
@@ -934,9 +980,34 @@ pub async fn run_headless<O: Write, E: Write>(
                     last_text.clear();
                     last_block.clear();
                     reply.clear();
+                    stop_reason = None;
                     if human {
                         rep.close_line();
                     }
+                    rep.note(&format!("  . {message}"));
+                }
+                // Also with -q: the answer printed is not the whole one.
+                Event::StatusUpdate { message }
+                    if message == pipishrimp_core::REPLY_CUT_STATUS
+                        || message == pipishrimp_core::REPLY_BLOCKED_STATUS =>
+                {
+                    stop_reason = Some(if message == pipishrimp_core::REPLY_CUT_STATUS {
+                        "cutOff"
+                    } else {
+                        "blocked"
+                    });
+                    rep.close_line();
+                    rep.error(&format!("  ! {message}"));
+                }
+                // What came before the cut call was narration, as before any tool call.
+                Event::StatusUpdate { message }
+                    if message == pipishrimp_core::CUT_TOOL_CALL_STATUS =>
+                {
+                    rep.close_line();
+                    if !last_text.trim().is_empty() {
+                        last_block = std::mem::take(&mut last_text);
+                    }
+                    last_text.clear();
                     rep.note(&format!("  . {message}"));
                 }
                 Event::StatusUpdate { message } if opts.verbose => {
@@ -987,6 +1058,7 @@ pub async fn run_headless<O: Write, E: Write>(
                         // A repair round after a failed acceptance check: a new answer follows
                         // in the same turn and replaces the one before it.
                         CompletionState::Running => {
+                            stop_reason = None;
                             last_text.clear();
                             last_block.clear();
                             reply.clear();
@@ -1127,6 +1199,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 reply.clear();
                 last_text.clear();
                 last_block.clear();
+                stop_reason = None;
                 state = None;
                 finished = false;
                 grace_deadline = None;
@@ -1155,14 +1228,66 @@ pub async fn run_headless<O: Write, E: Write>(
     if pipe_closed {
         return EXIT_FAILED;
     }
+    let interrupted = interrupted.or_else(|| opts.interrupt.as_ref().and_then(Interrupt::get));
+    if interrupted.is_some() {
+        // Stop the turn and its workers, and take what they spent: the core stores a turn's
+        // usage before it reports its end. Bounded by the signal handler's watchdog.
+        let drain = async {
+            if client.turn_cancel(&sid, None).await.is_err() {
+                return;
+            }
+            while !(finished && (!orch || running == 0)) {
+                let Some(env) = events.recv().await else {
+                    break;
+                };
+                if env.session_id != sid {
+                    continue;
+                }
+                match env.event {
+                    Event::TurnComplete { token_usage } | Event::Error { token_usage, .. } => {
+                        finished = true;
+                        if let Some(u) = token_usage {
+                            add_usage(&mut usage, u);
+                        }
+                    }
+                    Event::CostUpdate {
+                        orchestrator_usd,
+                        workers_usd,
+                        saved_estimate_usd,
+                    } => {
+                        cost = Some(CostSplit {
+                            orchestrator_usd,
+                            workers_usd,
+                            saved_estimate_usd,
+                        });
+                    }
+                    Event::AgentFinished {
+                        usage: worker_usage,
+                        cost_usd,
+                        ..
+                    } => {
+                        unpriced_worker |= worker_usage.is_some() && cost_usd.is_none();
+                        running = running.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let _ = tokio::time::timeout(INTERRUPT_DRAIN, drain).await;
+    }
     let estimate_cost = |cost: &Option<CostSplit>,
                          usage: &Option<pipishrimp_protocol::TokenUsage>| {
-        cost.as_ref()
-            .map(|c| c.orchestrator_usd + c.workers_usd)
-            .or_else(|| {
-                let u = usage.as_ref()?;
-                Some(crate::cost::list_price(u.model.as_deref()?)?.usage_cost_usd(u))
-            })
+        let listed = || {
+            let u = usage.as_ref()?;
+            Some(crate::cost::list_price(u.model.as_deref()?)?.usage_cost_usd(u))
+        };
+        match cost {
+            // The core adds nothing for a model without a price: a zero or a partial sum
+            // would read as the whole cost.
+            Some(c) if unpriced_worker || (c.orchestrator_usd == 0.0 && listed().is_none()) => None,
+            Some(c) => Some(c.orchestrator_usd + c.workers_usd),
+            None => listed(),
+        }
     };
     // The answer as a person or a script gets it: without the gate's and the goal's control text.
     let shown = |text: &str| {
@@ -1175,7 +1300,7 @@ pub async fn run_headless<O: Write, E: Write>(
         }
         t
     };
-    if let Some(sig) = interrupted.or_else(|| opts.interrupt.as_ref().and_then(Interrupt::get)) {
+    if let Some(sig) = interrupted {
         if opts.json {
             let answer = shown(&last_text);
             let _ = RunRecord {
@@ -1189,6 +1314,7 @@ pub async fn run_headless<O: Write, E: Write>(
                 usage: usage.as_ref(),
                 cost_usd: estimate_cost(&cost, &usage),
                 duration_ms: started.elapsed().as_millis() as u64,
+                stop_reason,
             }
             .write(rep.out);
         }
@@ -1239,6 +1365,7 @@ pub async fn run_headless<O: Write, E: Write>(
         usage: usage.as_ref(),
         cost_usd: estimate_cost(&cost, &usage),
         duration_ms: started.elapsed().as_millis() as u64,
+        stop_reason,
     };
     if failed || !finished {
         if !finished && !failed {
@@ -1361,6 +1488,7 @@ pub fn write_interrupted_record(out: &mut impl Write, sig: SignalInfo, duration_
         usage: None,
         cost_usd: None,
         duration_ms,
+        stop_reason: None,
     }
     .write(out);
 }
@@ -1420,6 +1548,8 @@ struct RunRecord<'a> {
     usage: Option<&'a pipishrimp_protocol::TokenUsage>,
     cost_usd: Option<f64>,
     duration_ms: u64,
+    /// `cutOff` or `blocked` when the answer ended early.
+    stop_reason: Option<&'static str>,
 }
 
 impl RunRecord<'_> {
@@ -1438,6 +1568,9 @@ impl RunRecord<'_> {
             "costUsd": self.cost_usd,
             "durationMs": self.duration_ms,
         });
+        if let Some(key) = self.stop_reason {
+            v[key] = true.into();
+        }
         if let Some(e) = self.error.as_deref() {
             v["error"] = e.into();
         }
@@ -1856,6 +1989,7 @@ mod tests {
                         id: "c1".into(),
                         name: "bash".into(),
                         arguments: "{}".into(),
+                        extra_content: None,
                     },
                     risk: RiskLevel::Low,
                     suggested_scope: None,
@@ -2081,6 +2215,7 @@ mod tests {
                 id: "c".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
+                extra_content: None,
             },
             risk,
             suggested_scope: None,
@@ -2135,6 +2270,7 @@ mod tests {
                 id: id.into(),
                 name: name.into(),
                 arguments: args.into(),
+                extra_content: None,
             },
         }
     }
@@ -3385,6 +3521,273 @@ more",
 
         drop(reader);
         assert!(pipe_closed(writer.as_raw_fd()));
+    }
+
+    /// A core whose session `s1` works in `folder`: `on_send` follows `turn.send`,
+    /// `on_cancel` follows `turn.cancel`. Returns the `turn.send` parameters seen.
+    fn scripted_core(
+        folder: Option<String>,
+        on_send: Vec<Event>,
+        on_cancel: Vec<Event>,
+    ) -> (
+        crate::client::DuplexTransport,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_end, server_end) = crate::client::DuplexTransport::pair();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(r).lines();
+            let mut seq = 0;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].clone();
+                let session = serde_json::json!({"sessionId": "s1", "projectFolder": folder});
+                let (answer, events) = match req["method"].as_str().unwrap_or("") {
+                    "initialize" => (
+                        serde_json::json!({"protocolVersion":1,"coreVersion":"mock","tools":[]}),
+                        vec![],
+                    ),
+                    "session.create" => (session, vec![]),
+                    "session.resume" => (
+                        serde_json::json!({"sessionId":"s1","messageCount":1,"session":session}),
+                        vec![],
+                    ),
+                    "session.list" => (serde_json::json!({"sessions": [session]}), vec![]),
+                    "turn.send" => {
+                        seen.lock().unwrap().push(req["params"].to_string());
+                        (serde_json::json!({"turnId": "t1"}), on_send.clone())
+                    }
+                    "turn.cancel" => (serde_json::json!({}), on_cancel.clone()),
+                    _ => (serde_json::json!({}), vec![]),
+                };
+                let reply = serde_json::json!({"jsonrpc":"2.0","id":id,"result":answer});
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+                for event in events {
+                    seq += 1;
+                    let env = pipishrimp_protocol::EventEnvelope {
+                        session_id: "s1".into(),
+                        turn_id: Some("t1".into()),
+                        seq,
+                        event,
+                    };
+                    let msg = serde_json::json!({"jsonrpc":"2.0","method":"event","params":env});
+                    w.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
+                }
+            }
+        });
+        (client_end, sent)
+    }
+
+    fn unpriced_usage() -> pipishrimp_protocol::TokenUsage {
+        pipishrimp_protocol::TokenUsage {
+            input_tokens: 42,
+            output_tokens: 7,
+            model: Some("local-model".into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_cancels_the_turn_and_records_what_it_spent() {
+        let (t, _) = scripted_core(
+            None,
+            vec![text("partial")],
+            vec![Event::TurnComplete {
+                token_usage: Some(unpriced_usage()),
+            }],
+        );
+        let (c, ev) = Client::connect(Box::new(t));
+        let interrupt = Interrupt::new();
+        let sig = interrupt.clone();
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::new(tokio::sync::Notify::new());
+        let mut out = NotifyWriter {
+            buf: buf.clone(),
+            needle: "partial",
+            notify: seen.clone(),
+            fired: false,
+        };
+        let opts = RunOptions {
+            json: true,
+            interrupt: Some(interrupt),
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        let task = tokio::spawn(async move {
+            let mut err = Vec::new();
+            run_headless(c, ev, opts, &mut out, &mut err).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), seen.notified())
+            .await
+            .expect("did not see the text");
+        sig.trigger(130, "SIGINT");
+        assert_eq!(task.await.unwrap(), 130);
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["status"], "interrupted");
+        assert_eq!(last["usage"]["inputTokens"], 42);
+        assert_eq!(last["usage"]["outputTokens"], 7);
+    }
+
+    #[tokio::test]
+    async fn an_orchestrated_run_without_a_price_reports_no_cost() {
+        let cost = |orchestrator_usd| Event::CostUpdate {
+            orchestrator_usd,
+            workers_usd: 0.0,
+            saved_estimate_usd: None,
+        };
+        let end = Event::TurnComplete {
+            token_usage: Some(unpriced_usage()),
+        };
+        let unpriced_orchestrator = vec![cost(0.0), end.clone()];
+        let unpriced_worker = vec![
+            started("a1", "w1"),
+            Event::AgentFinished {
+                agent_id: "a1".into(),
+                status: AgentStatus::Done,
+                summary: "ok".into(),
+                usage: Some(unpriced_usage()),
+                cost_usd: None,
+                elapsed_ms: 1,
+            },
+            cost(0.1),
+            end,
+        ];
+        for script in [unpriced_orchestrator, unpriced_worker] {
+            let script = script.into_iter().map(|e| (None, e)).collect();
+            let (code, out, err, _) = orchestrated(script, true).await;
+            assert_eq!(code, EXIT_OK, "{err}");
+            let last: serde_json::Value =
+                serde_json::from_str(out.lines().last().unwrap()).unwrap();
+            assert!(last["costUsd"].is_null(), "{last}");
+        }
+    }
+
+    #[tokio::test]
+    async fn results_delivered_inside_the_turn_start_a_new_answer() {
+        let (t, _) = scripted_core(
+            None,
+            vec![
+                text("spawned"),
+                Event::StatusUpdate {
+                    message: format!(
+                        "1 agent result(s) {}",
+                        pipishrimp_core::runtime::AGENT_RESULTS_DELIVERED
+                    ),
+                },
+                text("synthesis"),
+                Event::TurnComplete { token_usage: None },
+            ],
+            vec![],
+        );
+        let (c, ev) = Client::connect(Box::new(t));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            quiet: true,
+            ..RunOptions::new("go", PermissionMode::AllowAll)
+        };
+        assert_eq!(run_headless(c, ev, opts, &mut out, &mut err).await, EXIT_OK);
+        assert_eq!(String::from_utf8(out).unwrap(), "synthesis\n");
+    }
+
+    #[tokio::test]
+    async fn an_earlier_cut_reply_does_not_mark_a_later_complete_answer() {
+        let status = |m: &str| Event::StatusUpdate { message: m.into() };
+        let cut = || status(pipishrimp_core::REPLY_CUT_STATUS);
+        let blocked = || status(pipishrimp_core::REPLY_BLOCKED_STATUS);
+        let delivered = || {
+            status(&format!(
+                "1 agent result(s) {}",
+                pipishrimp_core::runtime::AGENT_RESULTS_DELIVERED
+            ))
+        };
+        let end = || Event::TurnComplete { token_usage: None };
+        let check = |code: i32, out: &str| {
+            assert_eq!(code, EXIT_OK, "{out}");
+            let last: serde_json::Value =
+                serde_json::from_str(out.lines().last().unwrap()).unwrap();
+            assert_eq!(last["result"], "whole", "{last}");
+            assert!(last.get("cutOff").is_none(), "{last}");
+            assert!(last.get("blocked").is_none(), "{last}");
+        };
+
+        // A continuation turn, delivery inside the turn (the blocked reply had no text), and
+        // the round after a call that came with a cut reply.
+        let continued = vec![
+            started("a1", "w1"),
+            text("half"),
+            cut(),
+            end(),
+            finished("a1", AgentStatus::Done),
+            delivered(),
+            text("whole"),
+            end(),
+        ];
+        let script = continued.into_iter().map(|e| (None, e)).collect();
+        let (code, out, _, _) = orchestrated(script, true).await;
+        check(code, &out);
+        for script in [
+            vec![blocked(), delivered(), text("whole"), end()],
+            vec![
+                call("c1", "read_file", "{}"),
+                cut(),
+                result("c1", "ok", false),
+                text("whole"),
+                end(),
+            ],
+        ] {
+            let (code, out, _, _) = run(script, PermissionMode::AllowAll, vec![], true).await;
+            check(code, &out);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_from_another_folder_uses_that_folders_instructions_and_commands() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        std::fs::create_dir_all(a.join(".pipishrimp/commands")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("AGENTS.md"), "RULES-OF-A").unwrap();
+        std::fs::write(b.join("AGENTS.md"), "RULES-OF-B").unwrap();
+        // One letter from B's command: a typo anywhere but in project A.
+        std::fs::create_dir_all(b.join(".pipishrimp/commands")).unwrap();
+        std::fs::write(b.join(".pipishrimp/commands/shipz.md"), "COMMAND-OF-B").unwrap();
+        std::fs::write(a.join(".pipishrimp/commands/ships.md"), "COMMAND-OF-A").unwrap();
+        let mut context = session::ContextLoader::with_options(
+            pipishrimp_runtime::context_files::DiscoverOptions {
+                cwd: b.clone(),
+                home: None,
+                global_file: None,
+                limits: Default::default(),
+            },
+        );
+        let mut plugins = pipishrimp_plugins::LoadOptions::new("0.0.6", vec![]);
+        plugins.paths = Some(pipishrimp_plugins::Paths {
+            config_dir: t.path().join("cfg"),
+            data_dir: t.path().join("data"),
+        });
+        plugins.workdir = Some(b);
+        context.set_plugin_options(plugins);
+        let (core, sent) = scripted_core(
+            Some(a.to_string_lossy().into_owned()),
+            vec![Event::TurnComplete { token_usage: None }],
+            vec![],
+        );
+        let (c, ev) = Client::connect(Box::new(core));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let opts = RunOptions {
+            context,
+            session: session::SessionPick::Id("s1".into()),
+            ..RunOptions::new("/ships", PermissionMode::AllowAll)
+        };
+        let code = run_headless(c, ev, opts, &mut out, &mut err).await;
+        assert_eq!(code, EXIT_OK, "{}", String::from_utf8_lossy(&err));
+        let sent = sent.lock().unwrap().join("\n");
+        assert!(sent.contains("RULES-OF-A"), "{sent}");
+        assert!(!sent.contains("RULES-OF-B"), "{sent}");
+        assert!(sent.contains("COMMAND-OF-A"), "{sent}");
     }
 }
 

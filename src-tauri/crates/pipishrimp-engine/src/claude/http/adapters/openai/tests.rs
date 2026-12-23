@@ -541,3 +541,109 @@ fn chunk_with_error_and_usage_emits_usage_and_returns_error() {
     assert_eq!(emitted[0].1["input_tokens"], 21);
     assert_eq!(emitted[0].1["output_tokens"], 4);
 }
+
+fn one_call_stream(
+    arguments: &str,
+    finish_reason: &str,
+) -> (OpenAIAdapter, StreamContext, AppResult<Vec<StreamEvent>>) {
+    let adapter = OpenAIAdapter::custom();
+    let mut ctx = StreamContext::new(1, None, None);
+    let call = serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [{
+        "index": 0,
+        "id": "c1",
+        "extra_content": {"google": {"thought_signature": "sig-1"}},
+        "function": {"name": "get_current_workspace", "arguments": arguments}
+    }]}}]});
+    let finish = serde_json::json!({"choices": [{"delta": {}, "finish_reason": finish_reason}]});
+    adapter
+        .parse_stream_chunk(&call.to_string(), &mut ctx)
+        .unwrap();
+    let events = adapter.parse_stream_chunk(&finish.to_string(), &mut ctx);
+    (adapter, ctx, events)
+}
+
+#[test]
+fn blank_arguments_of_a_finished_call_are_the_empty_object() {
+    let (adapter, ctx, events) = one_call_stream("", "tool_calls");
+    events.unwrap();
+    let response = adapter.finalize_stream(ctx, &deepseek_config()).unwrap();
+    assert_eq!(response.tool_calls[0].arguments, "{}");
+    assert_eq!(
+        response.tool_calls[0].extra_content.as_ref().unwrap()["google"]["thought_signature"],
+        "sig-1"
+    );
+}
+
+#[test]
+fn a_call_cut_at_the_output_limit_is_named_as_such() {
+    for arguments in ["", "{\"path\":\"a"] {
+        let (adapter, ctx, events) = one_call_stream(arguments, "length");
+        events.unwrap();
+        let error = adapter
+            .finalize_stream(ctx, &deepseek_config())
+            .expect_err("a cut call must not run");
+        assert!(error.to_string().contains("output_limit_tool_call"));
+        assert!(!error.to_string().contains("malformed_tool_call"));
+    }
+}
+
+/// Stream `deltas`, then finalize as the answer to a request offering `tools`.
+fn finish_with_tools(deltas: &[serde_json::Value], tools: &[&str]) -> AppResult<ChatResponse> {
+    let adapter = OpenAIAdapter::custom();
+    let mut ctx = StreamContext::new(1, None, None);
+    for delta in deltas {
+        let chunk = serde_json::json!({"choices": [{"index": 0, "delta": delta}]});
+        adapter
+            .parse_stream_chunk(&chunk.to_string(), &mut ctx)
+            .unwrap();
+    }
+    ctx.finish_reason = Some("stop".to_string());
+    let tools = tools.iter().map(|t| t.to_string()).collect();
+    OFFERED_TOOLS.sync_scope(tools, || adapter.finalize_stream(ctx, &deepseek_config()))
+}
+
+#[test]
+fn xml_in_an_ordinary_answer_is_not_a_tool_call() {
+    for text in [
+        "Add <parameter name=\"browser\" value=\"chrome\"/> to the suite.",
+        "The model writes `<invoke name=\"read_file\">` as text.",
+        "For example:\n```xml\n<invoke name=\"read_file\">\n```\nThat is all.",
+        "Ant has <invoke name=\"something_else\"> too, and <tool_calls>.",
+    ] {
+        let response =
+            finish_with_tools(&[serde_json::json!({"content": text})], &["read_file"]).expect(text);
+        assert_eq!(response.content, text);
+    }
+    let call =
+        "Reading.\n<invoke name=\"read_file\"><parameter name=\"path\">a</parameter></invoke>";
+    let error = finish_with_tools(&[serde_json::json!({"content": call})], &["read_file"])
+        .expect_err("a text-form call of an offered tool");
+    assert!(error.to_string().contains("malformed_tool_call"));
+}
+
+#[test]
+fn a_think_tag_after_the_answer_began_stays_in_the_answer() {
+    let response = finish_with_tools(
+        &[
+            serde_json::json!({"content": "<think>hm</think>Remove "}),
+            serde_json::json!({"content": "<think>x</think> from it."}),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(response.content, "Remove <think>x</think> from it.");
+}
+
+#[test]
+fn the_reasoning_field_is_read_as_reasoning() {
+    let adapter = OpenAIAdapter::custom();
+    let mut ctx = StreamContext::new(1, None, None);
+    let chunk = serde_json::json!({"choices": [{"index": 0, "delta": {
+        "reasoning_content": "", "reasoning": "thinking", "content": ""
+    }}]});
+    adapter
+        .parse_stream_chunk(&chunk.to_string(), &mut ctx)
+        .unwrap();
+    assert_eq!(ctx.reasoning, "thinking");
+    assert!(ctx.content.is_empty());
+}

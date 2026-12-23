@@ -133,3 +133,38 @@ fn load_falls_back_to_snapshot_and_reads_saved_tables() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn an_older_saved_table_does_not_hide_newer_bundled_prices() {
+    let dir = std::env::temp_dir().join(format!("pipi-pricing-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("model_pricing.json");
+    let bundled = bundled_snapshot();
+    let id = "anthropic/claude-sonnet-5";
+    let mut saved = parse(None);
+    let mut stale = bundled.models[id].clone();
+    stale.input = 99.0;
+    saved.models.insert(id.to_string(), stale);
+    let only_saved = saved.models["deepseek/deepseek-v4-flash"].clone();
+    saved
+        .models
+        .insert("test/only-saved".to_string(), only_saved);
+
+    saved.meta.updated_at = "2000-01-01 00:00:00+0000".to_string();
+    save_pricing_table_to(&path, &saved).unwrap();
+    let table = effective_pricing_table(&path);
+    assert_eq!(table.models[id], bundled.models[id]);
+    assert!(table.models.contains_key("test/only-saved"));
+    assert_eq!(table.meta.updated_at, bundled.meta.updated_at);
+    assert_eq!(table.meta.count, table.models.len());
+
+    // A newer (or undatable) saved table wins, and gains what it lacks.
+    for date in ["2999-01-01 00:00:00+0000", "yesterday"] {
+        saved.meta.updated_at = date.to_string();
+        save_pricing_table_to(&path, &saved).unwrap();
+        let table = effective_pricing_table(&path);
+        assert_eq!(table.models[id].input, 99.0);
+        assert!(table.models.len() >= bundled.models.len());
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

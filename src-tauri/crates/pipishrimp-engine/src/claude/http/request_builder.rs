@@ -153,7 +153,7 @@ pub fn format_messages_for_anthropic(messages: &[Message]) -> Vec<Value> {
 
         if let Some(tool_calls) = &message.tool_calls {
             let mut content = Vec::new();
-            if !message.content.is_empty() {
+            if !message.content.trim().is_empty() {
                 content.push(serde_json::json!({ "type": "text", "text": message.content }));
             }
             for tool_call in tool_calls {
@@ -198,6 +198,11 @@ fn flush_tool_images(formatted: &mut Vec<Value>, pending: &mut Vec<&ImageAttachm
 }
 
 pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
+    format_openai_messages(messages, false)
+}
+
+/// `gemini`: tool calls carry their `extra_content`, which other servers may reject.
+fn format_openai_messages(messages: &[Message], gemini: bool) -> Vec<Value> {
     let mut formatted = Vec::new();
     let mut tool_images: Vec<&ImageAttachment> = Vec::new();
 
@@ -222,10 +227,22 @@ pub fn format_messages_for_openai(messages: &[Message]) -> Vec<Value> {
         flush_tool_images(&mut formatted, &mut tool_images);
 
         if let Some(tool_calls) = &message.tool_calls {
+            let mut calls = tool_calls
+                .iter()
+                .map(format_openai_tool_call)
+                .collect::<Vec<_>>();
+            if gemini {
+                add_thought_signatures(&mut calls, tool_calls);
+            }
+            let content = if message.content.trim().is_empty() {
+                Value::Null
+            } else {
+                Value::String(message.content.clone())
+            };
             let mut assistant = serde_json::json!({
                 "role": "assistant",
-                "content": Value::Null,
-                "tool_calls": tool_calls.iter().map(format_openai_tool_call).collect::<Vec<_>>(),
+                "content": content,
+                "tool_calls": calls,
             });
             if let Some(reasoning) = message
                 .reasoning
@@ -308,6 +325,20 @@ fn format_openai_tool_call(tool_call: &ToolCall) -> Value {
             "arguments": arguments,
         }
     })
+}
+
+/// Gemini 3 refuses a step whose first call comes back without its thought signature. A call
+/// that has none (an older session, another provider's history) gets Google's placeholder.
+fn add_thought_signatures(formatted: &mut [Value], calls: &[ToolCall]) {
+    for (i, (out, call)) in formatted.iter_mut().zip(calls).enumerate() {
+        if let Some(extra) = &call.extra_content {
+            out["extra_content"] = extra.clone();
+        } else if i == 0 {
+            out["extra_content"] = serde_json::json!({
+                "google": { "thought_signature": "skip_thought_signature_validator" }
+            });
+        }
+    }
 }
 
 fn extract_tool_result(message: &Message) -> (Option<String>, Option<String>) {
@@ -559,7 +590,11 @@ pub fn build_openai_body(
     streaming: bool,
 ) -> Value {
     let system_content = build_openai_system_prompt(config, system_prompt, no_tools);
-    let mut openai_messages = format_messages_for_openai(&tool_images_for(config, messages));
+    let gemini = config.provider_id == ProviderId::Gemini
+        || config
+            .base_url
+            .contains("generativelanguage.googleapis.com");
+    let mut openai_messages = format_openai_messages(&tool_images_for(config, messages), gemini);
     openai_messages.insert(
         0,
         serde_json::json!({
@@ -572,9 +607,20 @@ pub fn build_openai_body(
     let mut body = serde_json::json!({
         "model": config.model,
         "messages": openai_messages,
-        "max_tokens": config.capabilities.max_output_tokens.unwrap_or(32_768),
         "stream": streaming,
     });
+
+    let max_tokens = config.capabilities.max_output_tokens.unwrap_or(32_768);
+    if !is_openai_api(config) {
+        // Behind Azure or a proxy the id may carry a prefix (`openai/gpt-4o`).
+        let name = config.model.rsplit('/').next().unwrap_or_default();
+        if !has_small_output_limit(name) {
+            body["max_tokens"] = serde_json::json!(max_tokens);
+        }
+    } else if !has_small_output_limit(&config.model) {
+        // GPT-5 and later and the o-series reject `max_tokens`.
+        body["max_completion_tokens"] = serde_json::json!(max_tokens);
+    }
 
     if streaming {
         body["stream_options"] = serde_json::json!({
@@ -604,16 +650,61 @@ pub fn build_openai_body(
     body
 }
 
+fn is_openai_api(config: &ResolvedProviderConfig) -> bool {
+    config.provider_id == ProviderId::OpenAI || host_of(&config.base_url) == "api.openai.com"
+}
+
+/// The host of a URL, lowercased, without scheme, port or path.
+pub fn host_of(url: &str) -> String {
+    let url = url.to_ascii_lowercase();
+    let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    host.split(':').next().unwrap_or_default().to_string()
+}
+
+/// Older OpenAI models allow less output than our default: they keep their own limit.
+fn has_small_output_limit(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    ["gpt-3", "gpt-4", "chatgpt-4"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
+}
+
 fn should_disable_deepseek_thinking(config: &ResolvedProviderConfig) -> bool {
     if config.provider_id == ProviderId::DeepSeek {
         return true;
     }
     let model = config.model.to_ascii_lowercase();
     let base = config.base_url.to_ascii_lowercase();
-    base.contains("deepseek.com")
-        || model.contains("deepseek")
-        || (config.provider_id == ProviderId::Custom
-            && (model.contains("flash") || model.contains("v4") || model.contains("reasoner")))
+    if base.contains("deepseek.com") || model.contains("deepseek") {
+        return true;
+    }
+    // A DeepSeek proxy may rename its models. Other vendors use the same words.
+    config.provider_id == ProviderId::Custom
+        && (model.contains("flash") || model.contains("v4") || model.contains("reasoner"))
+        && !is_other_vendor(&model, &host_of(&base))
+}
+
+fn is_other_vendor(model: &str, host: &str) -> bool {
+    const MODELS: &[&str] = &[
+        "gemini", "glm", "qwen", "step-", "kimi", "minimax", "gpt", "claude", "grok", "doubao",
+    ];
+    const HOSTS: &[&str] = &[
+        "googleapis.com",
+        "bigmodel.cn",
+        "z.ai",
+        "stepfun.com",
+        "stepfun.ai",
+        "dashscope.aliyuncs.com",
+        "dashscope-intl.aliyuncs.com",
+        "moonshot.cn",
+        "moonshot.ai",
+    ];
+    MODELS.iter().any(|m| model.contains(m))
+        || HOSTS
+            .iter()
+            .any(|h| host == *h || host.ends_with(&format!(".{h}")))
 }
 
 pub fn estimate_request_input_tokens(

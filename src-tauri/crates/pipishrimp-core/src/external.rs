@@ -9,6 +9,7 @@
 //! this process runs in (a child `claude` that inherited another agent's token answered 401), so it
 //! uses its own saved login; nothing here reads or copies a credential.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
@@ -33,8 +34,8 @@ pub struct KnownAgent {
     /// refuses the others rather than guess flags that give a stranger write access.
     pub unattended: Option<&'static [&'static str]>,
     /// Extra arguments that make the tool print one JSON event per line. Only for tools this was
-    /// run and checked with (`--output-format stream-json`); the others are `None`, claude included,
-    /// rather than a flag that was never tried.
+    /// run and checked with (`--output-format stream-json`); the others are `None` rather than a
+    /// flag that was never tried. Claude Code refuses stream-json with `-p` without `--verbose`.
     pub stream_args: Option<&'static [&'static str]>,
     /// The flag that picks the model for one run (`--model`), for the tools that have one and
     /// were checked to accept the names their own model list prints.
@@ -49,7 +50,7 @@ pub const KNOWN: &[KnownAgent] = &[
         acp: None,
         models: None,
         unattended: Some(&["-p", "{prompt}", "--permission-mode", "auto"]),
-        stream_args: None,
+        stream_args: Some(&["--output-format", "stream-json", "--verbose"]),
         model_flag: Some("--model"),
     },
     KnownAgent {
@@ -328,6 +329,8 @@ struct StopFlags {
     timed_out: bool,
     cancelled: bool,
     stalled: bool,
+    /// Stopped because it stayed alive after its final result (`run_watched_until_result`).
+    lingered: bool,
     /// When the direct child was reaped or killed. Pipe reads are bounded from here.
     at: Instant,
 }
@@ -339,6 +342,7 @@ impl StopFlags {
             timed_out: false,
             cancelled: false,
             stalled: false,
+            lingered: false,
             at: Instant::now(),
         }
     }
@@ -349,6 +353,18 @@ impl StopFlags {
             timed_out: !cancelled,
             cancelled,
             stalled: false,
+            lingered: false,
+            at: Instant::now(),
+        }
+    }
+
+    fn lingered() -> Self {
+        Self {
+            exit: None,
+            timed_out: false,
+            cancelled: false,
+            stalled: false,
+            lingered: true,
             at: Instant::now(),
         }
     }
@@ -359,13 +375,14 @@ impl StopFlags {
             timed_out: false,
             cancelled: false,
             stalled: true,
+            lingered: false,
             at: Instant::now(),
         }
     }
 
     /// The child exited on its own. A kill (time limit, cancel, idle) keeps the short copy.
     fn graceful(&self) -> bool {
-        !self.timed_out && !self.cancelled && !self.stalled
+        !self.timed_out && !self.cancelled && !self.stalled && !self.lingered
     }
 
     fn outcome(self, stdout: String, stderr: String) -> Outcome {
@@ -432,6 +449,32 @@ pub fn run_watched(
     cancel: Option<&AtomicBool>,
     on_line: &mut dyn FnMut(&str) -> bool,
 ) -> std::io::Result<Outcome> {
+    watch_child(command, limit, idle, cancel, None, on_line).map(|(outcome, _)| outcome)
+}
+
+/// Like [`run_watched`], for an agent that says when it is done: while the flag `on_line` keeps in
+/// `result` is set, silence is no longer a stall. A child still alive after the grace that goes with
+/// the flag (restarted by every further line) is stopped with its group, and the second value
+/// returned is true. Its outcome has no exit code and neither `stalled` nor `timed_out`.
+pub fn run_watched_until_result(
+    command: Command,
+    limit: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+    result: (&Cell<bool>, Duration),
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> std::io::Result<(Outcome, bool)> {
+    watch_child(command, limit, idle, cancel, Some(result), on_line)
+}
+
+fn watch_child(
+    command: Command,
+    limit: Duration,
+    idle: Option<Duration>,
+    cancel: Option<&AtomicBool>,
+    result: Option<(&Cell<bool>, Duration)>,
+    on_line: &mut dyn FnMut(&str) -> bool,
+) -> std::io::Result<(Outcome, bool)> {
     let mut child = spawn_grouped(command)?;
     #[cfg(unix)]
     let mut group = LiveGroup::new(child.id());
@@ -461,6 +504,8 @@ pub fn run_watched(
             stdout: &mut stdout,
             on_line,
             idle_since: &mut idle_since,
+            result,
+            finished_at: None,
         };
         watch_loop(&mut watch)?
     };
@@ -483,7 +528,11 @@ pub fn run_watched(
     // The live buffer may still sit in the slack past the cap. The outcome is the tail, at the cap.
     trim_stdout(&mut stdout);
     let stderr_deadline = flags.at + PIPE_WAIT;
-    Ok(flags.outcome(stdout, err.take_until(stderr_deadline)))
+    let lingered = flags.lingered;
+    Ok((
+        flags.outcome(stdout, err.take_until(stderr_deadline)),
+        lingered,
+    ))
 }
 
 fn spawn_grouped(mut command: Command) -> std::io::Result<Child> {
@@ -673,6 +722,9 @@ struct Watch<'a> {
     stdout: &'a mut String,
     on_line: &'a mut dyn FnMut(&str) -> bool,
     idle_since: &'a mut Option<Instant>,
+    result: Option<(&'a Cell<bool>, Duration)>,
+    /// The last line seen while the final result stands.
+    finished_at: Option<Instant>,
 }
 
 impl Watch<'_> {
@@ -683,6 +735,9 @@ impl Watch<'_> {
             hand_over(stdout, &raw, on_line)
         };
         *self.idle_since = since;
+        if let Some((seen, _)) = self.result {
+            self.finished_at = seen.get().then(Instant::now);
+        }
     }
 
     fn drain_queued(&mut self) {
@@ -726,7 +781,12 @@ fn watch_loop(watch: &mut Watch<'_>) -> std::io::Result<StopFlags> {
         if watch.claim_queued() {
             continue;
         }
-        if idle_hit(watch.idle, *watch.idle_since) {
+        if let (Some(at), Some((_, grace))) = (watch.finished_at, watch.result) {
+            if at.elapsed() >= grace {
+                kill_like_limit(watch.child);
+                return Ok(StopFlags::lingered());
+            }
+        } else if idle_hit(watch.idle, *watch.idle_since) {
             if let Some(flags) = reap_or_stop(watch.child, watch.start, watch.limit, watch.cancel)?
             {
                 return Ok(flags);
@@ -1374,6 +1434,21 @@ fn lock_bus(mutex: &Mutex<LineState>) -> std::sync::MutexGuard<'_, LineState> {
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> String {
+    run_limited(git_command(dir, args), Duration::from_secs(60), None)
+        .map(|o| o.output())
+        .unwrap_or_default()
+}
+
+/// Like [`git`], but a failure is an error carrying what git said, on one line.
+fn git_or_why(dir: &Path, args: &[&str]) -> Result<(), String> {
+    match run_limited(git_command(dir, args), Duration::from_secs(60), None) {
+        Ok(o) if o.exit == Some(0) => Ok(()),
+        Ok(o) => Err(tail(o.output().trim(), 300).replace('\n', "; ")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new("git");
     c.current_dir(dir)
         .stdin(Stdio::null())
@@ -1384,9 +1459,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
             "user.email=relay@localhost",
         ])
         .args(args);
-    run_limited(c, Duration::from_secs(60), None)
-        .map(|o| o.output())
-        .unwrap_or_default()
+    c
 }
 
 /// A checkout of the user's last commit on a new branch, in a temporary directory: where an
@@ -1418,8 +1491,21 @@ pub enum Settled {
     UserBranch(String),
     /// It left HEAD on a commit that does not come from where it started: nothing was taken.
     Unrelated,
-    /// Our commit of what it left was refused (a hook, signing): its edits are uncommitted.
-    CommitFailed,
+    /// Our commit of what it left failed: its edits are uncommitted. Holds what git said,
+    /// which may be nothing (see [`commit_failure`]).
+    CommitFailed(String),
+    /// It committed on this branch of its own, which does not build on the work our branch already
+    /// holds: ours is left as it was.
+    LeftAside(String),
+}
+
+/// Why a [`Settled::CommitFailed`] happened, for a message.
+pub fn commit_failure(why: &str) -> String {
+    if why.is_empty() {
+        "a hook or setting refused the commit".to_string()
+    } else {
+        format!("git said: {why}")
+    }
 }
 
 impl Worktree {
@@ -1512,16 +1598,32 @@ impl Worktree {
         })
     }
 
+    /// Where in this worktree a command started from `dir` belongs: the same subdirectory of the
+    /// repository. Also returns that subdirectory ("" at the top) and whether it is missing here
+    /// (not committed yet), in which case the directory is the top of the worktree.
+    pub fn work_dir_for(&self, dir: &Path) -> (PathBuf, String, bool) {
+        let prefix = git(dir, &["rev-parse", "--show-prefix"]).trim().to_string();
+        if !prefix.is_empty() && self.path.join(&prefix).is_dir() {
+            (self.path.join(&prefix), prefix, false)
+        } else {
+            let missing = !prefix.is_empty();
+            (self.path.clone(), prefix, missing)
+        }
+    }
+
     /// Commit whatever the agent left where it is, so each stage's changes are one commit. Hooks
     /// and signing are the user's settings for their own commits, not for this bookkeeping one.
-    pub fn checkpoint(&self, label: &str) {
+    /// `--no-verify` alone still runs `prepare-commit-msg`, hence the hooks path with no hooks.
+    pub fn checkpoint(&self, label: &str) -> Result<(), String> {
         let before = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
-        git(&self.path, &["add", "-A"]);
-        git(
+        git_or_why(&self.path, &["add", "-A"])?;
+        let committed = git_or_why(
             &self.path,
             &[
                 "-c",
                 "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
                 "commit",
                 "--no-verify",
                 "-q",
@@ -1534,26 +1636,78 @@ impl Worktree {
         if !after.is_empty() && after != before {
             self.checkpoints.lock().unwrap().push(after);
         }
+        committed
+    }
+
+    /// Uncommitted entries, without what is only dirty inside a submodule or nested repository:
+    /// no commit here can take that.
+    fn uncommitted(&self) -> String {
+        git(
+            &self.path,
+            &["status", "--porcelain", "--ignore-submodules=dirty"],
+        )
+        .trim()
+        .to_string()
+    }
+
+    /// `git status --porcelain` lines of the worktree (none when git fails).
+    pub fn status_lines(&self) -> Vec<String> {
+        git_checked(&self.path, &["status", "--porcelain"])
+            .map(|o| o.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// Submodules and nested repositories with edits of their own, after a [`Worktree::settle`].
+    pub fn nested_changes(&self) -> Vec<String> {
+        self.status_lines()
+            .iter()
+            .filter_map(|l| l.get(3..).map(str::to_string))
+            .collect()
+    }
+
+    /// Undo what a command changed since the last commit. Ignored files (build output, links),
+    /// submodules and nested repositories are left alone.
+    pub fn restore(&self) {
+        git(
+            &self.path,
+            &["reset", "-q", "--hard", "--no-recurse-submodules"],
+        );
+        git(&self.path, &["clean", "-fdq"]);
+    }
+
+    /// Bring a branch that is behind ours up to it, unless some worktree has it checked out.
+    pub fn fast_forward(&self, name: &str) {
+        if self.is_ancestor(name, &self.branch) {
+            git(&self.path, &["branch", "-f", name, &self.branch]);
+        }
     }
 
     /// After the agent stopped: commit what it left and make our branch hold its work, whatever it
-    /// did with branches. `before` = the branch names before it started.
-    pub fn settle(&self, before: &[String], label: &str) -> Settled {
+    /// did with branches. `before` = the branch names before it started; `earlier` = those of them
+    /// that earlier agents of this run made, each with its tip before this one started; `tip` = our
+    /// branch's commit before it started.
+    pub fn settle(
+        &self,
+        before: &[String],
+        earlier: &[(String, String)],
+        tip: &str,
+        label: &str,
+    ) -> Settled {
         let mut at = git(&self.path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .trim()
             .to_string();
-        if !at.is_empty() && at != "HEAD" && at != self.branch && before.contains(&at) {
+        if !at.is_empty()
+            && at != "HEAD"
+            && at != self.branch
+            && before.contains(&at)
+            && !earlier.iter().any(|(name, _)| *name == at)
+        {
             // the user's own branch: never commit on it or report its history as the agent's
             return Settled::UserBranch(at);
         }
         // Detached on a commit our branch already holds (it went back to look at older code) and
         // nothing changed there: back to our branch, which keeps its work.
-        if at == "HEAD"
-            && self.is_ancestor("HEAD", &self.branch)
-            && git(&self.path, &["status", "--porcelain"])
-                .trim()
-                .is_empty()
-        {
+        if at == "HEAD" && self.is_ancestor("HEAD", &self.branch) && self.uncommitted().is_empty() {
             git(&self.path, &["checkout", "-q", &self.branch]);
             at = self.branch.clone();
         }
@@ -1562,12 +1716,9 @@ impl Worktree {
         if at != self.branch && !self.only_new_commits("HEAD") {
             return Settled::Unrelated;
         }
-        self.checkpoint(label);
-        if !git(&self.path, &["status", "--porcelain"])
-            .trim()
-            .is_empty()
-        {
-            return Settled::CommitFailed;
+        let committed = self.checkpoint(label);
+        if !self.uncommitted().is_empty() {
+            return Settled::CommitFailed(committed.err().unwrap_or_default());
         }
         if at != self.branch {
             let sha = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
@@ -1578,14 +1729,30 @@ impl Worktree {
                 at
             });
         }
-        if self.changed_files().is_empty() {
-            if let Some(b) = self.branch_it_made(before) {
+        // This agent left our branch's files as it found them (earlier agents may have changed
+        // them), or our branch holds no change at all: its work may be on a branch of its own.
+        let untouched = self.same_files(tip, "HEAD");
+        let empty = self.changed_files().is_empty();
+        if untouched || empty {
+            if let Some(b) = self.branch_it_made(before, earlier, tip) {
+                if !empty && !self.is_ancestor(tip, &b) {
+                    return Settled::LeftAside(b);
+                }
+                if untouched {
+                    // Or the empty checkpoint would be kept as if it were work left behind.
+                    git(&self.path, &["reset", "-q", "--soft", tip]);
+                }
                 let sha = git(&self.path, &["rev-parse", &b]).trim().to_string();
                 self.move_branch_to(&sha);
                 return Settled::Adopted(b);
             }
         }
         Settled::Ours
+    }
+
+    /// Both commits hold the same files (`false` when git cannot say).
+    fn same_files(&self, a: &str, b: &str) -> bool {
+        git_checked(&self.path, &["diff", "--name-only", a, b]).is_some_and(|o| o.trim().is_empty())
     }
 
     /// Point our branch at `sha` (and check it out), first keeping its old tip when that holds
@@ -1762,14 +1929,26 @@ impl Worktree {
     }
 
     /// A branch this agent made in this worktree and committed on before switching back to ours:
-    /// new since `before`, checked out here (this worktree's own HEAD log says so, which rules
+    /// new since `before` (or an earlier agent's that moved since), checked out here (this worktree's own HEAD log says so, which rules
     /// out branches other workers or the user made meanwhile), descending from where it started
-    /// and holding changes. The newest if several.
-    fn branch_it_made(&self, before: &[String]) -> Option<String> {
+    /// and holding changes that `tip` (our branch before this agent) does not. One that builds on
+    /// `tip` comes first, then the newest.
+    fn branch_it_made(
+        &self,
+        before: &[String],
+        earlier: &[(String, String)],
+        tip: &str,
+    ) -> Option<String> {
         let visited = git(&self.path, &["reflog", "show", "--format=%gs", "HEAD"]);
         self.branch_names()
             .into_iter()
-            .filter(|b| *b != self.branch && !before.contains(b))
+            .filter(|b| *b != self.branch)
+            // An earlier agent's branch that stayed put is not this one's work: taking it would
+            // undo a revert made on our branch.
+            .filter(|b| match earlier.iter().find(|(name, _)| name == b) {
+                Some((_, tip)) => git(&self.path, &["rev-parse", b]).trim() != tip,
+                None => !before.contains(b),
+            })
             .filter(|b| {
                 visited
                     .lines()
@@ -1783,11 +1962,14 @@ impl Worktree {
                     .trim()
                     .is_empty()
             })
+            // Nothing new when it is behind `tip`, or holds the same files.
+            .filter(|b| !self.is_ancestor(b, tip) && !self.same_files(tip, b))
             .max_by_key(|b| {
-                git(&self.path, &["log", "-1", "--format=%ct", b])
+                let time = git(&self.path, &["log", "-1", "--format=%ct", b])
                     .trim()
                     .parse::<u64>()
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+                (self.is_ancestor(tip, b), time)
             })
     }
 
@@ -1958,6 +2140,34 @@ pub fn list_models(found: &Found, limit: Duration) -> Vec<String> {
     }
 }
 
+/// `git diff --stat` cut to a few file lines, so that a large change does not push the agent's
+/// report out of a summary that keeps only its start. git's closing total is always kept.
+pub fn capped_stat(stat: &str) -> String {
+    const MAX_FILES: usize = 15;
+    const MAX_CHARS: usize = 1000;
+    let mut files: Vec<&str> = stat.trim().lines().collect();
+    let Some(total) = files.pop() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut shown = 0;
+    let mut chars = 0;
+    for line in files.iter().take(MAX_FILES) {
+        chars += line.chars().count() + 1;
+        if chars > MAX_CHARS {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        shown += 1;
+    }
+    if shown < files.len() {
+        out.push_str(&format!("... and {} more files\n", files.len() - shown));
+    }
+    out.push_str(total);
+    out
+}
+
 /// Run `task` with an external agent in a fresh worktree of the git repository at `work_dir`.
 /// Blocking; call it from a blocking thread. The user's checkout is never touched: the changes
 /// are left on a branch (or nothing is left when the agent changed no file).
@@ -1984,9 +2194,19 @@ pub fn run_task(
         Err(e) => return fail(e),
     };
     let branches_before = wt.branch_names();
+    let (dir, prefix, missing_prefix) = wt.work_dir_for(work_dir);
+    let noted;
+    let task = if missing_prefix {
+        noted = format!(
+            "{task}\n\nNote: the folder {prefix} is not in the last commit, so you are at the top of the repository instead. Paths above may be relative to {prefix}."
+        );
+        noted.as_str()
+    } else {
+        task
+    };
     let mut command = clean_command(&found.path);
     command
-        .current_dir(&wt.path)
+        .current_dir(&dir)
         .args(unattended_argv_with_model(found.agent, task, model));
     let outcome = match run_limited(command, limit, Some(cancel)) {
         Ok(o) => o,
@@ -1996,10 +2216,14 @@ pub fn run_task(
         }
     };
     let name = found.agent.binary;
-    let settled = wt.settle(&branches_before, &format!("{name} worker"));
+    let settled = wt.settle(&branches_before, &[], &wt.base, &format!("{name} worker"));
     let files = match settled {
-        Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed => Vec::new(),
+        Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed(_) => Vec::new(),
         _ => wt.changed_files(),
+    };
+    let nested = match settled {
+        Settled::UserBranch(_) | Settled::Unrelated | Settled::CommitFailed(_) => Vec::new(),
+        _ => wt.nested_changes(),
     };
     // The handoff keeps two things apart: what the tool said about its work (it may be wrong,
     // e.g. about what is committed) and what pipishrimp checked itself afterwards.
@@ -2049,11 +2273,19 @@ pub fn run_task(
                 "it left its worktree on a commit that does not come from where it started, so pipishrimp took nothing from it.".to_string(),
             ));
         }
-        Settled::CommitFailed => {
+        Settled::CommitFailed(why) => {
             broken = true;
-            summary.push_str(&kept_as_is(
-                "pipishrimp could not commit what it left (a hook or setting refused the commit), so its edits are uncommitted.".to_string(),
-            ));
+            summary.push_str(&kept_as_is(format!(
+                "pipishrimp could not commit what it left ({}), so its edits are uncommitted.",
+                commit_failure(why)
+            )));
+        }
+        _ if files.is_empty() && !nested.is_empty() => {
+            summary.push_str(&kept_as_is(format!(
+                "it changed no files on its branch, but the edits inside {} (a submodule or nested repository) are not on it.",
+                nested.join(", ")
+            )));
+            summary.push_str(&kept_note(&wt.keep_stray_commits().0));
         }
         _ if files.is_empty() => {
             let (kept, all) = wt.keep_stray_commits();
@@ -2085,15 +2317,21 @@ pub fn run_task(
                 _ => String::new(),
             };
             summary.push_str(&format!(
-                "it changed {} file(s). They are committed on branch {}{moved} (worktree {}), not in your checkout.\n{}\nReview: git diff {}..{}\nKeep:   git merge {}",
+                "it changed {} file(s). They are committed on branch {}{moved} (worktree {}), not in your checkout.\nReview: git diff {}..{}\nKeep:   git merge {}\n{}",
                 files.len(),
                 wt.branch,
                 wt.path.display(),
-                wt.diff_stat().trim(),
                 wt.base,
                 wt.branch,
                 wt.branch,
+                capped_stat(&wt.diff_stat()),
             ));
+            if !nested.is_empty() {
+                summary.push_str(&format!(
+                    "\nEdits inside {} (a submodule or nested repository) are not on that branch: they are only in the worktree.",
+                    nested.join(", ")
+                ));
+            }
             let (kept, all) = wt.keep_stray_commits();
             summary.push_str(&kept_note(&kept));
             if !all {
@@ -2103,6 +2341,11 @@ pub fn run_task(
                 ));
             }
         }
+    }
+    if missing_prefix {
+        summary.push_str(&format!(
+            "\nNote: {prefix} is not in your last commit, so it ran at the top of the repository instead."
+        ));
     }
     if wt.user_uncommitted > 0 {
         summary.push_str(&format!(
@@ -2125,7 +2368,8 @@ pub fn run_task(
         );
     }
     // Exit 0 with nothing said and nothing changed is not success: it did no work.
-    let silent = outcome.exit == Some(0) && said.is_empty() && files.is_empty();
+    let silent =
+        outcome.exit == Some(0) && said.is_empty() && files.is_empty() && nested.is_empty();
     if silent && limit.is_none() {
         summary = format!(
             "{name} ended without saying anything and changed no file, so it did no work. That usually means it could not run the task (for example its account is out of usage or not logged in); run `{name}` yourself to see why.\n\n{summary}"
@@ -2310,6 +2554,26 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_large_change_leaves_room_for_the_report_and_the_commands() {
+        let r = run_fake(
+            "i=0; while [ $i -lt 60 ]; do echo y > a_rather_long_file_name_for_the_diff_stat_$i.txt; i=$((i+1)); done; echo 'OPEN: the parser is untested'",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        // the orchestrator keeps the first 2800 characters
+        let kept: String = r.summary.chars().take(2800).collect();
+        for part in [
+            "Review: git diff",
+            "Keep:   git merge",
+            "more files",
+            "60 files changed",
+            "OPEN: the parser is untested",
+        ] {
+            assert!(kept.contains(part), "{part}: {}", r.summary);
+        }
+    }
+
     #[test]
     fn the_model_flag_is_added_only_when_a_model_was_chosen() {
         let agy = known("agy").unwrap();
@@ -2358,6 +2622,57 @@ mod tests {
             &stop,
         );
         (r, repo)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_started_in_a_subfolder_works_in_it() {
+        let repo = tempfile::tempdir().unwrap();
+        let api = repo.path().join("packages/api");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(api.join("index.ts"), "x\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        let draft = repo.path().join("packages/new");
+        std::fs::create_dir_all(&draft).unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let path = bin.path().join("agy");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, "#!/bin/sh\necho \"$*\"; echo y > index.ts\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = Found {
+            agent: known("agy").unwrap(),
+            path,
+            version: None,
+        };
+        let run = |dir: &Path| {
+            let stop = AtomicBool::new(false);
+            run_task(&found, "do it", None, dir, Duration::from_secs(20), &stop)
+        };
+        let r = run(&api);
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(
+            r.summary.contains("packages/api/index.ts") && r.summary.contains("1 file(s)"),
+            "{}",
+            r.summary
+        );
+        // a folder that is not committed yet: at the top, and both sides are told
+        let r = run(&draft);
+        assert!(
+            r.summary.contains("so it ran at the top of the repository"),
+            "{}",
+            r.summary
+        );
+        assert!(
+            r.summary.contains("you are at the top of the repository"),
+            "{}",
+            r.summary
+        );
     }
 
     #[cfg(unix)]
@@ -2726,9 +3041,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let (r, _repo) = run_fake_in(
             |p| {
-                let hook = p.join(".git/hooks/pre-commit");
-                std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+                // `--no-verify` skips the first, not the second.
+                for name in ["pre-commit", "prepare-commit-msg"] {
+                    let hook = p.join(".git/hooks").join(name);
+                    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+                    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
                 git(p, &["config", "commit.gpgsign", "true"]);
                 git(p, &["config", "gpg.program", "false"]);
             },
@@ -2799,9 +3118,11 @@ mod tests {
         assert_eq!(grok.stream_args, stream);
         assert_eq!(known("agy").unwrap().stream_args, stream);
         assert_eq!(known("cursor-agent").unwrap().stream_args, stream);
-        // claude's unattended flags were checked; its stream flags were not.
         assert!(known("claude").unwrap().unattended.is_some());
-        assert!(known("claude").unwrap().stream_args.is_none());
+        assert_eq!(
+            known("claude").unwrap().stream_args,
+            Some(&["--output-format", "stream-json", "--verbose"][..])
+        );
         for bin in ["opencode", "qwen", "copilot"] {
             assert!(known(bin).unwrap().stream_args.is_none(), "{bin}");
         }
@@ -3897,5 +4218,77 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_stays_after_its_result_is_stopped_without_being_called_stalled() {
+        let seen = Cell::new(false);
+        let started = Instant::now();
+        let (outcome, lingered) = run_watched_until_result(
+            sh("echo done; sleep 30"),
+            Duration::from_secs(20),
+            Some(Duration::from_millis(100)),
+            None,
+            (&seen, Duration::from_millis(500)),
+            &mut |line| {
+                seen.set(seen.get() || line == "done");
+                false
+            },
+        )
+        .unwrap();
+        assert!(lingered);
+        assert!(!outcome.stalled && !outcome.timed_out && !outcome.cancelled);
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A base commit with a repository inside the project, on the branch only as a pointer.
+    #[cfg(unix)]
+    fn with_nested_repo(p: &Path) {
+        git(p, &["init", "-q", "sub"]);
+        std::fs::write(p.join("sub/f"), "1\n").unwrap();
+        git(&p.join("sub"), &["add", "-A"]);
+        git(&p.join("sub"), &["commit", "-q", "-m", "inner"]);
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-q", "-m", "add sub"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edits_only_inside_a_nested_repository_keep_the_worktree() {
+        let (r, _repo) = run_fake_in(
+            with_nested_repo,
+            "git clone -q \"$(git rev-parse --git-common-dir)/../sub\" sub && echo only-copy > sub/new && echo edited",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(r.summary.contains("the edits inside sub"), "{}", r.summary);
+        let path = r
+            .summary
+            .split("for you to look at: ")
+            .nth(1)
+            .and_then(|rest| rest.lines().next())
+            .expect("the worktree path");
+        assert!(
+            Path::new(path.trim()).join("sub/new").is_file(),
+            "{}",
+            r.summary
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_repository_without_a_commit_shows_what_git_said() {
+        let (r, _repo) = run_fake_in(
+            |_| {},
+            "git init -q sub && echo x > sub/f && echo y > a.txt && echo edited",
+        );
+        assert_eq!(r.status, TaskStatus::Failed, "{}", r.summary);
+        assert!(
+            r.summary.contains("does not have a commit"),
+            "{}",
+            r.summary
+        );
+        assert!(!r.summary.contains("a hook or setting"), "{}", r.summary);
     }
 }

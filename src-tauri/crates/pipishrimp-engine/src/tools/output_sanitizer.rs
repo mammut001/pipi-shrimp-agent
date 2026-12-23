@@ -49,7 +49,10 @@ static URL_CREDENTIAL_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\bhttps?://[^/\s:@]+:[^/\s@]+@").expect("valid url credential regex")
 });
 static URL_TOKEN_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"([?&](token|key|api_key|access_token)=)([^&#\s]+)").expect("valid url token regex")
+    // An opening quote belongs to the prefix, so a quoted value is still redacted; the value ends
+    // at a quote or backtick, so the code after it stays.
+    Regex::new(r#"([?&](?:token|key|api_key|access_token)=(["'`])?)([^&#\s"'`]+)"#)
+        .expect("valid url token regex")
 });
 static WINDOWS_HOME_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[A-Z]:\\Users\\[^\\/\s]+").expect("valid windows home regex"));
@@ -90,7 +93,8 @@ pub fn sanitize_execute_code_output(
 }
 
 /// The value after `authorization =` / `x-api-key:` is code or a placeholder, not a credential:
-/// a call, a variable reference, or nothing but a scheme word. Anything else is redacted.
+/// a call, a variable reference, a comparison, a type annotation, or nothing but a scheme word.
+/// Every form must be the whole value; anything else is redacted.
 fn header_value_is_code(value: &str) -> bool {
     static CODE_RE: Lazy<Regex> = Lazy::new(|| {
         Regex::new(concat!(
@@ -99,6 +103,19 @@ fn header_value_is_code(value: &str) -> bool {
             r"(?:await\s+)?[a-z_][\w.:]*\((?:(?-i:[a-z_][a-z_.]*)?\);?)?",
             // a member path: req.headers.authorization
             r"|[a-z_]+(?:\.[a-z_]+)+;?",
+            // an index into one: req.headers[
+            r"|[a-z_]+(?:\??\.[a-z_]+)*\[",
+            // a template literal that opens with a variable: `Bearer ${session.token
+            r"|`(?:(?:bearer|basic|token)\s+)?\$\{[a-z_]+(?:\??\.[a-z_]+)*",
+            // the rest of `==` / `===` against a keyword, a small number or a plain name
+            r"|==?\s*(?:(?:null|undefined|none|nil|true|false|[0-9]{1,3}",
+            r"|(?-i:[a-z]{1,24}(?:[A-Z][a-z]+){0,3}|[a-z]+(?:_[a-z]+){1,4}))",
+            r"(?:\s*\))*\s*[;:{]?\s*\{?)?",
+            // a type annotation, maybe with an empty default: str = Header(None)
+            r"|(?-i:(?:Option<|Optional\[)?(?:&?str|[Ss]tring)[>\]]?",
+            r"(?:\s*\|\s*(?:undefined|null|None))*",
+            r"(?:\s*=\s*(?:None|Header\((?:(?:default=)?(?:None|\.\.\.))?\)?))?)",
+            r"(?:\s*\))*(?:\s*->\s*[A-Za-z_]+)?\s*[;:{]?",
             // nothing, a scheme word, a string prefix, or a variable after either
             r"|(?:f|b|none|null|nil|undefined)?",
             r"|(?:(?:bearer|basic|token)\s*)?(?:(?-i:\$\{?[A-Z_][A-Z0-9_]*)|\{(?-i:[a-z_][a-z_.]*)|%s)?",
@@ -107,6 +124,25 @@ fn header_value_is_code(value: &str) -> bool {
         .expect("valid header code regex")
     });
     CODE_RE.is_match(value.trim())
+}
+
+/// The value of `?key=` is a variable or a placeholder in source code, not a credential.
+fn url_value_is_code(value: &str, quoted: bool) -> bool {
+    static REF_RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(concat!(
+            r"^(?:",
+            // ${expr}  $(cmd)  $name  $1
+            r"\$(?:[{(]|(?:[A-Za-z_][A-Za-z0-9_]*|[0-9])[);,]*$)",
+            // {}  {0}  {name}  {{name}}  {quote(k)}
+            r"|\{(?:\{|[0-9]*[}:]|[A-Za-z_][A-Za-z0-9_.]*[}(\[!:])",
+            // <your-key>  %s  %(key)s
+            r"|<[A-Za-z]|%s|%\(",
+            r")"
+        ))
+        .expect("valid url reference regex")
+    });
+    // Right after a quote, these mean the quote closed an empty value: `"?key="+k`.
+    REF_RE.is_match(value) || (quoted && value.starts_with(['+', ')', ',', ';']))
 }
 
 /// `NAME=value` that matched the secret pattern but is a setting about a secret or a reference.
@@ -197,41 +233,15 @@ fn sanitize_text(input: &str) -> String {
         .replace_all(&sanitized, "https://[redacted]@")
         .to_string();
     sanitized = URL_TOKEN_RE
-        .replace_all(&sanitized, "$1[redacted]")
-        .to_string();
-    sanitized = WINDOWS_HOME_RE.replace_all(&sanitized, "~").to_string();
-
-    // AUDIT-FIX [fix-3#11] — Use `dirs::home_dir()` (process-cached) and
-    // only redact the home path when it appears as a path prefix, not as a
-    // substring. The previous `sanitized.replace(&home, "~")` would also
-    // rewrite occurrences inside URLs, JSON keys, code identifiers, etc.
-    if let Some(home) = dirs::home_dir() {
-        let home_str = home.to_string_lossy().into_owned();
-        if !home_str.trim().is_empty() {
-            // Trailing-separator style: `~/...` and exact match, not arbitrary
-            // substring. The regex is built lazily and cached per-thread.
-            thread_local! {
-                static HOME_RE_CACHE: std::cell::RefCell<Option<(String, regex::Regex)>> =
-                    const { std::cell::RefCell::new(None) };
+        .replace_all(&sanitized, |c: &regex::Captures| {
+            if url_value_is_code(&c[3], c.get(2).is_some()) {
+                c[0].to_string()
+            } else {
+                format!("{}[redacted]", &c[1])
             }
-            HOME_RE_CACHE.with(|cell| {
-                let mut cache = cell.borrow_mut();
-                let needs_rebuild = match cache.as_ref() {
-                    None => true,
-                    Some((cached, _)) => cached != &home_str,
-                };
-                if needs_rebuild {
-                    let pattern = format!(r"(?i)\b{}/", regex::escape(&home_str));
-                    if let Ok(re) = regex::Regex::new(&pattern) {
-                        *cache = Some((home_str.clone(), re));
-                    }
-                }
-                if let Some((_, re)) = cache.as_ref() {
-                    sanitized = re.replace_all(&sanitized, "~/").to_string();
-                }
-            });
-        }
-    }
+        })
+        .into_owned();
+    sanitized = WINDOWS_HOME_RE.replace_all(&sanitized, "~").to_string();
 
     sanitized
 }
@@ -286,7 +296,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn redacts_tokens_and_home_paths() {
+    fn redacts_tokens() {
         let result = sanitize_execute_code_output(
             b"Authorization: Bearer sk-test-secret\nPATH=$HOME/project\nOPENAI_API_KEY=sk-abc12345",
             b"",
@@ -316,6 +326,55 @@ mod tests {
             "API_TOKEN=${OTHER_TOKEN}",
         ] {
             assert_eq!(sanitize_text(code), code);
+        }
+    }
+
+    #[test]
+    fn templates_comparisons_types_and_indexing_pass_through() {
+        for code in [
+            "headers: { Authorization: `Bearer ${token}` }",
+            "headers: { authorization: `${auth.token}` }",
+            "  authorization: string;",
+            "  authorization: string | undefined;",
+            "    authorization: String,",
+            "    authorization: Option<String>,",
+            "def me(authorization: str = Header(None)):",
+            "def me(authorization: str = Header(None)) -> dict:",
+            "    authorization: Optional[str] = None,",
+            "fn check(authorization: &str) {",
+            "if (authorization == null) {",
+            "if (authorization === undefined) {",
+            "    if authorization == None:",
+            "if authorization == expected_token {",
+            "const authorization = req.headers['authorization'];",
+            r#"authorization = request.headers["Authorization"]"#,
+        ] {
+            assert_eq!(sanitize_text(code), code);
+        }
+    }
+
+    #[test]
+    fn a_literal_token_in_those_forms_is_still_redacted() {
+        const SECRET: &str = "c3ZjOmh1bnRlcjJodW50ZXIy";
+        for input in [
+            "Authorization: `Bearer S`",
+            "Authorization: `S`",
+            "Authorization: `Bearer S${suffix}`",
+            "Authorization: `Bearer ${a || S}`",
+            "authorization == S",
+            "authorization=== S)",
+            "authorization == null S",
+            "authorization: string S",
+            "authorization: str = S",
+            "authorization: str = Header(S)",
+            "authorization: Option<S>",
+            "authorization = S[",
+            "authorization = req.headers[S",
+        ] {
+            let input = input.replace('S', SECRET);
+            let out = sanitize_text(&input);
+            assert!(!out.contains(SECRET), "{input} -> {out}");
+            assert!(out.contains("[redacted]"), "{input} -> {out}");
         }
     }
 
@@ -419,6 +478,53 @@ mod tests {
             "x-api-key: <your-key>",
         ] {
             assert_eq!(sanitize_text(code), code);
+        }
+    }
+
+    #[test]
+    fn unix_paths_are_left_as_printed() {
+        let home = dirs::home_dir().expect("home dir");
+        let home = home.display();
+        for text in [
+            format!("{home}/project/a.rs"),
+            format!("cc -I{home}/include"),
+            format!("packages{home}/a.ts /mnt/backup{home}/x https://h.io{home}/x"),
+        ] {
+            assert_eq!(sanitize_text(&text), text);
+        }
+    }
+
+    #[test]
+    fn code_that_builds_a_url_passes_through() {
+        for code in [
+            "fetch(`/api/x?key=${encodeURIComponent(k)}`).then(r => r)",
+            r#"url = base + "?key=" + k"#,
+            r#"url=base+"?key="+k;"#,
+            "const u = '/a?x=1&token=' + token;",
+            r#"curl "$URL?token=$API_TOKEN""#,
+            r#"curl "$URL?key=$(cat key.txt)""#,
+            r#"f"{base}?api_key={api_key}""#,
+            r#"format!("{base}?access_token={}", t)"#,
+            r#""/a?key=%s" % k"#,
+            r#""/a?key=%(key)s" % d"#,
+            "GET /a?key=<your-key>",
+        ] {
+            assert_eq!(sanitize_text(code), code);
+        }
+    }
+
+    #[test]
+    fn url_tokens_are_still_redacted() {
+        for (input, expected) in [
+            ("/a?key=abc123&n=1", "/a?key=[redacted]&n=1"),
+            (r#""/a?token=abc123""#, r#""/a?token=[redacted]""#),
+            ("?token='abc123'", "?token='[redacted]'"),
+            ("`/a?key=abc123`)", "`/a?key=[redacted]`)"),
+            ("?access_token=ab(cd)ef#x", "?access_token=[redacted]#x"),
+            ("?key=$2b$10$abcdef", "?key=[redacted]"),
+            ("?key={3F2504E0-4F89}", "?key=[redacted]"),
+        ] {
+            assert_eq!(sanitize_text(input), expected);
         }
     }
 
