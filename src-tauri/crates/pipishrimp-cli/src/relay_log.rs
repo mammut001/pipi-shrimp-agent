@@ -403,6 +403,18 @@ impl RunLog {
     /// Call before stage `n` starts. Makes `live.json` and `stage<n>.events.jsonl` in the run's
     /// directory. The returned [`LiveStage`] owns its paths; it does not borrow this log.
     pub fn start_stage(&mut self, n: usize, agent: &str, model: Option<&str>) -> LiveStage {
+        self.start_repair_stage(n, agent, model, None)
+    }
+
+    /// Like [`RunLog::start_stage`], optionally recording a repair round `(round, max)` in
+    /// `live.json` so `relay-status` can display `repair 1/2`.
+    pub fn start_repair_stage(
+        &mut self,
+        n: usize,
+        agent: &str,
+        model: Option<&str>,
+        repair: Option<(usize, usize)>,
+    ) -> LiveStage {
         self.clear_waiting();
         let started = now();
         let mut stage = LiveStage {
@@ -411,6 +423,7 @@ impl RunLog {
             stage: n,
             agent: agent.to_string(),
             model: model.map(str::to_string),
+            repair,
             started,
             last_event: started,
             last_action: None,
@@ -432,6 +445,7 @@ pub struct LiveStage {
     stage: usize,
     agent: String,
     model: Option<String>,
+    repair: Option<(usize, usize)>,
     started: u64,
     last_event: u64,
     last_action: Option<String>,
@@ -478,7 +492,7 @@ impl LiveStage {
     }
 
     fn write_live(&mut self) {
-        let body = json!({
+        let mut body = json!({
             "stage": self.stage,
             "agent": self.agent,
             "model": self.model,
@@ -488,6 +502,10 @@ impl LiveStage {
             "action_since": self.action_since,
             "tool_calls": self.tool_calls,
         });
+        if let (Some((round, max)), Some(obj)) = (self.repair, body.as_object_mut()) {
+            obj.insert("repair".to_string(), json!(round));
+            obj.insert("repair_max".to_string(), json!(max));
+        }
         let Ok(text) = serde_json::to_string_pretty(&body) else {
             return;
         };
@@ -1052,6 +1070,12 @@ pub fn show<W: Write>(
         one_line(r["task"].as_str().unwrap_or(""), 200)
     );
     let _ = writeln!(w, "accept   {}", r["accept"].as_str().unwrap_or(""));
+    if let Some(host) = r["accept_host"].as_str().filter(|s| !s.is_empty()) {
+        let _ = writeln!(w, "check on {}", one_line(host, 200));
+    }
+    if let Some(err) = r["accept_error"].as_str().filter(|s| !s.is_empty()) {
+        let _ = writeln!(w, "error    check could not run: {}", one_line(err, 200));
+    }
     let _ = writeln!(
         w,
         "branch   {}   base {}",
@@ -1084,21 +1108,27 @@ pub fn show<W: Write>(
         }
     }
     for s in r["stages"].as_array().into_iter().flatten() {
+        let repair_note = match (s["repair"].as_u64(), s["repair_max"].as_u64()) {
+            (Some(round), Some(max)) => format!(" (repair {round}/{max})"),
+            _ => String::new(),
+        };
+        let verdict = if s["accepted"].as_bool() == Some(true) {
+            "PASSED".to_string()
+        } else if let Some(why) = s["accept_unavailable"].as_str().filter(|s| !s.is_empty()) {
+            format!("UNAVAILABLE ({})", one_line(why, 120))
+        } else if s["accept_timed_out"].as_bool() == Some(true) {
+            "FAILED (stopped at the time limit; see --accept-timeout)".to_string()
+        } else {
+            "FAILED".to_string()
+        };
         let _ = writeln!(
             w,
-            "stage {}  {:<13} {}, {}s, {} file(s) changed, acceptance: {}{}",
+            "stage {}  {:<13}{repair_note} {}, {}s, {} file(s) changed, acceptance: {verdict}{}",
             s["n"],
             one_line(s["agent"].as_str().unwrap_or("?"), usize::MAX),
             s["how"].as_str().unwrap_or("?"),
             s["secs"],
             s["files"],
-            if s["accepted"].as_bool() == Some(true) {
-                "PASSED"
-            } else if s["accept_timed_out"].as_bool() == Some(true) {
-                "FAILED (stopped at the time limit; see --accept-timeout)"
-            } else {
-                "FAILED"
-            },
             s["usage_limit"]
                 .as_str()
                 .map(|l| {
@@ -2372,5 +2402,67 @@ mod tests {
         assert!(wait_path.is_file());
         log.finish(false);
         assert!(!wait_path.exists());
+    }
+
+    #[test]
+    fn show_prints_accept_host_accept_error_and_repair_round() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(
+            root.path(),
+            "relay/9-9-1",
+            json!({
+                "task": "remote repair",
+                "chain": ["agy"],
+                "accept": "cargo test",
+                "accept_host": "build:/srv/repo",
+                "branch": "relay/9-9-1",
+                "base": "abc",
+                "worktree": "/w",
+            }),
+        )
+        .unwrap();
+        let live = log.start_repair_stage(2, "agy", None, Some((1, 2)));
+        let v = read_json(&log.dir().join("live.json"));
+        assert_eq!(v["repair"], 1);
+        assert_eq!(v["repair_max"], 2);
+        drop(live);
+        log.stage(
+            2,
+            "fixed",
+            "",
+            "ok",
+            json!({
+                "agent": "agy",
+                "how": "finished",
+                "secs": 3,
+                "files": 1,
+                "accepted": false,
+                "accept_unavailable": "ssh exited 255",
+                "repair": 1,
+                "repair_max": 2,
+            }),
+        );
+        log.set("accept_error", json!("ssh exited 255"));
+        log.finish(false);
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("last"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("check on build:/srv/repo"), "{text}");
+        assert!(
+            text.contains("error    check could not run: ssh exited 255"),
+            "{text}"
+        );
+        assert!(text.contains("(repair 1/2)"), "{text}");
+        assert!(text.contains("UNAVAILABLE (ssh exited 255)"), "{text}");
     }
 }

@@ -265,6 +265,10 @@ fn view(root: &Path, run: &Value) -> View {
             None,
         ),
     };
+    let mut repair = match &live {
+        Some(live) => live["repair"].as_u64().zip(live["repair_max"].as_u64()),
+        None => last_stage.and_then(|s| s["repair"].as_u64().zip(s["repair_max"].as_u64())),
+    };
     // The agent has stopped: `live.json` is gone, but `stageN.events.jsonl` is already there
     // and the stage is not in `run.json` yet. That window is the commit and the acceptance
     // command, which can take minutes. Without this, stage 1 looks like "still starting".
@@ -277,6 +281,7 @@ fn view(root: &Path, run: &Value) -> View {
         let (name, chain_model) = chain_slot(run, n);
         agent = name;
         model = chain_model;
+        repair = None;
         quiet = None;
         action = None;
         tools = None;
@@ -333,27 +338,32 @@ fn view(root: &Path, run: &Value) -> View {
         .filter(|_| !past && !is_finished && waiting_note.is_none())
         .and_then(|_| file_mtime(&dir.join("checking.json")))
         .map(|t| clock.saturating_sub(t));
+    let mut json = json!({
+        "id": run["id"].as_str().unwrap_or(""),
+        "state": state,
+        "task": run["task"].as_str().unwrap_or(""),
+        "repo": run["repo"].as_str().unwrap_or(""),
+        "branch": run["branch"].as_str().unwrap_or(""),
+        "worktree": worktree,
+        "stage": stage,
+        "stages": stages,
+        "agent": agent,
+        "model": model,
+        "elapsed_secs": elapsed,
+        "quiet_secs": quiet,
+        "last_action": action,
+        "action_secs": action_secs,
+        "tool_calls": tools,
+        "files_changed": files,
+        "waiting_until": waiting_until,
+        "out_of_usage": run.get("out_of_usage").cloned().unwrap_or(Value::Null),
+    });
+    if let (Some((round, max)), Some(obj)) = (repair, json.as_object_mut()) {
+        obj.insert("repair".to_string(), json!(round));
+        obj.insert("repair_max".to_string(), json!(max));
+    }
     View {
-        json: json!({
-            "id": run["id"].as_str().unwrap_or(""),
-            "state": state,
-            "task": run["task"].as_str().unwrap_or(""),
-            "repo": run["repo"].as_str().unwrap_or(""),
-            "branch": run["branch"].as_str().unwrap_or(""),
-            "worktree": worktree,
-            "stage": stage,
-            "stages": stages,
-            "agent": agent,
-            "model": model,
-            "elapsed_secs": elapsed,
-            "quiet_secs": quiet,
-            "last_action": action,
-            "action_secs": action_secs,
-            "tool_calls": tools,
-            "files_changed": files,
-            "waiting_until": waiting_until,
-            "out_of_usage": run.get("out_of_usage").cloned().unwrap_or(Value::Null),
-        }),
+        json,
         stage_started,
         action_since,
         checking: live.is_none() && waiting_note.is_none() && !is_finished,
@@ -475,7 +485,11 @@ fn stage_and_agent(v: &View) -> String {
     let stage = v.json["stage"].as_u64().unwrap_or(0);
     let stages = v.json["stages"].as_u64().unwrap_or(0);
     let agent = one_line(v.json["agent"].as_str().unwrap_or("?"), usize::MAX);
-    format!("stage {stage}/{stages} {agent}")
+    let repair = match (v.json["repair"].as_u64(), v.json["repair_max"].as_u64()) {
+        (Some(round), Some(max)) => format!("  repair {round}/{max}"),
+        _ => String::new(),
+    };
+    format!("stage {stage}/{stages} {agent}{repair}")
 }
 
 /// One run on one line.
@@ -2027,5 +2041,35 @@ mod tests {
         );
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         assert_eq!(rows[0]["state"], "out of usage");
+    }
+
+    #[test]
+    fn shows_repair_round_when_live_json_carries_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(
+            root.path(),
+            "relay/9-9-2",
+            meta("repairing", "/no/such/worktree"),
+        )
+        .unwrap();
+        let mut stage = log.start_repair_stage(2, "agy", None, Some((1, 2)));
+        stage.line("{}", Some("edit: src/lib.rs"), 3);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("stage 2/2 agy  repair 1/2"), "{text}");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, true),
+            0
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["repair"], 1);
+        assert_eq!(rows[0]["repair_max"], 2);
     }
 }

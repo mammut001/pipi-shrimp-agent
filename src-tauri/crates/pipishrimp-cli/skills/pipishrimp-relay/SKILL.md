@@ -68,7 +68,25 @@ or `Accepted, but check these first:` when the pass needs a look (below).
 - **Models:** `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5,grok:grok-4.7` picks a model per agent.
   relay runs `grok` with `--permission-mode auto --sandbox workspace`. A bare `claude` stage can fail with
   "issue with the selected model": name one. `agy models` lists agy models.
-- **Dependencies:** a worktree is a fresh checkout. `--link node_modules,.venv` links your real untracked copies in.
+- **Dependencies:** a worktree is a fresh checkout. `--link node_modules,.venv` links your real untracked copies in
+  (the local worktree only; it does not affect `--accept-host`).
+- **Remote checks:** `--accept-host <HOST:PATH>` runs `--accept` over ssh (with `BatchMode=yes`,
+  `ConnectTimeout=15`, `ServerAliveInterval=15`, `ServerAliveCountMax=4`) in a reusable detached worktree
+  `<PATH>-relay-check` next to an existing git checkout on `HOST` (`PATH` absolute or relative to the remote home),
+  so ignored build caches survive between checks while tracked/untracked leftovers are cleaned (`git reset --hard`,
+  `git clean -fd`, never `-x`). The checkout at `PATH` itself is never touched, and a non-worktree directory at
+  `<PATH>-relay-check` stops with an error instead of being removed. Before the first agent starts, relay probes
+  the host and runs the `--accept` preflight there. Each check holds a lock (`flock`, or a `mkdir` lock directory
+  with owner pid when `flock` is absent), sends the script over stdin, and kills the remote process group when
+  stdin closes on timeout or Ctrl-C/SIGTERM. An unavailable check (ssh 255, failed push, missing `PATH`, busy lock)
+  is retried once after a short pause, then ends the run with exit code 1 without blaming an agent or using up the
+  chain. A private exit-code marker separates a command exiting 255 from an ssh failure. After the run,
+  `refs/heads/relay-check/<run id>` is deleted (best effort); the worktree stays on the host. Remove it with:
+  `ssh <HOST> 'git -C <PATH> worktree remove <PATH>-relay-check'`.
+- **Self-repair:** `--repair <N>` (default 0, at most 5) gives the same agent up to `N` more stages with the
+  hand-off packet and check output when it ended normally, changed files, and `--accept` failed. Each round gets
+  its own `--stage-timeout`, and logs/status show `repair 1/2`. No repair runs after a timeout, stall, interrupt,
+  usage limit, or no-change round. Works with both local checks and `--accept-host`.
 - **Stopping:** the first Ctrl-C (`SIGINT`) or `SIGTERM` kills the running agent or acceptance command group, keeps
   the worktree and branch, marks the run interrupted, and exits 130 or 143; a second signal quits immediately.
 - **Order:** put the agent with the most free quota first; later agents only run if the earlier ones fail.

@@ -415,6 +415,9 @@ enum Command {
         /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage (in the starting subdirectory, or the worktree root if missing there)
         #[arg(long)]
         accept: String,
+        /// Run --accept over ssh in a reusable worktree `<PATH>-relay-check` next to an existing git checkout on HOST (PATH is absolute or relative to the remote home)
+        #[arg(long, value_name = "HOST:PATH")]
+        accept_host: Option<String>,
         /// Seconds each run of --accept may take before it is stopped
         #[arg(long, value_name = "SECS", default_value_t = 600,
               value_parser = clap::value_parser!(u64).range(1..))]
@@ -422,10 +425,14 @@ enum Command {
         /// Seconds each agent may take
         #[arg(long, default_value_t = 900)]
         stage_timeout: u64,
+        /// Give the same agent up to N more rounds when it ended normally, changed files, and --accept failed (0..=5)
+        #[arg(long, value_name = "N", default_value_t = 0,
+              value_parser = clap::value_parser!(u8).range(0..=5))]
+        repair: u8,
         /// Stop an agent that has printed no event for this long and is not waiting for a command it started; 0 turns it off
         #[arg(long, default_value_t = 600)]
         idle_timeout: u64,
-        /// Untracked paths of your checkout to link into the worktree (e.g. `node_modules,.venv`); the agent sees your real copy
+        /// Untracked paths of your checkout to link into the local worktree only (e.g. `node_modules,.venv`); the agent sees your real copy
         #[arg(long, value_delimiter = ',')]
         link: Vec<String>,
         /// When every agent in the chain runs out of usage and a reset time is known, wait up to this long in total (e.g. `90m`, `6h`, or seconds; at most two waits) and continue
@@ -876,8 +883,10 @@ async fn real_main(cli: Cli) -> i32 {
             prompt,
             chain,
             accept,
+            accept_host,
             accept_timeout,
             stage_timeout,
+            repair,
             idle_timeout,
             link,
             wait_for_limit,
@@ -894,8 +903,10 @@ async fn real_main(cli: Cli) -> i32 {
                 task,
                 chain,
                 accept,
+                accept_host,
                 accept_timeout: std::time::Duration::from_secs(accept_timeout),
                 stage_timeout: std::time::Duration::from_secs(stage_timeout),
+                repair: usize::from(repair),
                 idle_timeout: (idle_timeout != 0)
                     .then_some(std::time::Duration::from_secs(idle_timeout)),
                 result_grace: pipishrimp_cli::relay::RESULT_GRACE,
@@ -1966,6 +1977,45 @@ mod tests {
         let mut bad = base.to_vec();
         bad.extend(["--wait-for-limit", "nonsense"]);
         assert!(Cli::try_parse_from(bad).is_err());
+    }
+
+    #[test]
+    fn relay_accept_host_and_repair_flags_parse() {
+        let base = [
+            "pipishrimp",
+            "relay",
+            "task",
+            "--chain",
+            "agy",
+            "--accept",
+            "true",
+        ];
+        let parsed = Cli::try_parse_from(base).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Relay {
+                accept_host: None,
+                repair: 0,
+                ..
+            })
+        ));
+        let mut with_flags = base.to_vec();
+        with_flags.extend(["--accept-host", "build:/srv/repo", "--repair", "5"]);
+        let parsed = Cli::try_parse_from(with_flags).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Relay {
+                accept_host: Some(ref h),
+                repair: 5,
+                ..
+            }) if h == "build:/srv/repo"
+        ));
+        let mut too_high = base.to_vec();
+        too_high.extend(["--repair", "6"]);
+        assert!(Cli::try_parse_from(too_high).is_err());
+        let mut negative = base.to_vec();
+        negative.extend(["--repair", "-1"]);
+        assert!(Cli::try_parse_from(negative).is_err());
     }
 
     /// A bad `run --json` flag combination is exit 2 and still one result record. Plain `run`

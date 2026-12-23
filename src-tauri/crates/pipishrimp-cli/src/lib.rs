@@ -21,6 +21,7 @@ pub mod plugin_trust;
 pub mod relay;
 pub mod relay_clean;
 pub mod relay_log;
+pub mod relay_remote;
 pub mod relay_status;
 pub mod research;
 pub mod serve_config;

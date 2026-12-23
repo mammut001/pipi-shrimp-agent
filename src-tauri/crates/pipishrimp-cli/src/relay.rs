@@ -8,6 +8,7 @@
 //! is applied to the user's own checkout.
 
 use crate::relay_log::{self, RunLog};
+use crate::relay_remote::{self, AcceptHost, RemoteCheck};
 use pipishrimp_core::agent_stream::{
     format_local_hhmm, next_local_time_unix, parse_line, AgentEvent, StreamState,
 };
@@ -68,9 +69,14 @@ pub struct RelayOptions {
     pub task: String,
     pub chain: Vec<String>,
     pub accept: String,
+    /// Run `accept` over ssh in `<PATH>-relay-check` on this `HOST:PATH` instead of locally.
+    pub accept_host: Option<String>,
     /// Time limit of each run of `accept`, the one before the first agent included.
     pub accept_timeout: Duration,
     pub stage_timeout: Duration,
+    /// Give the same agent up to this many more rounds when it ended normally, changed files, and
+    /// `accept` failed (`0..=5`; `0` disables repair).
+    pub repair: usize,
     /// Stop a streaming agent that has printed no event for this long and is not waiting on a
     /// command it started. `None` turns the limit off.
     pub idle_timeout: Option<Duration>,
@@ -91,12 +97,15 @@ pub const LIMIT_RESET_MARGIN: Duration = Duration::from_secs(60);
 const LIMIT_WAIT_POLL_STEP: Duration = Duration::from_secs(15);
 /// Maximum number of usage-limit waits allowed in a single run.
 const MAX_LIMIT_WAITS: usize = 2;
+/// Maximum allowed value for `--repair`.
+pub const MAX_REPAIR_ROUNDS: usize = 5;
 
 /// Injectable clock and wait parameters so tests do not have to sleep for a full minute.
 struct WaitClock<'a> {
     now_secs: &'a dyn Fn() -> i64,
     margin: Duration,
     poll_step: Duration,
+    remote_retry_pause: Duration,
 }
 
 fn default_now_secs() -> i64 {
@@ -109,6 +118,7 @@ impl Default for WaitClock<'static> {
             now_secs: &default_now_secs,
             margin: LIMIT_RESET_MARGIN,
             poll_step: LIMIT_WAIT_POLL_STEP,
+            remote_retry_pause: relay_remote::DEFAULT_RETRY_PAUSE,
         }
     }
 }
@@ -382,6 +392,7 @@ pub fn handoff_packet(
         claim,
         false,
         false,
+        None,
     )
 }
 
@@ -395,19 +406,24 @@ fn handoff_packet_with_facts(
     claim: Option<&str>,
     out_of_usage: bool,
     accept_passed: bool,
+    repair: Option<(usize, usize)>,
 ) -> String {
     let changed = if changed.trim().is_empty() {
         "(no file was changed)"
     } else {
         changed.trim()
     };
+    let repair_label = match repair {
+        Some((round, max)) => format!(" (repair {round}/{max})"),
+        None => String::new(),
+    };
     let intro = if out_of_usage {
         format!(
-            "This is stage {stage} of a relay. The previous agent ({previous}) ran out of its plan's usage part way through and stopped."
+            "This is stage {stage} of a relay{repair_label}. The previous agent ({previous}) ran out of its plan's usage part way through and stopped."
         )
     } else {
         format!(
-            "This is stage {stage} of a relay. The previous agent ({previous}) worked on it first and stopped."
+            "This is stage {stage} of a relay{repair_label}. The previous agent ({previous}) worked on it first and stopped."
         )
     };
     let accept_section = if accept_passed {
@@ -966,6 +982,47 @@ fn finish_interrupted<W: Write>(
     code
 }
 
+/// Best-effort cleanup guard for `refs/heads/relay-check/<run id>` on the remote host.
+struct RefCleanup<'a> {
+    host: &'a AcceptHost,
+    path_var: &'a OsStr,
+    ref_name: String,
+    active: bool,
+}
+
+impl Drop for RefCleanup<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            relay_remote::cleanup_ref(self.host, self.path_var, &self.ref_name);
+        }
+    }
+}
+
+fn finish_remote_unavailable<W: Write>(
+    w: &mut W,
+    wt: &Worktree,
+    host: &AcceptHost,
+    reason: &str,
+    log: &mut Option<RunLog>,
+) -> i32 {
+    if let Some(log) = log.as_mut() {
+        log.set("accept_error", json!(reason));
+        log.finish(false);
+    }
+    let (base, branch, work) = (&wt.base, &wt.branch, wt.path.display());
+    let _ = writeln!(
+        w,
+        "\nAcceptance check could not run on {}: {reason}\n\
+         This is not treated as the agent's fault and the chain was not used up.\n\
+         Branch and worktree were kept: {branch} ({work})\n\
+         Review:  git diff {base}..{branch}\n\
+         Once the host is usable again, re-run `pipishrimp relay` or check the branch directly.",
+        host.raw
+    );
+    note_log(w, log);
+    1
+}
+
 /// How long an agent that has given its final result may stay alive (and silent) before relay
 /// stops it: long enough to write its session files.
 pub const RESULT_GRACE: Duration = Duration::from_secs(12);
@@ -1042,6 +1099,23 @@ fn run_inner<W: Write>(
         );
         return 2;
     }
+    if opts.repair > MAX_REPAIR_ROUNDS {
+        let _ = writeln!(
+            w,
+            "relay: --repair must be between 0 and {MAX_REPAIR_ROUNDS}"
+        );
+        return 2;
+    }
+    let accept_host = match opts.accept_host.as_deref() {
+        Some(spec) => match AcceptHost::parse(spec) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                let _ = writeln!(w, "relay: --accept-host: {e}");
+                return 2;
+            }
+        },
+        None => None,
+    };
     let found = scan(path_var);
     let chain = match resolve_chain(&opts.chain, &found) {
         Ok(c) => c,
@@ -1053,6 +1127,30 @@ fn run_inner<W: Write>(
     if let Some(code) = stop.exit_code() {
         let _ = writeln!(w, "\nInterrupted.");
         return code;
+    }
+    // Check the remote host once before creating a local worktree or starting any agent.
+    if let Some(host) = &accept_host {
+        match relay_remote::probe_with_retry(
+            host,
+            path_var,
+            opts.accept_timeout,
+            clock.remote_retry_pause,
+            Some(stop.as_cancel()),
+        ) {
+            RemoteCheck::Ran(_) => {}
+            RemoteCheck::Cancelled => {
+                let _ = writeln!(w, "\nInterrupted.");
+                return stop.exit_code().unwrap_or(130);
+            }
+            RemoteCheck::Unavailable(reason) => {
+                let _ = writeln!(
+                    w,
+                    "relay: acceptance host {} is not usable: {reason}",
+                    host.raw
+                );
+                return 1;
+            }
+        }
     }
     let wt = match Worktree::create_with_cancel(&opts.repo, Some(stop.as_cancel())) {
         Ok(wt) => wt,
@@ -1099,7 +1197,24 @@ fn run_inner<W: Write>(
     // Started from a subdirectory (a package of a monorepo): the agent and the acceptance command
     // work in the same subdirectory of the worktree, as they would in the user's checkout.
     let (work_dir, prefix, missing_prefix) = wt.work_dir_for(&opts.repo);
+    let remote_subdir = if work_dir != wt.path {
+        prefix.as_str()
+    } else {
+        ""
+    };
+    let mut ref_cleanup = accept_host.as_ref().map(|host| RefCleanup {
+        host,
+        path_var,
+        ref_name: relay_remote::check_ref_name(&wt.branch),
+        active: false,
+    });
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
+    if let Some(host) = &accept_host {
+        let _ = writeln!(w, "checking on {}", host.raw);
+        if !opts.link.is_empty() {
+            let _ = writeln!(w, "note: --link applies only to the local worktree");
+        }
+    }
     if work_dir != wt.path {
         let _ = writeln!(w, "working in {prefix} (where you started it)");
     } else if missing_prefix {
@@ -1109,25 +1224,25 @@ fn run_inner<W: Write>(
         );
     }
     let mut log = opts.log_root.as_deref().and_then(|root| {
-        RunLog::create(
-            root,
-            &wt.branch,
-            json!({
-                "task": opts.task,
-                "chain": opts.chain,
-                "accept": opts.accept,
-                "repo": opts.repo.display().to_string(),
-                "base": wt.base,
-                "branch": wt.branch,
-                "worktree": wt.path.display().to_string(),
-                // Still there when the directory relay was started from is gone.
-                "git_dir": git(
-                    &wt.repo,
-                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                )
-                .trim(),
-            }),
-        )
+        let mut meta = json!({
+            "task": opts.task,
+            "chain": opts.chain,
+            "accept": opts.accept,
+            "repo": opts.repo.display().to_string(),
+            "base": wt.base,
+            "branch": wt.branch,
+            "worktree": wt.path.display().to_string(),
+            // Still there when the directory relay was started from is gone.
+            "git_dir": git(
+                &wt.repo,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )
+            .trim(),
+        });
+        if let (Some(host), Some(obj)) = (&accept_host, meta.as_object_mut()) {
+            obj.insert("accept_host".to_string(), json!(host.raw));
+        }
+        RunLog::create(root, &wt.branch, meta)
     });
 
     let mut previous: Option<PreviousRun> = None;
@@ -1153,8 +1268,39 @@ fn run_inner<W: Write>(
         return finish_interrupted(w, &wt, &mut log, code);
     }
     {
-        let pre = acceptance_command(&work_dir, &opts.accept);
-        match run_limited(pre, opts.accept_timeout, Some(stop.as_cancel())) {
+        let pre_outcome = if let Some(host) = &accept_host {
+            let ref_name = ref_cleanup
+                .as_mut()
+                .map(|c| {
+                    c.active = true;
+                    c.ref_name.clone()
+                })
+                .unwrap_or_else(|| relay_remote::check_ref_name(&wt.branch));
+            match relay_remote::run_check_with_retry(
+                host,
+                path_var,
+                &wt.repo,
+                &wt.base,
+                &ref_name,
+                remote_subdir,
+                &opts.accept,
+                opts.accept_timeout,
+                clock.remote_retry_pause,
+                Some(stop.as_cancel()),
+            ) {
+                RemoteCheck::Ran(o) => Ok(o),
+                RemoteCheck::Cancelled => {
+                    return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
+                }
+                RemoteCheck::Unavailable(reason) => {
+                    return finish_remote_unavailable(w, &wt, host, &reason, &mut log);
+                }
+            }
+        } else {
+            let pre = acceptance_command(&work_dir, &opts.accept);
+            run_limited(pre, opts.accept_timeout, Some(stop.as_cancel()))
+        };
+        match pre_outcome {
             Ok(o) if o.cancelled => {
                 return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
             }
@@ -1213,6 +1359,8 @@ fn run_inner<W: Write>(
     let mut index = 0usize;
     let mut stage = 0usize;
     let mut retried = false;
+    let mut repairs_done = 0usize;
+    let mut current_repair: Option<(usize, usize)> = None;
     let mut waits_done = 0usize;
     let mut waited_total = Duration::ZERO;
     let mut dirty_from_accept = false;
@@ -1285,6 +1433,8 @@ fn run_inner<W: Write>(
             waits_done += 1;
             exhausted.remove(&wait_agent);
             index = resume_index;
+            repairs_done = 0;
+            current_repair = None;
             continue;
         }
         let (f, model) = &chain[index];
@@ -1334,6 +1484,7 @@ fn run_inner<W: Write>(
                     claim,
                     prev.out_of_usage,
                     prev.accept_passed,
+                    current_repair,
                 );
                 let packet = if accept_timed_out {
                     attach_stopped_note(packet, &opts.task, opts.accept_timeout)
@@ -1385,9 +1536,9 @@ fn run_inner<W: Write>(
         let result_seen = Cell::new(false);
         // `live` must not outlive this block: the stage record below borrows `log` again.
         let watched = {
-            let mut live = log
-                .as_mut()
-                .map(|l| l.start_stage(stage, f.agent.binary, model.as_deref()));
+            let mut live = log.as_mut().map(|l| {
+                l.start_repair_stage(stage, f.agent.binary, model.as_deref(), current_repair)
+            });
             run_watched_until_result(
                 command,
                 opts.stage_timeout,
@@ -1524,79 +1675,56 @@ fn run_inner<W: Write>(
         } else {
             0
         };
-        let (accept_interrupted, accept_outcome) = if stop.is_requested() {
-            (true, None)
+        let (accept_interrupted, accept_outcome, accept_unavailable) = if stop.is_requested() {
+            (true, None, None)
+        } else if let Some(host) = &accept_host {
+            let ref_name = ref_cleanup
+                .as_mut()
+                .map(|c| {
+                    c.active = true;
+                    c.ref_name.clone()
+                })
+                .unwrap_or_else(|| relay_remote::check_ref_name(&wt.branch));
+            let commit = git(
+                &wt.repo,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/heads/{}", wt.branch),
+                ],
+            )
+            .trim()
+            .to_string();
+            if commit.is_empty() {
+                (
+                    false,
+                    None,
+                    Some(format!("could not resolve commit for {}", wt.branch)),
+                )
+            } else {
+                match relay_remote::run_check_with_retry(
+                    host,
+                    path_var,
+                    &wt.repo,
+                    &commit,
+                    &ref_name,
+                    remote_subdir,
+                    &opts.accept,
+                    opts.accept_timeout,
+                    clock.remote_retry_pause,
+                    Some(stop.as_cancel()),
+                ) {
+                    RemoteCheck::Ran(o) => (false, Some(o), None),
+                    RemoteCheck::Cancelled => (true, None, None),
+                    RemoteCheck::Unavailable(reason) => (false, None, Some(reason)),
+                }
+            }
         } else {
             let accept = acceptance_command(&work_dir, &opts.accept);
             let verdict = run_limited(accept, opts.accept_timeout, Some(stop.as_cancel()));
             let cancelled = matches!(&verdict, Ok(o) if o.cancelled) || stop.is_requested();
-            (cancelled, verdict.ok())
+            (cancelled, verdict.ok(), None)
         };
-        if accept_interrupted {
-            let code = stop.exit_code().unwrap_or(130);
-            let ran_accept = accept_outcome.is_some();
-            let how = if ran_accept {
-                format!("{} (acceptance interrupted)", signal_name(code))
-            } else {
-                interrupted_how(code, last_action.as_deref())
-            };
-            let accept_out = accept_outcome.map(|o| o.output()).unwrap_or_default();
-            let label = if ran_accept { "interrupted" } else { "skipped" };
-            let secs = started.elapsed().as_secs();
-            let _ = writeln!(
-                w,
-                "stage {stage}  {:<13} {how}, {secs}s, {files} file(s) changed, acceptance: {label}",
-                f.agent.binary,
-            );
-            if let Some(log) = log.as_mut() {
-                log.stage(
-                    stage,
-                    &outcome.stdout,
-                    &outcome.stderr,
-                    &accept_out,
-                    json!({
-                        "agent": f.agent.binary,
-                        "model": model,
-                        "how": how,
-                        "exit": outcome.exit,
-                        "timed_out": outcome.timed_out,
-                        "stalled": outcome.stalled,
-                        "interrupted": true,
-                        "ended_early": ended_early,
-                        "tool_calls": tool_calls,
-                        "last_action": last_action,
-                        "secs": secs,
-                        "files": files,
-                        "accepted": false,
-                        "accept_timed_out": false,
-                        "usage_limit": json!(null),
-                        "settled": format!("{settled:?}"),
-                        "ignored_new": Vec::<String>::new(),
-                    }),
-                );
-            }
-            return finish_interrupted(w, &wt, &mut log, code);
-        }
-        let accept_changed: Vec<String> = if taken {
-            wt.status_lines()
-                .iter()
-                .filter(|l| !status_before.contains(l))
-                .map(|l| status_path(l).to_string())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let nested: Vec<String> = status_before
-            .iter()
-            .map(|l| status_path(l).to_string())
-            .collect();
-        // Passing on files that are not on the relay branch is not a result the user can keep.
-        let stage_accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
-        accept_timed_out = !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
-        acceptance_output = accept_outcome.map(|o| o.output()).unwrap_or_default();
-        last_taken = taken;
-        last_accept_passed = stage_accepted;
-        dirty_from_accept = !accept_changed.is_empty();
         let idle_secs = match idle {
             Some(d) => d.as_secs(),
             None => started.elapsed().as_secs(),
@@ -1623,6 +1751,113 @@ fn run_inner<W: Write>(
         {
             how = format!("{how} (last: {action})");
         }
+        if let (Some(host), Some(reason)) = (&accept_host, accept_unavailable) {
+            let secs = started.elapsed().as_secs();
+            let repair_note = match current_repair {
+                Some((round, max)) => format!(" (repair {round}/{max})"),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                w,
+                "stage {stage}  {:<13}{repair_note} {how}, {secs}s, {files} file(s) changed, acceptance: UNAVAILABLE ({reason})",
+                f.agent.binary,
+            );
+            if let Some(log) = log.as_mut() {
+                let mut info = json!({
+                    "agent": f.agent.binary,
+                    "model": model,
+                    "how": how,
+                    "exit": outcome.exit,
+                    "timed_out": outcome.timed_out,
+                    "stalled": outcome.stalled,
+                    "ended_early": ended_early,
+                    "tool_calls": tool_calls,
+                    "last_action": last_action,
+                    "secs": secs,
+                    "files": files,
+                    "accepted": false,
+                    "accept_timed_out": false,
+                    "accept_unavailable": reason,
+                    "usage_limit": json!(null),
+                    "settled": format!("{settled:?}"),
+                    "ignored_new": Vec::<String>::new(),
+                });
+                if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
+                    obj.insert("repair".to_string(), json!(round));
+                    obj.insert("repair_max".to_string(), json!(max));
+                }
+                log.stage(stage, &outcome.stdout, &outcome.stderr, "", info);
+            }
+            return finish_remote_unavailable(w, &wt, host, &reason, &mut log);
+        }
+        if accept_interrupted {
+            let code = stop.exit_code().unwrap_or(130);
+            let ran_accept = accept_outcome.is_some();
+            let how = if ran_accept {
+                format!("{} (acceptance interrupted)", signal_name(code))
+            } else {
+                interrupted_how(code, last_action.as_deref())
+            };
+            let accept_out = accept_outcome.map(|o| o.output()).unwrap_or_default();
+            let label = if ran_accept { "interrupted" } else { "skipped" };
+            let secs = started.elapsed().as_secs();
+            let repair_note = match current_repair {
+                Some((round, max)) => format!(" (repair {round}/{max})"),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                w,
+                "stage {stage}  {:<13}{repair_note} {how}, {secs}s, {files} file(s) changed, acceptance: {label}",
+                f.agent.binary,
+            );
+            if let Some(log) = log.as_mut() {
+                let mut info = json!({
+                    "agent": f.agent.binary,
+                    "model": model,
+                    "how": how,
+                    "exit": outcome.exit,
+                    "timed_out": outcome.timed_out,
+                    "stalled": outcome.stalled,
+                    "interrupted": true,
+                    "ended_early": ended_early,
+                    "tool_calls": tool_calls,
+                    "last_action": last_action,
+                    "secs": secs,
+                    "files": files,
+                    "accepted": false,
+                    "accept_timed_out": false,
+                    "usage_limit": json!(null),
+                    "settled": format!("{settled:?}"),
+                    "ignored_new": Vec::<String>::new(),
+                });
+                if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
+                    obj.insert("repair".to_string(), json!(round));
+                    obj.insert("repair_max".to_string(), json!(max));
+                }
+                log.stage(stage, &outcome.stdout, &outcome.stderr, &accept_out, info);
+            }
+            return finish_interrupted(w, &wt, &mut log, code);
+        }
+        let accept_changed: Vec<String> = if taken {
+            wt.status_lines()
+                .iter()
+                .filter(|l| !status_before.contains(l))
+                .map(|l| status_path(l).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let nested: Vec<String> = status_before
+            .iter()
+            .map(|l| status_path(l).to_string())
+            .collect();
+        // Passing on files that are not on the relay branch is not a result the user can keep.
+        let stage_accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
+        accept_timed_out = !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
+        acceptance_output = accept_outcome.map(|o| o.output()).unwrap_or_default();
+        last_taken = taken;
+        last_accept_passed = stage_accepted;
+        dirty_from_accept = !accept_changed.is_empty();
         let secs = started.elapsed().as_secs();
         let exited_nonzero = outcome.exit.is_some_and(|c| c != 0);
         // Trustworthy usage-limit sources only: the stream's own limit event, the text of an
@@ -1711,9 +1946,13 @@ fn run_inner<W: Write>(
         } else {
             String::new()
         };
+        let repair_note = match current_repair {
+            Some((round, max)) => format!(" (repair {round}/{max})"),
+            None => String::new(),
+        };
         let _ = writeln!(
             w,
-            "stage {stage}  {:<13} {how}, {secs}s, {files} file(s) changed, acceptance: {verdict}{limit_note}",
+            "stage {stage}  {:<13}{repair_note} {how}, {secs}s, {files} file(s) changed, acceptance: {verdict}{limit_note}",
             f.agent.binary,
         );
         let name = f.agent.binary;
@@ -1789,31 +2028,36 @@ fn run_inner<W: Write>(
             let _ = writeln!(w, "note: {n}");
         }
         if let Some(log) = log.as_mut() {
+            let mut info = json!({
+                "agent": f.agent.binary,
+                "model": model,
+                "how": how,
+                "exit": outcome.exit,
+                "timed_out": outcome.timed_out,
+                "stalled": outcome.stalled,
+                "ended_early": ended_early,
+                "tool_calls": tool_calls,
+                "last_action": last_action,
+                "secs": secs,
+                "files": files,
+                "accepted": stage_accepted,
+                "accept_timed_out": accept_timed_out,
+                "usage_limit": limit,
+                "out_of_usage": out_of_usage.is_some(),
+                "resets_at": resets_at,
+                "settled": format!("{settled:?}"),
+                "ignored_new": ignored_new,
+            });
+            if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
+                obj.insert("repair".to_string(), json!(round));
+                obj.insert("repair_max".to_string(), json!(max));
+            }
             log.stage(
                 stage,
                 &outcome.stdout,
                 &outcome.stderr,
                 &acceptance_output,
-                json!({
-                    "agent": f.agent.binary,
-                    "model": model,
-                    "how": how,
-                    "exit": outcome.exit,
-                    "timed_out": outcome.timed_out,
-                    "stalled": outcome.stalled,
-                    "ended_early": ended_early,
-                    "tool_calls": tool_calls,
-                    "last_action": last_action,
-                    "secs": secs,
-                    "files": files,
-                    "accepted": stage_accepted,
-                    "accept_timed_out": accept_timed_out,
-                    "usage_limit": limit,
-                    "out_of_usage": out_of_usage.is_some(),
-                    "resets_at": resets_at,
-                    "settled": format!("{settled:?}"),
-                    "ignored_new": ignored_new,
-                }),
+                info,
             );
         }
         if out_of_usage.is_some() {
@@ -1853,6 +2097,33 @@ fn run_inner<W: Write>(
                 )
             });
         }
+        // When an agent finished normally and changed files but the check failed, give the same
+        // agent up to `--repair` more rounds before moving on.
+        let do_repair = opts.repair > 0
+            && repairs_done < opts.repair
+            && !accepted
+            && taken
+            && clean_finish
+            && files > 0
+            && out_of_usage.is_none()
+            && limit.is_none();
+        if do_repair {
+            repairs_done += 1;
+            current_repair = Some((repairs_done, opts.repair));
+            let _ = writeln!(
+                w,
+                "note: {name} ended normally and changed {files} file(s), but acceptance failed; repair {repairs_done}/{}",
+                opts.repair
+            );
+            previous = Some(PreviousRun {
+                name: name.to_string(),
+                outcome,
+                no_claim: false,
+                out_of_usage: false,
+                accept_passed: stage_accepted,
+            });
+            continue;
+        }
         // A stall on the last agent is one silent run, not a result. Ending without a final
         // answer is the same kind of miss. Try that agent once more. A time limit, an ordinary
         // failure, or a usage limit is not worth another run, and one retry is the cap.
@@ -1870,6 +2141,7 @@ fn run_inner<W: Write>(
             };
             let _ = writeln!(w, "note: {name} {why}; trying it once more");
             retried = true;
+            current_repair = None;
             previous = Some(PreviousRun {
                 name: name.to_string(),
                 outcome,
@@ -1892,6 +2164,8 @@ fn run_inner<W: Write>(
             out_of_usage: was_out_of_usage,
             accept_passed: stage_accepted,
         });
+        repairs_done = 0;
+        current_repair = None;
         index += 1;
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
@@ -2172,8 +2446,10 @@ mod tests {
             task: "make state.txt say fixed".into(),
             chain: chain.iter().map(|s| s.to_string()).collect(),
             accept: "grep -q fixed state.txt".into(),
+            accept_host: None,
             accept_timeout: Duration::from_secs(600),
             stage_timeout: timeout,
+            repair: 0,
             idle_timeout: None,
             result_grace: RESULT_GRACE,
             repo: repo.to_path_buf(),
@@ -4937,6 +5213,7 @@ exit 1\n",
             now_secs: &default_now_secs,
             margin: Duration::ZERO,
             poll_step: Duration::from_millis(50),
+            remote_retry_pause: Duration::from_millis(50),
         };
         let mut out = Vec::new();
         let code = run_inner(&mut out, bin.path().as_os_str(), &o, &stop, &clock);
@@ -5035,6 +5312,7 @@ exit 1\n",
             now_secs: &default_now_secs,
             margin: Duration::ZERO,
             poll_step: Duration::from_millis(50),
+            remote_retry_pause: Duration::from_millis(50),
         };
         let mut out = Vec::new();
         let started = Instant::now();
@@ -5098,6 +5376,7 @@ exit 1\n",
             now_secs: &default_now_secs,
             margin: Duration::ZERO,
             poll_step: Duration::from_millis(50),
+            remote_retry_pause: Duration::from_millis(50),
         };
         let mut out = Vec::new();
         let code = run_inner(&mut out, bin.path().as_os_str(), &o, &stop, &clock);
@@ -5142,6 +5421,7 @@ exit 1\n",
             now_secs: &default_now_secs,
             margin: Duration::ZERO,
             poll_step: Duration::from_millis(50),
+            remote_retry_pause: Duration::from_millis(50),
         };
         let mut out = Vec::new();
         let code = run_inner(&mut out, bin.path().as_os_str(), &o, &stop, &clock);
@@ -5251,6 +5531,7 @@ exit 1\n",
             now_secs: &default_now_secs,
             margin: Duration::ZERO,
             poll_step: Duration::from_millis(50),
+            remote_retry_pause: Duration::from_millis(50),
         };
         let mut out = Vec::new();
         let code = run_inner(
@@ -5263,5 +5544,613 @@ exit 1\n",
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text}");
         assert!(text.contains("waiting for claude"), "{text}");
+    }
+
+    fn fast_clock() -> WaitClock<'static> {
+        WaitClock {
+            now_secs: &default_now_secs,
+            margin: Duration::ZERO,
+            poll_step: Duration::from_millis(20),
+            remote_retry_pause: Duration::from_millis(50),
+        }
+    }
+
+    fn fake_ssh(bin: &Path) {
+        script(
+            bin,
+            "ssh",
+            r#"while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) shift 2 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+host="$1"
+shift
+exec sh -c "$*""#,
+        );
+    }
+
+    fn init_remote_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(".gitignore"), "ignored.cache\n").unwrap();
+        std::fs::write(dir.join("state.txt"), "remote-base\n").unwrap();
+        git(dir, &["init", "-q"]);
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "remote base"]);
+    }
+
+    fn check_refs(remote: &Path) -> String {
+        git(remote, &["for-each-ref", "refs/heads/relay-check/"])
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn remote_pass_and_fail_hand_output_over_and_delete_ref() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        fake_ssh(bin.path());
+        script(bin.path(), "agy", "echo wrong > state.txt");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept =
+            "if grep -q fixed state.txt; then exit 0; fi; echo 'remote-missing-fixed'; exit 1"
+                .into();
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("checking on fakehost:"), "{text}");
+        let prompt2 = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        assert!(prompt2.contains("remote-missing-fixed"), "{prompt2}");
+        assert_eq!(check_refs(&remote), "", "relay-check ref should be deleted");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["accept_host"], format!("fakehost:{}", remote.display()));
+        let mut log_out = Vec::new();
+        assert_eq!(
+            crate::relay_log::show(
+                &mut log_out,
+                logs.path(),
+                Path::new(""),
+                Some("last"),
+                false,
+                false
+            ),
+            0
+        );
+        let log_text = String::from_utf8(log_out).unwrap();
+        assert!(log_text.contains("check on fakehost:"), "{log_text}");
+    }
+
+    #[test]
+    fn remote_command_exiting_255_is_a_check_failure_not_ssh_failure() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        fake_ssh(bin.path());
+        script(bin.path(), "agy", "echo almost > state.txt");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/p2.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept =
+            "if grep -q fixed state.txt; then exit 0; fi; echo 'cmd-exit-255'; exit 255".into();
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("acceptance: FAILED"), "{text}");
+        assert!(!text.contains("UNAVAILABLE"), "{text}");
+        let p2 = std::fs::read_to_string(rec.path().join("p2.txt")).unwrap();
+        assert!(p2.contains("cmd-exit-255"), "{p2}");
+        assert_eq!(check_refs(&remote), "");
+    }
+
+    #[test]
+    fn remote_ssh_always_failing_stops_without_using_up_chain() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "ssh",
+            "echo 'ssh connect refused' >&2; exit 255",
+        );
+        script(
+            bin.path(),
+            "agy",
+            &format!("touch {}/agy-ran", rec.path().display()),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!("touch {}/cursor-ran", rec.path().display()),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept_host = Some("fakehost:/tmp/does-not-matter".into());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("ssh exited 255"), "{text}");
+        assert!(text.contains("ssh connect refused"), "{text}");
+        assert!(!rec.path().join("agy-ran").exists());
+        assert!(!rec.path().join("cursor-ran").exists());
+    }
+
+    #[test]
+    fn remote_ssh_failure_after_stage_keeps_branch_and_does_not_advance_chain() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        let fail_flag = rec.path().join("fail-ssh");
+        script(
+            bin.path(),
+            "ssh",
+            &format!(
+                "if [ -f {} ]; then echo 'lost connection' >&2; exit 255; fi\n\
+while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; break ;;\n    *) break ;;\n  esac\ndone\nhost=\"$1\"\nshift\nexec sh -c \"$*\"",
+                fail_flag.display()
+            ),
+        );
+        script(
+            bin.path(),
+            "agy",
+            &format!("echo fixed > state.txt; touch {}", fail_flag.display()),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!("touch {}/cursor-ran", rec.path().display()),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("lost connection"), "{text}");
+        assert!(text.contains("chain was not used up"), "{text}");
+        assert!(text.contains("Branch and worktree were kept"), "{text}");
+        assert!(!rec.path().join("cursor-ran").exists());
+    }
+
+    #[test]
+    fn remote_push_refused_stops_without_using_chain() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        let hook = remote.join(".git/hooks/pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho 'hook refused push' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake_ssh(bin.path());
+        script(
+            bin.path(),
+            "agy",
+            &format!("touch {}/agy-ran", rec.path().display()),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("git push"), "{text}");
+        assert!(text.contains("hook refused push"), "{text}");
+        assert!(!rec.path().join("agy-ran").exists());
+    }
+
+    #[test]
+    fn remote_ignored_files_survive_and_untracked_leftovers_do_not() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        fake_ssh(bin.path());
+        script(bin.path(), "agy", "echo attempt1 > state.txt");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        std::fs::write(r.path().join(".gitignore"), "ignored.cache\n").unwrap();
+        git(r.path(), &["add", ".gitignore"]);
+        git(r.path(), &["commit", "-q", "-m", "add gitignore"]);
+        let check_log = rec.path().join("checks.log");
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept = format!(
+            "if [ -f ignored.cache ]; then echo cache=yes >> '{log}'; else echo cache=no >> '{log}'; echo kept > ignored.cache; fi\n\
+             if [ -f leftover.tmp ]; then echo leftover=yes >> '{log}'; else echo leftover=no >> '{log}'; fi\n\
+             echo dirty > leftover.tmp\n\
+             grep -q fixed state.txt",
+            log = check_log.display()
+        );
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let log = std::fs::read_to_string(&check_log).unwrap();
+        assert_eq!(
+            log,
+            "cache=no\nleftover=no\ncache=yes\nleftover=no\ncache=yes\nleftover=no\n"
+        );
+        assert_eq!(check_refs(&remote), "");
+    }
+
+    #[test]
+    fn remote_checkout_branch_and_dirty_files_are_untouched() {
+        let bin = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        git(&remote, &["checkout", "-q", "-b", "custom-branch"]);
+        std::fs::write(remote.join("state.txt"), "user-dirty\n").unwrap();
+        std::fs::write(remote.join("user-untracked.txt"), "keep-me\n").unwrap();
+        fake_ssh(bin.path());
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(
+            git(&remote, &["branch", "--show-current"]).trim(),
+            "custom-branch"
+        );
+        assert_eq!(
+            std::fs::read_to_string(remote.join("state.txt")).unwrap(),
+            "user-dirty\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(remote.join("user-untracked.txt")).unwrap(),
+            "keep-me\n"
+        );
+        assert_eq!(check_refs(&remote), "");
+    }
+
+    #[test]
+    fn remote_path_and_script_with_spaces_quotes_and_dollar() {
+        let bin = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root
+            .path()
+            .join("dir with spaces")
+            .join("it's $HOME repo");
+        init_remote_repo(&remote);
+        fake_ssh(bin.path());
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept =
+            r#"test "$((2 + 2))" = "4" && printf "it's \"ok\" \$HOME\n" | grep -q 'ok' && grep -q fixed state.txt"#
+                .into();
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(check_refs(&remote), "");
+    }
+
+    #[test]
+    fn remote_refused_host_exits_2() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        for bad in ["-evil:/srv/repo", "bad host:/srv/repo", "no-colon", "host:"] {
+            let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+            o.accept_host = Some(bad.into());
+            let mut out = Vec::new();
+            let code = run_inner(
+                &mut out,
+                bin.path().as_os_str(),
+                &o,
+                &StopFlag::new(),
+                &fast_clock(),
+            );
+            assert_eq!(
+                code,
+                2,
+                "bad host `{bad}`: {}",
+                String::from_utf8(out).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn remote_ordinary_directory_at_worktree_path_is_refused_and_left_alone() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        let imposter = rem_root.path().join("repo-relay-check");
+        std::fs::create_dir_all(&imposter).unwrap();
+        std::fs::write(imposter.join("keep.txt"), "precious\n").unwrap();
+        fake_ssh(bin.path());
+        script(
+            bin.path(),
+            "agy",
+            &format!("touch {}/agy-ran", rec.path().display()),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("repo-relay-check"), "{text}");
+        assert!(text.contains("not a"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(imposter.join("keep.txt")).unwrap(),
+            "precious\n"
+        );
+        assert!(!rec.path().join("agy-ran").exists());
+    }
+
+    #[test]
+    fn remote_timeout_stops_the_remote_process() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        fake_ssh(bin.path());
+        let pidfile = rec.path().join("remote.pid");
+        script(bin.path(), "agy", "echo slow > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = format!(
+            "if grep -q slow state.txt; then echo $$ > '{}'; sleep 30; fi; grep -q fixed state.txt",
+            pidfile.display()
+        );
+        o.accept_timeout = Duration::from_secs(1);
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: signal 0 only checks whether the process still exists.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(
+            !alive,
+            "remote process {pid} should have been stopped on timeout"
+        );
+        assert_eq!(check_refs(&remote), "");
+    }
+
+    #[test]
+    fn repair_succeeds_in_round_1_and_skips_next_agent() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let saw = rec.path().join("saw");
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "if [ ! -f '{saw}' ]; then touch '{saw}'; echo attempt1 > state.txt; exit 0; fi\n\
+                 echo \"$2\" > '{prompt}'\n\
+                 echo fixed > state.txt",
+                saw = saw.display(),
+                prompt = rec.path().join("repair.txt").display(),
+            ),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!("touch {}/cursor-ran", rec.path().display()),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept =
+            "if grep -q fixed state.txt; then exit 0; fi; echo 'missing-fixed'; exit 1".into();
+        o.repair = 2;
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("repair 1/2"), "{text}");
+        assert!(!rec.path().join("cursor-ran").exists());
+        let prompt = std::fs::read_to_string(rec.path().join("repair.txt")).unwrap();
+        assert!(prompt.contains("repair 1/2"), "{prompt}");
+        assert!(prompt.contains("missing-fixed"), "{prompt}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["stages"][1]["repair"], 1);
+        assert_eq!(run["stages"][1]["repair_max"], 2);
+        let mut log_out = Vec::new();
+        assert_eq!(
+            crate::relay_log::show(
+                &mut log_out,
+                logs.path(),
+                Path::new(""),
+                Some("last"),
+                false,
+                false
+            ),
+            0
+        );
+        assert!(String::from_utf8(log_out).unwrap().contains("repair 1/2"));
+    }
+
+    #[test]
+    fn repair_exhausted_hands_over_to_next_agent() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let count = rec.path().join("agy.count");
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "n=$(cat '{count}' 2>/dev/null || echo 0)\n\
+                 n=$((n + 1))\n\
+                 echo \"$n\" > '{count}'\n\
+                 echo \"attempt-$n\" > state.txt",
+                count = count.display()
+            ),
+        );
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.repair = 2;
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "3");
+        assert!(text.contains("repair 1/2"), "{text}");
+        assert!(text.contains("repair 2/2"), "{text}");
+        assert!(
+            text.contains("stage 4") && text.contains("cursor-agent"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn no_repair_after_no_change_round_or_usage_limit() {
+        // No-change round goes straight to the next agent.
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let count = rec.path().join("agy.count");
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "n=$(cat '{count}' 2>/dev/null || echo 0); echo $((n + 1)) > '{count}'",
+                count = count.display()
+            ),
+        );
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.repair = 2;
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "1");
+        assert!(!text.contains("repair 1/2"), "{text}");
+
+        // Usage limit after changing files also goes straight to the next agent.
+        let bin2 = tempfile::tempdir().unwrap();
+        let rec2 = tempfile::tempdir().unwrap();
+        let count2 = rec2.path().join("agy.count");
+        script(
+            bin2.path(),
+            "agy",
+            &format!(
+                "n=$(cat '{count}' 2>/dev/null || echo 0); echo $((n + 1)) > '{count}'; echo partial > state.txt; echo 'Error: you have reached your usage limit' >&2; exit 1",
+                count = count2.display()
+            ),
+        );
+        script(bin2.path(), "cursor-agent", "echo fixed > state.txt");
+        let r2 = repo();
+        let mut o2 = opts(r2.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o2.repair = 2;
+        let mut out2 = Vec::new();
+        let code2 = run(&mut out2, bin2.path().as_os_str(), &o2);
+        let text2 = String::from_utf8(out2).unwrap();
+        assert_eq!(code2, 0, "{text2}");
+        assert_eq!(std::fs::read_to_string(&count2).unwrap().trim(), "1");
+        assert!(!text2.contains("repair 1/2"), "{text2}");
     }
 }

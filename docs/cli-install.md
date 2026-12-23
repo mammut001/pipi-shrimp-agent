@@ -461,8 +461,33 @@ The logs contain your task text and whatever the agents printed, so they stay on
 - `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5,grok:grok-4.7`: a chain entry may name the model for that
   agent (passed to its own `--model`). Needed for `claude` when your global setting names a model only a router
   understands, because the child is started without `ANTHROPIC_*` variables.
-- `--link node_modules,.venv`: links those untracked paths of your checkout into the worktree and keeps them out of the
-  relay branch. The agent works on your real copy of them.
+- `--link node_modules,.venv`: links those untracked paths of your checkout into the local worktree and keeps them
+  out of the relay branch. The agent works on your real copy of them. `--link` applies only to the local worktree,
+  not to a remote `--accept-host` worktree.
+- `--accept-host <HOST:PATH>`: runs `--accept` on `HOST` over system `ssh` (`BatchMode=yes`, `ConnectTimeout=15`,
+  `ServerAliveInterval=15`, `ServerAliveCountMax=4`) and `git`, where `PATH` is an existing git checkout (absolute,
+  or relative to the remote home). A `HOST` starting with `-` or containing whitespace is refused. Each check
+  pushes the commit to `refs/heads/relay-check/<run id>` (force, only that ref) and checks it out detached in one
+  reusable worktree `<PATH>-relay-check` beside `PATH`, created with `git worktree add --detach` when missing.
+  Tracked and untracked leftovers are cleaned (`git reset --hard`, `git clean -fd`, never `-x`), so ignored build
+  caches survive between checks. The checkout at `PATH` itself, its branch and its files are never touched, and an
+  ordinary directory or foreign repo at `<PATH>-relay-check` is refused and left alone. Concurrent relays hold a
+  lock (`flock` in the remote git directory, or a `mkdir` lock directory with owner pid when `flock` is unavailable).
+  Before the first agent starts, relay probes the host and runs the `--accept` preflight there instead of locally.
+  The script and paths travel over stdin (never pasted unquoted), and closing stdin on `--accept-timeout`, Ctrl-C,
+  or SIGTERM tells the remote watchdog to kill the command's process group. A remote infrastructure failure (ssh
+  exit 255, refused push, missing `PATH`, busy lock) is retried once after a short pause, then ends the run with
+  that reason and exit code 1 without handing it to an agent or using up the chain; the branch and worktree are
+  kept. A private marker separates an acceptance command exiting 255 from an ssh 255. `run.json` (`accept_host`)
+  and `relay-log` (`check on ...`) record where the check ran. After the run, `refs/heads/relay-check/<run id>` is
+  deleted (best effort); the reusable worktree stays so build caches remain warm. To remove it:
+  `ssh <HOST> 'git -C <PATH> worktree remove <PATH>-relay-check'`.
+- `--repair <N>`: default `0`, at most `5`. When an agent ended normally, changed at least one file, and `--accept`
+  failed, the same agent receives the hand-off packet with the check's output again as a new stage (up to `N`
+  times) before moving to the next agent in `--chain`. `--stage-timeout` applies to each round. `relay`,
+  `relay-log`, and `relay-status` display `repair 1/2` (`repair` / `repair_max` in `run.json` and `live.json`).
+  No repair round runs after a timeout, stall, interrupt, usage limit, or a round that changed nothing. Works with
+  local checks and `--accept-host`.
 - `--wait-for-limit <DURATION>`: off by default (`90m`, `6h`, or seconds). When the chain has nobody left because of
   usage limits and a reset time is known (from the stream event's `resetsAt`, or from the message like `resets 9pm`,
   `resets at 5:30pm`, `resets in 2h 10m`), relay waits until that time plus one minute and resumes that agent from the
