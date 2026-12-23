@@ -7,6 +7,9 @@
 //! words, labelled as an unverified claim. The result is left on a branch for the user to review; nothing
 //! is applied to the user's own checkout.
 
+#[path = "relay_resume.rs"]
+mod relay_resume;
+
 use crate::relay_log::{self, RunLog};
 use crate::relay_remote::{self, AcceptHost, RemoteCheck};
 use pipishrimp_core::agent_stream::{
@@ -99,6 +102,28 @@ const LIMIT_WAIT_POLL_STEP: Duration = Duration::from_secs(15);
 const MAX_LIMIT_WAITS: usize = 2;
 /// Maximum allowed value for `--repair`.
 pub const MAX_REPAIR_ROUNDS: usize = 5;
+pub const DEFAULT_ACCEPT_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_STAGE_TIMEOUT_SECS: u64 = 900;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_REPAIR_ROUNDS: usize = 0;
+
+/// CLI overrides for `pipishrimp relay --resume <RUN>`.
+#[derive(Default)]
+pub struct ResumeOptions {
+    pub run: String,
+    pub cwd: PathBuf,
+    pub log_root: Option<PathBuf>,
+    pub chain: Option<Vec<String>>,
+    pub accept: Option<String>,
+    pub accept_host: Option<String>,
+    pub accept_timeout: Option<Duration>,
+    pub stage_timeout: Option<Duration>,
+    pub repair: Option<usize>,
+    /// `Some(None)` explicitly turns idle timeout off (`--idle-timeout 0`); `None` keeps old run's value.
+    pub idle_timeout: Option<Option<Duration>>,
+    pub link: Option<Vec<String>>,
+    pub wait_for_limit: Option<Duration>,
+}
 
 /// Injectable clock and wait parameters so tests do not have to sleep for a full minute.
 struct WaitClock<'a> {
@@ -946,6 +971,14 @@ fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
     }
 }
 
+fn note_continue<W: Write>(w: &mut W, log: &Option<RunLog>) {
+    if let Some(log) = log {
+        if let Some(id) = log.id() {
+            let _ = writeln!(w, "Continue:  pipishrimp relay --resume {id}");
+        }
+    }
+}
+
 fn signal_name(code: i32) -> &'static str {
     match code {
         130 => "interrupted (SIGINT)",
@@ -982,6 +1015,7 @@ fn finish_interrupted<W: Write>(
         "\nInterrupted. The worktree and branch were kept: {branch} ({work})"
     );
     note_log(w, log);
+    note_continue(w, log);
     code
 }
 
@@ -1013,16 +1047,22 @@ fn finish_remote_unavailable<W: Write>(
         log.finish(false);
     }
     let (base, branch, work) = (&wt.base, &wt.branch, wt.path.display());
+    let next = if log.as_ref().and_then(|l| l.id()).is_some() {
+        "Once the host is usable again, use the Continue command below or check the branch directly."
+    } else {
+        "Once the host is usable again, re-run `pipishrimp relay` or check the branch directly."
+    };
     let _ = writeln!(
         w,
         "\nAcceptance check could not run on {}: {reason}\n\
          This is not treated as the agent's fault and the chain was not used up.\n\
          Branch and worktree were kept: {branch} ({work})\n\
          Review:  git diff {base}..{branch}\n\
-         Once the host is usable again, re-run `pipishrimp relay` or check the branch directly.",
+         {next}",
         host.raw
     );
     note_log(w, log);
+    note_continue(w, log);
     1
 }
 
@@ -1065,9 +1105,51 @@ pub fn run_with_stop<W: Write>(
     run_inner(w, path_var, opts, stop, &WaitClock::default())
 }
 
+/// `pipishrimp relay --resume <RUN>`. Returns 0 when accepted, 1 when not, 2 when refused or
+/// could not start.
+pub fn run_resume<W: Write>(w: &mut W, path_var: &OsStr, req: &ResumeOptions) -> i32 {
+    let stop = StopFlag::new();
+    run_resume_with_stop(w, path_var, req, &stop)
+}
+
+/// Like [`run_resume`], stopping cleanly when `stop` is requested.
+pub fn run_resume_with_stop<W: Write>(
+    w: &mut W,
+    path_var: &OsStr,
+    req: &ResumeOptions,
+    stop: &StopFlag,
+) -> i32 {
+    run_resume_inner(w, path_var, req, stop, &WaitClock::default())
+}
+
+fn run_resume_inner<W: Write>(
+    w: &mut W,
+    path_var: &OsStr,
+    req: &ResumeOptions,
+    stop: &StopFlag,
+    clock: &WaitClock<'_>,
+) -> i32 {
+    let (opts, plan) = match relay_resume::prepare(req, clock) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = writeln!(w, "relay: {e}");
+            return 2;
+        }
+    };
+    run_inner_with_resume(w, path_var, &opts, stop, clock, Some(plan))
+}
+
 struct ExhaustedAgent {
-    chain_index: usize,
+    chain_index: Option<usize>,
     resets_at: Option<i64>,
+}
+
+fn exhausted_json(exhausted: &HashMap<String, ExhaustedAgent>) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (binary, ex) in exhausted {
+        map.insert(binary.clone(), json!(ex.resets_at));
+    }
+    serde_json::Value::Object(map)
 }
 
 fn is_usable_now(
@@ -1098,6 +1180,17 @@ fn run_inner<W: Write>(
     opts: &RelayOptions,
     stop: &StopFlag,
     clock: &WaitClock<'_>,
+) -> i32 {
+    run_inner_with_resume(w, path_var, opts, stop, clock, None)
+}
+
+fn run_inner_with_resume<W: Write>(
+    w: &mut W,
+    path_var: &OsStr,
+    opts: &RelayOptions,
+    stop: &StopFlag,
+    clock: &WaitClock<'_>,
+    resume: Option<relay_resume::ResumePlan>,
 ) -> i32 {
     if opts.task.trim().is_empty() {
         let _ = writeln!(
@@ -1167,7 +1260,27 @@ fn run_inner<W: Write>(
             }
         }
     }
-    let wt = match Worktree::create_with_cancel(&opts.repo, Some(stop.as_cancel())) {
+    let carry = if let Some(plan) = &resume {
+        match relay_resume::carry_over_commit(plan) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                let _ = writeln!(w, "relay: {e}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+    let wt_result = match (&resume, &carry) {
+        (Some(plan), Some(c)) => Worktree::create_from_with_cancel(
+            &plan.repo_dir,
+            &c.start_commit,
+            &plan.original_base,
+            Some(stop.as_cancel()),
+        ),
+        _ => Worktree::create_with_cancel(&opts.repo, Some(stop.as_cancel())),
+    };
+    let wt = match wt_result {
         Ok(wt) => wt,
         Err(e) => {
             if let Some(code) = stop.exit_code() {
@@ -1183,7 +1296,7 @@ fn run_inner<W: Write>(
         let _ = writeln!(w, "\nInterrupted.");
         return code;
     }
-    if !git(&wt.repo, &["status", "--porcelain"]).trim().is_empty() {
+    if resume.is_none() && !git(&wt.repo, &["status", "--porcelain"]).trim().is_empty() {
         let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
     }
     for name in &opts.link {
@@ -1211,7 +1324,23 @@ fn run_inner<W: Write>(
     }
     // Started from a subdirectory (a package of a monorepo): the agent and the acceptance command
     // work in the same subdirectory of the worktree, as they would in the user's checkout.
-    let (work_dir, prefix, missing_prefix) = wt.work_dir_for(&opts.repo);
+    let (work_dir, prefix, missing_prefix) =
+        match resume.as_ref().and_then(|p| p.subdir_override.as_deref()) {
+            Some("") => (wt.path.clone(), String::new(), false),
+            Some(sub) => {
+                let p = if sub.ends_with('/') {
+                    sub.to_string()
+                } else {
+                    format!("{sub}/")
+                };
+                if wt.path.join(&p).is_dir() {
+                    (wt.path.join(&p), p, false)
+                } else {
+                    (wt.path.clone(), p, true)
+                }
+            }
+            None => wt.work_dir_for(&opts.repo),
+        };
     let remote_subdir = if work_dir != wt.path {
         prefix.as_str()
     } else {
@@ -1224,6 +1353,18 @@ fn run_inner<W: Write>(
         active: false,
     });
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
+    if let (Some(plan), Some(c)) = (&resume, &carry) {
+        let _ = writeln!(w, "resuming {}", plan.old_id);
+        for note in &c.notes {
+            let _ = writeln!(w, "{note}");
+        }
+        if c.carried_over {
+            let _ = writeln!(
+                w,
+                "note: uncommitted changes from the old worktree were carried over as a commit"
+            );
+        }
+    }
     if let Some(host) = &accept_host {
         let _ = writeln!(w, "checking on {}", host.raw);
         if !opts.link.is_empty() {
@@ -1238,12 +1379,25 @@ fn run_inner<W: Write>(
             "note: {prefix} does not exist in the worktree; running at the top of the worktree instead"
         );
     }
+    let initial_adopted = match (&resume, &carry) {
+        (Some(plan), Some(c)) => {
+            relay_resume::filter_adopted(&wt.repo, &c.start_commit, &plan.adopted_candidates)
+        }
+        _ => Vec::new(),
+    };
     let mut log = opts.log_root.as_deref().and_then(|root| {
         let mut meta = json!({
             "task": opts.task,
             "chain": opts.chain,
             "accept": opts.accept,
+            "accept_timeout": opts.accept_timeout.as_secs(),
+            "stage_timeout": opts.stage_timeout.as_secs(),
+            "idle_timeout": opts.idle_timeout.map_or(0, |d| d.as_secs()),
+            "repair": opts.repair,
+            "link": opts.link,
+            "wait_for_limit": opts.wait_for_limit.map(|d| d.as_secs()),
             "repo": opts.repo.display().to_string(),
+            "subdir": prefix.trim_end_matches('/'),
             "base": wt.base,
             "branch": wt.branch,
             "worktree": wt.path.display().to_string(),
@@ -1254,8 +1408,22 @@ fn run_inner<W: Write>(
             )
             .trim(),
         });
-        if let (Some(host), Some(obj)) = (&accept_host, meta.as_object_mut()) {
-            obj.insert("accept_host".to_string(), json!(host.raw));
+        if let Some(obj) = meta.as_object_mut() {
+            if let Some(host) = &accept_host {
+                obj.insert("accept_host".to_string(), json!(host.raw));
+            }
+            if let Some(plan) = &resume {
+                obj.insert("resumed_from".to_string(), json!(plan.old_id));
+                if carry.as_ref().is_some_and(|c| c.carried_over) {
+                    obj.insert("carried_over".to_string(), json!(true));
+                }
+                if !plan.exhausted.is_empty() {
+                    obj.insert("exhausted".to_string(), exhausted_json(&plan.exhausted));
+                }
+                if !initial_adopted.is_empty() {
+                    obj.insert("adopted".to_string(), json!(initial_adopted));
+                }
+            }
         }
         RunLog::create(root, &wt.branch, meta)
     });
@@ -1280,11 +1448,25 @@ fn run_inner<W: Write>(
     let mut out_of_usage_passed = false;
     // Agent binaries that have run out of usage (shared plan across model variants).
     let mut exhausted: HashMap<String, ExhaustedAgent> = HashMap::new();
-    // The acceptance command on the untouched checkout: if it already passes it cannot tell whether
-    // the task was done, and if it cannot even run (exit 126/127) no agent can satisfy it.
+    // Branches an earlier stage made: a later one may go back to them.
+    let mut adopted: Vec<String> = initial_adopted;
+    // What the accepted stage's result depends on that is not on the relay branch.
+    let mut accepted_off_branch: Vec<String> = Vec::new();
+    let mut accepted_without_agent = false;
+    let mut pre_accept_passed = false;
+    // The acceptance command on the untouched checkout (or carried-over work on resume): if it
+    // already passes it cannot tell whether the task was done, and if it cannot even run (exit
+    // 126/127) no agent can satisfy it.
     if let Some(code) = stop.exit_code() {
+        if !wt.status_lines().is_empty() {
+            wt.restore();
+        }
         return finish_interrupted(w, &wt, &mut log, code);
     }
+    let can_accept_without_agent = resume
+        .as_ref()
+        .zip(carry.as_ref())
+        .is_some_and(|(p, c)| p.can_accept_without_agent_base && !c.carried_over);
     {
         let pre_outcome = if let Some(host) = &accept_host {
             let ref_name = ref_cleanup
@@ -1308,7 +1490,7 @@ fn run_inner<W: Write>(
                     host,
                     path_var,
                     &wt.repo,
-                    &wt.base,
+                    &wt.start,
                     &ref_name,
                     remote_subdir,
                     &opts.accept,
@@ -1331,28 +1513,59 @@ fn run_inner<W: Write>(
             let pre = acceptance_command(&work_dir, &opts.accept);
             run_limited(pre, opts.accept_timeout, Some(stop.as_cancel()))
         };
+        let state_label = if resume.is_some() {
+            "the carried-over work"
+        } else {
+            "the untouched checkout"
+        };
         match pre_outcome {
             Ok(o) if o.cancelled => {
+                if !wt.status_lines().is_empty() {
+                    wt.restore();
+                }
                 return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
             }
             Ok(o) if o.timed_out => {
                 let _ = writeln!(
                     w,
-                    "note: the acceptance command did not finish within {}s on the untouched checkout; use --accept-timeout to give it longer",
+                    "note: the acceptance command did not finish within {}s on {state_label}; use --accept-timeout to give it longer",
                     opts.accept_timeout.as_secs()
                 );
+                if resume.is_some() {
+                    acceptance_output = o.output();
+                    accept_timed_out = true;
+                }
                 if let Some(l) = log.as_mut() {
                     l.set("preflight", json!("timed out"));
                 }
             }
             Ok(o) if o.exit == Some(0) => {
-                let _ = writeln!(
-                    w,
-                    "note: the acceptance command already passes before any agent ran, so a pass will not show the task was done"
-                );
-                preflight_passes = true;
-                if let Some(l) = log.as_mut() {
-                    l.set("preflight", json!("passes"));
+                pre_accept_passed = true;
+                if can_accept_without_agent {
+                    accepted = true;
+                    accepted_without_agent = true;
+                    if let Some(plan) = &resume {
+                        let _ = writeln!(
+                            w,
+                            "Accepted without another agent: the acceptance check passed on the work from {}.",
+                            plan.old_id
+                        );
+                    }
+                    if let Some(l) = log.as_mut() {
+                        l.set("accepted_without_agent", json!(true));
+                    }
+                } else {
+                    let _ = writeln!(
+                        w,
+                        "note: the acceptance command already passes before any agent ran, so a pass will not show the task was done"
+                    );
+                    preflight_passes = true;
+                    if resume.is_some() {
+                        acceptance_output = o.output();
+                    }
+                    if let Some(l) = log.as_mut() {
+                        l.set("preflight", json!("passes"));
+                    }
                 }
             }
             Ok(o) if matches!(o.exit, Some(126) | Some(127)) => {
@@ -1362,31 +1575,79 @@ fn run_inner<W: Write>(
                     o.exit.unwrap_or(0),
                     tail(o.output().trim(), 200).trim()
                 );
+                if resume.is_some() {
+                    acceptance_output = o.output();
+                }
                 if let Some(l) = log.as_mut() {
                     l.set("preflight", json!("cannot run"));
                 }
+            }
+            Ok(o) if resume.is_some() => {
+                acceptance_output = o.output();
             }
             _ => {}
         }
     }
     if let Some(code) = stop.exit_code() {
+        if !wt.status_lines().is_empty() {
+            wt.restore();
+        }
         return finish_interrupted(w, &wt, &mut log, code);
     }
-    // The tree was fresh: whatever differs now would be committed as the first agent's work.
+    // The tree was fresh (or at the carried-over commit): whatever differs now would be committed
+    // as the first agent's work (or is missing from the accepted branch).
     let left = wt.status_lines();
     if !left.is_empty() {
         let paths: Vec<String> = left.iter().map(|l| status_path(l).to_string()).collect();
-        let _ = writeln!(
-            w,
-            "note: the acceptance command changed files on the untouched checkout ({}); they were restored",
-            some_of(&paths)
-        );
+        if accepted_without_agent {
+            let note = format!(
+                "the acceptance command changed files that are not on the relay branch: {}",
+                some_of(&paths)
+            );
+            let _ = writeln!(w, "note: {note}");
+            accepted_off_branch.push(note);
+        } else {
+            let label = if resume.is_some() {
+                "the carried-over work"
+            } else {
+                "the untouched checkout"
+            };
+            let _ = writeln!(
+                w,
+                "note: the acceptance command changed files on {label} ({}); they were restored",
+                some_of(&paths)
+            );
+        }
         wt.restore();
     }
-    // Branches an earlier stage made: a later one may go back to them.
-    let mut adopted: Vec<String> = Vec::new();
-    // What the accepted stage's result depends on that is not on the relay branch.
-    let mut accepted_off_branch: Vec<String> = Vec::new();
+    if let Some(plan) = resume {
+        if !accepted_without_agent {
+            let has_changes = !wt.changed_files().is_empty();
+            if plan.has_stage || has_changes {
+                previous = Some(plan.make_previous(pre_accept_passed));
+            }
+            exhausted = plan.exhausted;
+            if plan.ended_out_of_usage.is_some() {
+                ended_out_of_usage = plan.ended_out_of_usage;
+                out_of_usage_passed = plan.out_of_usage_passed || pre_accept_passed;
+                last_accept_passed = pre_accept_passed;
+                // As restored here: a later resume of this run starts from it.
+                if let (Some(l), Some((agent, message, resets_at))) =
+                    (log.as_mut(), &ended_out_of_usage)
+                {
+                    l.set(
+                        "usage_guard",
+                        json!({
+                            "agent": agent,
+                            "message": message,
+                            "resets_at": resets_at,
+                            "passed": out_of_usage_passed,
+                        }),
+                    );
+                }
+            }
+        }
+    }
     let mut index = 0usize;
     let mut stage = 0usize;
     let mut retried = false;
@@ -1394,13 +1655,15 @@ fn run_inner<W: Write>(
     let mut current_repair: Option<(usize, usize)> = None;
     let mut waits_done = 0usize;
     let mut waited_total = Duration::ZERO;
-    let mut dirty_from_accept = false;
     loop {
+        if accepted_without_agent {
+            break;
+        }
         if let Some(code) = stop.exit_code() {
             return finish_interrupted(w, &wt, &mut log, code);
         }
         if index >= chain.len() {
-            if accepted || !last_taken || exhausted.is_empty() {
+            if accepted || !last_taken || !exhausted.values().any(|ex| ex.chain_index.is_some()) {
                 break;
             }
             let Some(total_budget) = opts.wait_for_limit else {
@@ -1416,7 +1679,8 @@ fn run_inner<W: Write>(
             let next_reset = exhausted
                 .iter()
                 .filter_map(|(binary, ex)| {
-                    ex.resets_at.map(|t| (t, binary.clone(), ex.chain_index))
+                    let chain_index = ex.chain_index?;
+                    ex.resets_at.map(|t| (t, binary.clone(), chain_index))
                 })
                 .min_by_key(|(t, _, _)| *t);
             let Some((resets_at, wait_agent, resume_index)) = next_reset else {
@@ -1470,6 +1734,9 @@ fn run_inner<W: Write>(
             waited_total = waited_total.saturating_add(need.max(elapsed_wall));
             waits_done += 1;
             exhausted.remove(&wait_agent);
+            if let Some(log) = log.as_mut() {
+                log.set("exhausted", exhausted_json(&exhausted));
+            }
             index = resume_index;
             repairs_done = 0;
             current_repair = None;
@@ -1483,6 +1750,9 @@ fn run_inner<W: Write>(
                 .is_some_and(|t| now >= t.saturating_add(clock.margin.as_secs() as i64));
             if is_reset {
                 exhausted.remove(f.agent.binary);
+                if let Some(log) = log.as_mut() {
+                    log.set("exhausted", exhausted_json(&exhausted));
+                }
                 let _ = writeln!(
                     w,
                     "note: {} usage limit has reset; trying it again",
@@ -1497,10 +1767,6 @@ fn run_inner<W: Write>(
                 index += 1;
                 continue;
             }
-        }
-        // Or the next checkpoint would commit them as the next agent's work.
-        if dirty_from_accept {
-            wt.restore();
         }
         stage += 1;
         let prompt = match &previous {
@@ -1740,8 +2006,11 @@ fn run_inner<W: Write>(
         );
         // A branch left aside is still the agent's: a later one may go back to it.
         if let Settled::Adopted(b) | Settled::LeftAside(b) = &settled {
-            if b != DETACHED {
+            if b != DETACHED && !adopted.contains(b) {
                 adopted.push(b.clone());
+                if let Some(log) = log.as_mut() {
+                    log.set("adopted", json!(adopted));
+                }
             }
         }
         let status_before = if taken { wt.status_lines() } else { Vec::new() };
@@ -1853,120 +2122,6 @@ fn run_inner<W: Write>(
         {
             how = format!("{how} (last: {action})");
         }
-        if let (Some(host), Some(reason)) = (&accept_host, accept_unavailable) {
-            let secs = started.elapsed().as_secs();
-            let times = relay_log::format_stage_times(agent_secs, check_secs);
-            let repair_note = match current_repair {
-                Some((round, max)) => format!(" (repair {round}/{max})"),
-                None => String::new(),
-            };
-            let _ = writeln!(
-                w,
-                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: UNAVAILABLE ({reason})",
-                f.agent.binary,
-            );
-            if let Some(log) = log.as_mut() {
-                let mut info = json!({
-                    "agent": f.agent.binary,
-                    "model": model,
-                    "how": how,
-                    "exit": outcome.exit,
-                    "timed_out": outcome.timed_out,
-                    "stalled": outcome.stalled,
-                    "ended_early": ended_early,
-                    "tool_calls": tool_calls,
-                    "last_action": last_action,
-                    "secs": secs,
-                    "agent_secs": agent_secs,
-                    "check_secs": check_secs,
-                    "files": files,
-                    "accepted": false,
-                    "accept_timed_out": false,
-                    "accept_unavailable": reason,
-                    "usage_limit": json!(null),
-                    "settled": format!("{settled:?}"),
-                    "ignored_new": Vec::<String>::new(),
-                });
-                if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
-                    obj.insert("repair".to_string(), json!(round));
-                    obj.insert("repair_max".to_string(), json!(max));
-                }
-                log.stage(stage, &outcome.stdout, &outcome.stderr, "", info);
-            }
-            return finish_remote_unavailable(w, &wt, host, &reason, &mut log);
-        }
-        if accept_interrupted {
-            let code = stop.exit_code().unwrap_or(130);
-            let ran_accept = accept_outcome.is_some();
-            let how = if ran_accept {
-                format!("{} (acceptance interrupted)", signal_name(code))
-            } else {
-                interrupted_how(code, last_action.as_deref())
-            };
-            let accept_out = accept_outcome.map(|o| o.output()).unwrap_or_default();
-            let label = if ran_accept { "interrupted" } else { "skipped" };
-            let secs = started.elapsed().as_secs();
-            let times = relay_log::format_stage_times(agent_secs, check_secs);
-            let repair_note = match current_repair {
-                Some((round, max)) => format!(" (repair {round}/{max})"),
-                None => String::new(),
-            };
-            let _ = writeln!(
-                w,
-                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: {label}",
-                f.agent.binary,
-            );
-            if let Some(log) = log.as_mut() {
-                let mut info = json!({
-                    "agent": f.agent.binary,
-                    "model": model,
-                    "how": how,
-                    "exit": outcome.exit,
-                    "timed_out": outcome.timed_out,
-                    "stalled": outcome.stalled,
-                    "interrupted": true,
-                    "ended_early": ended_early,
-                    "tool_calls": tool_calls,
-                    "last_action": last_action,
-                    "secs": secs,
-                    "agent_secs": agent_secs,
-                    "check_secs": check_secs,
-                    "files": files,
-                    "accepted": false,
-                    "accept_timed_out": false,
-                    "usage_limit": json!(null),
-                    "settled": format!("{settled:?}"),
-                    "ignored_new": Vec::<String>::new(),
-                });
-                if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
-                    obj.insert("repair".to_string(), json!(round));
-                    obj.insert("repair_max".to_string(), json!(max));
-                }
-                log.stage(stage, &outcome.stdout, &outcome.stderr, &accept_out, info);
-            }
-            return finish_interrupted(w, &wt, &mut log, code);
-        }
-        let accept_changed: Vec<String> = if taken {
-            wt.status_lines()
-                .iter()
-                .filter(|l| !status_before.contains(l))
-                .map(|l| status_path(l).to_string())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let nested: Vec<String> = status_before
-            .iter()
-            .map(|l| status_path(l).to_string())
-            .collect();
-        // Passing on files that are not on the relay branch is not a result the user can keep.
-        let stage_accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
-        accept_timed_out = !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
-        acceptance_output = accept_outcome.map(|o| o.output()).unwrap_or_default();
-        last_taken = taken;
-        last_accept_passed = stage_accepted;
-        dirty_from_accept = !accept_changed.is_empty();
-        let secs = started.elapsed().as_secs();
         // Trustworthy usage-limit sources only: the stream's own limit event, the error field of
         // an error result, a retry/error event, or stderr / plain non-event output of an agent
         // that did not finish cleanly. Never ordinary assistant text, which may quote limit
@@ -2051,6 +2206,148 @@ fn run_inner<W: Write>(
                 })
         });
         let out_of_usage = out_of_usage.map(|(m, _)| m);
+        if let (Some(host), Some(reason)) = (&accept_host, accept_unavailable) {
+            let secs = started.elapsed().as_secs();
+            let times = relay_log::format_stage_times(agent_secs, check_secs);
+            let repair_note = match current_repair {
+                Some((round, max)) => format!(" (repair {round}/{max})"),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                w,
+                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: UNAVAILABLE ({reason})",
+                f.agent.binary,
+            );
+            if let Some(log) = log.as_mut() {
+                let mut info = json!({
+                    "agent": f.agent.binary,
+                    "model": model,
+                    "how": how,
+                    "exit": outcome.exit,
+                    "timed_out": outcome.timed_out,
+                    "stalled": outcome.stalled,
+                    "ended_early": ended_early,
+                    "result_error": result_error,
+                    "tool_calls": tool_calls,
+                    "last_action": last_action,
+                    "secs": secs,
+                    "agent_secs": agent_secs,
+                    "check_secs": check_secs,
+                    "files": files,
+                    "accepted": false,
+                    "accept_timed_out": false,
+                    "accept_unavailable": reason,
+                    "usage_limit": out_of_usage.as_deref(),
+                    "out_of_usage": out_of_usage.is_some(),
+                    "resets_at": resets_at,
+                    "settled": format!("{settled:?}"),
+                    "ignored_new": Vec::<String>::new(),
+                });
+                if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
+                    obj.insert("repair".to_string(), json!(round));
+                    obj.insert("repair_max".to_string(), json!(max));
+                }
+                log.stage(stage, &outcome.stdout, &outcome.stderr, "", info);
+                if out_of_usage.is_some() {
+                    exhausted.insert(
+                        f.agent.binary.to_string(),
+                        ExhaustedAgent {
+                            chain_index: Some(index),
+                            resets_at,
+                        },
+                    );
+                    log.set("exhausted", exhausted_json(&exhausted));
+                }
+            }
+            return finish_remote_unavailable(w, &wt, host, &reason, &mut log);
+        }
+        if accept_interrupted {
+            let code = stop.exit_code().unwrap_or(130);
+            let ran_accept = accept_outcome.is_some();
+            let how = if ran_accept {
+                format!("{} (acceptance interrupted)", signal_name(code))
+            } else {
+                interrupted_how(code, last_action.as_deref())
+            };
+            let accept_out = accept_outcome.map(|o| o.output()).unwrap_or_default();
+            let label = if ran_accept { "interrupted" } else { "skipped" };
+            let secs = started.elapsed().as_secs();
+            let times = relay_log::format_stage_times(agent_secs, check_secs);
+            let repair_note = match current_repair {
+                Some((round, max)) => format!(" (repair {round}/{max})"),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                w,
+                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: {label}",
+                f.agent.binary,
+            );
+            if let Some(log) = log.as_mut() {
+                let mut info = json!({
+                    "agent": f.agent.binary,
+                    "model": model,
+                    "how": how,
+                    "exit": outcome.exit,
+                    "timed_out": outcome.timed_out,
+                    "stalled": outcome.stalled,
+                    "interrupted": true,
+                    "ended_early": ended_early,
+                    "result_error": result_error,
+                    "tool_calls": tool_calls,
+                    "last_action": last_action,
+                    "secs": secs,
+                    "agent_secs": agent_secs,
+                    "check_secs": check_secs,
+                    "files": files,
+                    "accepted": false,
+                    "accept_timed_out": false,
+                    "usage_limit": out_of_usage.as_deref(),
+                    "out_of_usage": out_of_usage.is_some(),
+                    "resets_at": resets_at,
+                    "settled": format!("{settled:?}"),
+                    "ignored_new": Vec::<String>::new(),
+                });
+                if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
+                    obj.insert("repair".to_string(), json!(round));
+                    obj.insert("repair_max".to_string(), json!(max));
+                }
+                log.stage(stage, &outcome.stdout, &outcome.stderr, &accept_out, info);
+                if out_of_usage.is_some() {
+                    exhausted.insert(
+                        f.agent.binary.to_string(),
+                        ExhaustedAgent {
+                            chain_index: Some(index),
+                            resets_at,
+                        },
+                    );
+                    log.set("exhausted", exhausted_json(&exhausted));
+                }
+            }
+            if taken && !wt.status_lines().is_empty() {
+                wt.restore();
+            }
+            return finish_interrupted(w, &wt, &mut log, code);
+        }
+        let accept_changed: Vec<String> = if taken {
+            wt.status_lines()
+                .iter()
+                .filter(|l| !status_before.contains(l))
+                .map(|l| status_path(l).to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let nested: Vec<String> = status_before
+            .iter()
+            .map(|l| status_path(l).to_string())
+            .collect();
+        // Passing on files that are not on the relay branch is not a result the user can keep.
+        let stage_accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
+        accept_timed_out = !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
+        acceptance_output = accept_outcome.map(|o| o.output()).unwrap_or_default();
+        last_taken = taken;
+        last_accept_passed = stage_accepted;
+        let secs = started.elapsed().as_secs();
         // For a failed stage without a trustworthy limit signal, keep checking earlier words
         // (when nothing changed) or stderr so a retry is still suppressed.
         let spoken = spoken.into_string();
@@ -2192,6 +2489,7 @@ fn run_inner<W: Write>(
                 "timed_out": outcome.timed_out,
                 "stalled": outcome.stalled,
                 "ended_early": ended_early,
+                "result_error": result_error,
                 "tool_calls": tool_calls,
                 "last_action": last_action,
                 "secs": secs,
@@ -2222,10 +2520,18 @@ fn run_inner<W: Write>(
             exhausted.insert(
                 name.to_string(),
                 ExhaustedAgent {
-                    chain_index: index,
+                    chain_index: Some(index),
                     resets_at,
                 },
             );
+            if let Some(log) = log.as_mut() {
+                log.set("exhausted", exhausted_json(&exhausted));
+            }
+        }
+        // Or the next checkpoint would commit them as the next agent's work, and a run that
+        // ends here would carry them into a resume.
+        if !accepted && taken && !accept_changed.is_empty() {
+            wt.restore();
         }
         if accepted {
             accepted_off_branch = off_branch;
@@ -2404,6 +2710,7 @@ fn run_inner<W: Write>(
              Keep it:  git merge {branch}   (worktree: {work})"
         );
         note_log(w, &log);
+        note_continue(w, &log);
         1
     } else {
         let _ = writeln!(
@@ -2419,6 +2726,7 @@ fn run_inner<W: Write>(
             }
         }
         note_log(w, &log);
+        note_continue(w, &log);
         1
     }
 }
@@ -6843,5 +7151,2175 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let check_secs = s["check_secs"].as_u64().unwrap();
         assert!(check_secs >= 2, "stage record: {s}");
         assert!(agent_secs < secs, "stage record: {s}");
+    }
+
+    fn resume_req(run: &str, cwd: &Path, logs: &Path) -> ResumeOptions {
+        ResumeOptions {
+            run: run.to_string(),
+            cwd: cwd.to_path_buf(),
+            log_root: Some(logs.to_path_buf()),
+            ..ResumeOptions::default()
+        }
+    }
+
+    fn read_run_json(logs: &Path, id: &str) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(logs.join(id).join("run.json")).unwrap())
+            .unwrap()
+    }
+
+    fn write_run_json(logs: &Path, id: &str, value: &serde_json::Value) {
+        let dir = logs.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn worktree_index_bytes(wt: &Path) -> Vec<u8> {
+        let idx = git(
+            wt,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        );
+        std::fs::read(idx.trim()).unwrap()
+    }
+
+    #[test]
+    fn resume_refuses_invalid_states_without_creating_anything() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let logs = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+
+        // Unknown run id.
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("no-such-run", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+
+        // `last` outside a git repository.
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("last", other.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+
+        // `last` in a git repo with no recorded runs.
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("last", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+
+        // Ambiguous prefix.
+        let mk = |id: &str, finished: bool, accepted: bool, pid: Option<u32>, branch: &str| {
+            let mut v = json!({
+                "id": id,
+                "started": 1_000,
+                "finished": finished,
+                "accepted": if finished { json!(accepted) } else { serde_json::Value::Null },
+                "task": "t",
+                "chain": ["agy"],
+                "accept": "true",
+                "repo": r.path().display().to_string(),
+                "base": base,
+                "branch": branch,
+                "worktree": "/no/such/wt",
+                "stages": [],
+            });
+            if let Some(p) = pid {
+                v["pid"] = json!(p);
+            }
+            v
+        };
+        write_run_json(
+            logs.path(),
+            "relay-ambig-1",
+            &mk("relay-ambig-1", true, false, None, "relay/a1"),
+        );
+        write_run_json(
+            logs.path(),
+            "relay-ambig-2",
+            &mk("relay-ambig-2", true, false, None, "relay/a2"),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-ambig", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("more than one"), "{text}");
+
+        // Still running (current pid is alive).
+        let mut running = mk(
+            "relay-live",
+            false,
+            false,
+            Some(std::process::id()),
+            "relay/live",
+        );
+        running["started"] = json!(default_now_secs());
+        write_run_json(logs.path(), "relay-live", &running);
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-live", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("still running"), "{text}");
+
+        // Unknown liveness (neither finished nor interrupted, no pid).
+        write_run_json(
+            logs.path(),
+            "relay-unk",
+            &mk("relay-unk", false, false, None, "relay/unk"),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-unk", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("cannot be shown to have stopped"), "{text}");
+
+        // Already accepted: names `git merge <branch>`.
+        write_run_json(
+            logs.path(),
+            "relay-ok",
+            &mk("relay-ok", true, true, None, "relay/ok"),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-ok", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("git merge relay/ok"), "{text}");
+
+        // Branch no longer exists.
+        write_run_json(
+            logs.path(),
+            "relay-nobr",
+            &mk("relay-nobr", true, false, None, "relay/gone"),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-nobr", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("no longer exists"), "{text}");
+
+        // Repository cannot be found.
+        let mut norepo = mk("relay-norepo", true, false, None, "relay/nr");
+        norepo["repo"] = json!("/definitely/missing/repo");
+        norepo["worktree"] = json!("/definitely/missing/wt");
+        norepo["git_dir"] = json!("/definitely/missing/gitdir");
+        write_run_json(logs.path(), "relay-norepo", &norepo);
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-norepo", other.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("cannot be found"), "{text}");
+
+        assert!(git(r.path(), &["branch", "--list", "relay/*"])
+            .trim()
+            .is_empty());
+        assert_eq!(crate::relay_log::runs(logs.path()).len(), 7);
+    }
+
+    #[test]
+    fn resume_inherits_options_allows_overrides_and_logs_resumed_from() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(123));
+        o.accept_timeout = Duration::from_secs(45);
+        o.idle_timeout = Some(Duration::from_secs(77));
+        o.repair = 2;
+        o.wait_for_limit = Some(Duration::from_secs(300));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first_text = String::from_utf8(out).unwrap();
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        assert_eq!(first["accept_timeout"], 45);
+        assert_eq!(first["stage_timeout"], 123);
+        assert_eq!(first["idle_timeout"], 77);
+        assert_eq!(first["repair"], 2);
+        assert_eq!(first["wait_for_limit"], 300);
+        assert_eq!(first["subdir"], "");
+        assert!(
+            first_text.contains(&format!("Continue:  pipishrimp relay --resume {first_id}")),
+            "{first_text}"
+        );
+
+        // Strip option fields to verify older records fall back to defaults.
+        let mut legacy = first.clone();
+        legacy["id"] = json!("relay-legacy");
+        legacy["started"] = json!(1);
+        if let Some(obj) = legacy.as_object_mut() {
+            for k in [
+                "accept_timeout",
+                "stage_timeout",
+                "idle_timeout",
+                "repair",
+                "link",
+                "wait_for_limit",
+                "subdir",
+            ] {
+                obj.remove(k);
+            }
+        }
+        write_run_json(logs.path(), "relay-legacy", &legacy);
+        let mut req_legacy = resume_req("relay-legacy", r.path(), logs.path());
+        req_legacy.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req_legacy), 0);
+        let legacy_resumed_id = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == "relay-legacy")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let legacy_resumed = read_run_json(logs.path(), &legacy_resumed_id);
+        assert_eq!(
+            legacy_resumed["accept_timeout"],
+            DEFAULT_ACCEPT_TIMEOUT_SECS
+        );
+        assert_eq!(legacy_resumed["stage_timeout"], DEFAULT_STAGE_TIMEOUT_SECS);
+        assert_eq!(legacy_resumed["idle_timeout"], DEFAULT_IDLE_TIMEOUT_SECS);
+        assert_eq!(legacy_resumed["repair"], DEFAULT_REPAIR_ROUNDS);
+        assert!(legacy_resumed["wait_for_limit"].is_null());
+
+        // Resume the first run with overrides for chain and idle_timeout=0; others inherited.
+        let mut req = resume_req(&first_id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        req.idle_timeout = Some(None);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let resumed_text = String::from_utf8(out).unwrap();
+        assert!(
+            resumed_text.contains(&format!("resuming {first_id}")),
+            "{resumed_text}"
+        );
+        assert!(!resumed_text.contains("Continue:"), "{resumed_text}");
+        let resumed = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == first_id.as_str())
+            .unwrap();
+        let resumed_id = resumed["id"].as_str().unwrap();
+        assert_ne!(resumed_id, first_id);
+        assert_ne!(resumed["branch"], first["branch"]);
+        assert_eq!(resumed["accept_timeout"], 45);
+        assert_eq!(resumed["stage_timeout"], 123);
+        assert_eq!(resumed["idle_timeout"], 0);
+        assert_eq!(resumed["repair"], 2);
+        assert_eq!(resumed["wait_for_limit"], 300);
+        assert_eq!(resumed["base"], first["base"]);
+
+        let mut log_out = Vec::new();
+        assert_eq!(
+            crate::relay_log::show(
+                &mut log_out,
+                logs.path(),
+                r.path(),
+                Some(resumed_id),
+                false,
+                false
+            ),
+            0
+        );
+        let log_text = String::from_utf8(log_out).unwrap();
+        assert!(
+            log_text.contains(&format!("resumed from {first_id}")),
+            "{log_text}"
+        );
+    }
+
+    #[test]
+    fn resume_works_from_another_dir_and_falls_back_when_subdir_is_gone() {
+        let bin = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        std::fs::create_dir_all(r.path().join("pkg/app")).unwrap();
+        std::fs::write(r.path().join("pkg/app/state.txt"), "broken\n").unwrap();
+        std::fs::create_dir_all(r.path().join("other")).unwrap();
+        std::fs::write(r.path().join("other/state.txt"), "broken\n").unwrap();
+        git(r.path(), &["add", "-A"]);
+        git(r.path(), &["commit", "-q", "-m", "subdirs"]);
+        let logs = tempfile::tempdir().unwrap();
+
+        let mut o = opts(&r.path().join("pkg/app"), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        assert_eq!(first["subdir"], "pkg/app");
+
+        // Called from an unrelated directory: still runs in pkg/app/.
+        let mut req = resume_req(&first_id, outside.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("working in pkg/app/"), "{text}");
+        let resumed = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == first_id.as_str())
+            .unwrap();
+        let branch = resumed["branch"].as_str().unwrap();
+        assert_eq!(
+            git(r.path(), &["show", &format!("{branch}:pkg/app/state.txt")]).trim(),
+            "fixed"
+        );
+        assert_eq!(
+            git(r.path(), &["show", &format!("{branch}:state.txt")]).trim(),
+            "broken"
+        );
+
+        // Remove pkg/app from the checkout and resume from <repo>/other (same repository).
+        // Because the record has `subdir: "pkg/app"`, it still runs in pkg/app/.
+        std::fs::remove_dir_all(r.path().join("pkg/app")).unwrap();
+        let mut req2 = resume_req(&first_id, &r.path().join("other"), logs.path());
+        req2.chain = Some(vec!["agy".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req2), 1);
+        let text2 = String::from_utf8(out).unwrap();
+        assert!(text2.contains("working in pkg/app/"), "{text2}");
+        let r2 = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == first_id.as_str() && v["accepted"] == false)
+            .unwrap();
+        let r2_id = r2["id"].as_str().unwrap().to_string();
+        assert_eq!(r2["subdir"], "pkg/app");
+
+        // Second resume from outside also keeps `pkg/app/`.
+        let mut req3 = resume_req(&r2_id, outside.path(), logs.path());
+        req3.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req3), 0);
+        let text3 = String::from_utf8(out).unwrap();
+        assert!(text3.contains("working in pkg/app/"), "{text3}");
+
+        // Legacy record with no `subdir` field falls back to the directory.
+        let mut legacy = first.clone();
+        legacy["id"] = json!("relay-no-subdir");
+        legacy.as_object_mut().unwrap().remove("subdir");
+        write_run_json(logs.path(), "relay-no-subdir", &legacy);
+        let mut req4 = resume_req("relay-no-subdir", &r.path().join("other"), logs.path());
+        req4.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req4), 0);
+        let text4 = String::from_utf8(out).unwrap();
+        assert!(text4.contains("working in other/"), "{text4}");
+    }
+
+    #[test]
+    fn resume_carries_over_dirty_worktree_without_touching_index_branch_or_hooks() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        std::fs::write(r.path().join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(r.path().join("delete_me.txt"), "bye\n").unwrap();
+        git(r.path(), &["add", "-A"]);
+        git(r.path(), &["commit", "-q", "-m", "add fixture"]);
+        let original_base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let logs = tempfile::tempdir().unwrap();
+
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let old_branch = first["branch"].as_str().unwrap().to_string();
+        let old_wt = PathBuf::from(first["worktree"].as_str().unwrap());
+        let old_tip_before = git(r.path(), &["rev-parse", &old_branch])
+            .trim()
+            .to_string();
+
+        // Make old worktree dirty with staged, modified, deleted, untracked, and ignored files.
+        std::fs::write(old_wt.join("staged.txt"), "staged\n").unwrap();
+        git(&old_wt, &["add", "staged.txt"]);
+        std::fs::write(old_wt.join("state.txt"), "fixed\n").unwrap();
+        std::fs::remove_file(old_wt.join("delete_me.txt")).unwrap();
+        std::fs::write(old_wt.join("untracked.txt"), "untracked\n").unwrap();
+        std::fs::write(old_wt.join("ignored.log"), "secret-ignored\n").unwrap();
+        let old_index_before = worktree_index_bytes(&old_wt);
+
+        // Install a failing pre-commit hook.
+        let hook = r.path().join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut req = resume_req(&first_id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("resuming {first_id}")), "{text}");
+        assert!(text.contains("carried over"), "{text}");
+        // Even though `state.txt` already says `fixed`, dirty carry-over must run an agent.
+        assert!(text.contains("stage 1"), "{text}");
+        assert!(!text.contains("without another agent"), "{text}");
+
+        // Old branch, index, and files are unchanged.
+        assert_eq!(
+            git(r.path(), &["rev-parse", &old_branch]).trim(),
+            old_tip_before
+        );
+        assert_eq!(worktree_index_bytes(&old_wt), old_index_before);
+        assert!(old_wt.join("untracked.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(old_wt.join("state.txt")).unwrap(),
+            "fixed\n"
+        );
+
+        let resumed = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == first_id.as_str())
+            .unwrap();
+        assert_eq!(resumed["base"], original_base);
+        let new_branch = resumed["branch"].as_str().unwrap();
+        let new_wt = PathBuf::from(resumed["worktree"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(new_wt.join("staged.txt")).unwrap(),
+            "staged\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new_wt.join("untracked.txt")).unwrap(),
+            "untracked\n"
+        );
+        assert!(!new_wt.join("delete_me.txt").exists());
+        assert!(!new_wt.join("ignored.log").exists());
+        let log_msgs = git(
+            r.path(),
+            &[
+                "log",
+                "--format=%s",
+                &format!("{old_tip_before}..{new_branch}"),
+            ],
+        );
+        assert!(log_msgs.contains(&first_id), "{log_msgs}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt.txt")).unwrap();
+        assert!(prompt.contains("already passes"), "{prompt}");
+    }
+
+    #[test]
+    fn resume_skips_carry_over_when_old_worktree_switched_branch_or_is_missing() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let old_wt = PathBuf::from(first["worktree"].as_str().unwrap());
+
+        git(&old_wt, &["checkout", "-q", "-b", "elsewhere"]);
+        std::fs::write(old_wt.join("dirty.txt"), "nope\n").unwrap();
+        let mut req = resume_req(&first_id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("were not carried over"), "{text}");
+        let resumed = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == first_id.as_str())
+            .unwrap();
+        let new_wt = PathBuf::from(resumed["worktree"].as_str().unwrap());
+        assert!(!new_wt.join("dirty.txt").exists());
+
+        // Missing old worktree is fine.
+        std::fs::remove_dir_all(&old_wt).unwrap();
+        let mut req2 = resume_req(&first_id, r.path(), logs.path());
+        req2.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req2), 0);
+    }
+
+    #[test]
+    fn resume_accepts_without_another_agent_only_when_check_was_unanswered_and_clean() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        git(r.path(), &["branch", "relay/unans", &base]);
+        // Put the agent's committed fix on the old branch tip.
+        let wt_tmp = tempfile::tempdir().unwrap();
+        let wt_dir = wt_tmp.path().join("old-wt");
+        git(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &wt_dir.to_string_lossy(),
+                "relay/unans",
+            ],
+        );
+        std::fs::write(wt_dir.join("state.txt"), "fixed\n").unwrap();
+        git(&wt_dir, &["add", "-A"]);
+        git(&wt_dir, &["commit", "-q", "-m", "fix"]);
+
+        // Case A: host unavailable with clean last stage and no preflight.
+        let make_rec = |id: &str, stage: serde_json::Value, preflight: Option<&str>| {
+            let mut v = json!({
+                "id": id,
+                "started": 1_000,
+                "finished": true,
+                "accepted": false,
+                "task": "make state.txt say fixed",
+                "chain": ["agy"],
+                "accept": "grep -q fixed state.txt",
+                "repo": r.path().display().to_string(),
+                "base": base,
+                "branch": "relay/unans",
+                "worktree": wt_dir.display().to_string(),
+                "stages": [stage],
+            });
+            if let Some(p) = preflight {
+                v["preflight"] = json!(p);
+            }
+            v
+        };
+        write_run_json(
+            logs.path(),
+            "relay-unans-host",
+            &make_rec(
+                "relay-unans-host",
+                json!({
+                    "n": 1, "agent": "agy", "how": "finished", "exit": 0,
+                    "timed_out": false, "stalled": false, "ended_early": false,
+                    "result_error": false, "out_of_usage": false, "usage_limit": null,
+                    "accepted": false, "accept_timed_out": false,
+                    "accept_unavailable": "ssh exited 255", "settled": "Ours",
+                    "check_secs": 1, "files": 1,
+                }),
+                None,
+            ),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-unans-host", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("without another agent"), "{text}");
+        assert!(text.contains("Accepted. Review:"), "{text}");
+        assert!(!text.contains("check these first"), "{text}");
+        assert!(!text.contains("stage 1"), "{text}");
+
+        // Case B: interrupted during acceptance check with clean last stage.
+        write_run_json(
+            logs.path(),
+            "relay-unans-int",
+            &make_rec(
+                "relay-unans-int",
+                json!({
+                    "n": 1, "agent": "agy", "how": "interrupted (SIGINT) (acceptance interrupted)",
+                    "exit": 0, "timed_out": false, "stalled": false, "ended_early": false,
+                    "result_error": false, "interrupted": true, "out_of_usage": false,
+                    "usage_limit": null, "accepted": false, "accept_timed_out": false,
+                    "settled": "Ours", "check_secs": 2, "files": 1,
+                }),
+                None,
+            ),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-unans-int", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("without another agent"), "{text}");
+        assert!(!text.contains("stage 1"), "{text}");
+
+        // Case C: preflight was recorded ("passes") -> must run an agent.
+        write_run_json(
+            logs.path(),
+            "relay-preflight",
+            &make_rec(
+                "relay-preflight",
+                json!({
+                    "n": 1, "agent": "agy", "how": "finished", "exit": 0,
+                    "timed_out": false, "stalled": false, "ended_early": false,
+                    "result_error": false, "out_of_usage": false, "usage_limit": null,
+                    "accepted": false, "accept_timed_out": false,
+                    "accept_unavailable": "ssh exited 255", "settled": "Ours",
+                    "check_secs": 1, "files": 1,
+                }),
+                Some("passes"),
+            ),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-preflight", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("stage 1"), "{text}");
+        assert!(!text.contains("without another agent"), "{text}");
+
+        // Case D: last stage had result_error -> must run an agent.
+        write_run_json(
+            logs.path(),
+            "relay-reserr",
+            &make_rec(
+                "relay-reserr",
+                json!({
+                    "n": 1, "agent": "agy", "how": "interrupted (SIGINT) (acceptance interrupted)",
+                    "exit": 0, "timed_out": false, "stalled": false, "ended_early": false,
+                    "result_error": true, "interrupted": true, "out_of_usage": false,
+                    "usage_limit": null, "accepted": false, "accept_timed_out": false,
+                    "settled": "Ours", "check_secs": 2, "files": 1,
+                }),
+                None,
+            ),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-reserr", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("stage 1"), "{text}");
+        assert!(!text.contains("without another agent"), "{text}");
+    }
+
+    #[test]
+    fn resume_sends_handoff_or_bare_task_and_handles_exhausted_agents() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo 'out of usage' >&2; exit 1");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "echo \"$2\" > {}/prompt.txt; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let logs = tempfile::tempdir().unwrap();
+
+        // Empty run (no stage, no changes) -> bare task.
+        git(r.path(), &["branch", "relay/empty", &base]);
+        write_run_json(
+            logs.path(),
+            "relay-empty",
+            &json!({
+                "id": "relay-empty", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["cursor-agent"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/empty", "worktree": "/no/such/wt", "stages": [],
+            }),
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            run_resume(
+                &mut out,
+                bin.path().as_os_str(),
+                &resume_req("relay-empty", r.path(), logs.path())
+            ),
+            0
+        );
+        assert_eq!(
+            std::fs::read_to_string(rec.path().join("prompt.txt"))
+                .unwrap()
+                .trim(),
+            "make state.txt say fixed"
+        );
+
+        // Exhausted agent with future reset time is skipped; next agent gets hand-off packet.
+        let future = default_now_secs() + 3600;
+        write_run_json(
+            logs.path(),
+            "relay-ex",
+            &json!({
+                "id": "relay-ex", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy", "cursor-agent"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/empty", "worktree": "/no/such/wt",
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "exit 1", "exit": 1,
+                    "out_of_usage": true, "usage_limit": "usage limit reached",
+                    "resets_at": future, "accepted": false, "files": 0,
+                }],
+            }),
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            run_resume(
+                &mut out,
+                bin.path().as_os_str(),
+                &resume_req("relay-ex", r.path(), logs.path())
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("skipping agy"), "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt.txt")).unwrap();
+        assert!(
+            prompt.contains("ran out of its plan's usage") && prompt.contains("agy"),
+            "{prompt}"
+        );
+
+        // With --wait-for-limit, a short future reset is waited for and retried.
+        use std::sync::atomic::AtomicUsize;
+        let base_now = 1_700_000_000_i64;
+        let soon = base_now + 10;
+        let calls = AtomicUsize::new(0);
+        let get_now = || {
+            if calls.fetch_add(1, Ordering::SeqCst) < 3 {
+                base_now
+            } else {
+                soon
+            }
+        };
+        let wait_clock = WaitClock {
+            now_secs: &get_now,
+            margin: Duration::ZERO,
+            poll_step: Duration::from_millis(20),
+            remote_retry_pause: Duration::from_millis(50),
+        };
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        write_run_json(
+            logs.path(),
+            "relay-wait",
+            &json!({
+                "id": "relay-wait", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/empty", "worktree": "/no/such/wt",
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "exit 1", "exit": 1,
+                    "out_of_usage": true, "usage_limit": "usage limit reached",
+                    "resets_at": soon, "accepted": false, "files": 0,
+                }],
+            }),
+        );
+        let mut req = resume_req("relay-wait", r.path(), logs.path());
+        req.wait_for_limit = Some(Duration::from_secs(30));
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req,
+            &StopFlag::new(),
+            &wait_clock,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("waiting for agy usage limit to reset"),
+            "{text}"
+        );
+
+        // A reset time already in the past does not skip the agent.
+        let past = default_now_secs() - 60;
+        write_run_json(
+            logs.path(),
+            "relay-past",
+            &json!({
+                "id": "relay-past", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/empty", "worktree": "/no/such/wt",
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "exit 1", "exit": 1,
+                    "out_of_usage": true, "usage_limit": "usage limit reached",
+                    "resets_at": past, "accepted": false, "files": 0,
+                }],
+            }),
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            run_resume(
+                &mut out,
+                bin.path().as_os_str(),
+                &resume_req("relay-past", r.path(), logs.path())
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("skipping agy"), "{text}");
+    }
+
+    #[test]
+    fn resume_of_a_resume_keeps_original_base_and_remote_preflight_checks_carried_work() {
+        let bin = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        fake_ssh(bin.path());
+        script(bin.path(), "agy", "echo one > a.txt");
+        script(bin.path(), "cursor-agent", "echo two > b.txt");
+        script(bin.path(), "claude", "echo fixed > state.txt");
+        let r = repo();
+        let original_base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let logs = tempfile::tempdir().unwrap();
+
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
+        let r1 = crate::relay_log::runs(logs.path())[0].clone();
+        let r1_id = r1["id"].as_str().unwrap().to_string();
+
+        // Resume 1: adds b.txt, still fails.
+        let mut req1 = resume_req(&r1_id, r.path(), logs.path());
+        req1.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req1,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
+        let r2 = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == r1_id.as_str())
+            .unwrap();
+        let r2_id = r2["id"].as_str().unwrap().to_string();
+        assert_eq!(r2["base"], original_base);
+
+        // Resume 2: remote preflight must see a.txt and b.txt (the carried-over work, not base).
+        let mut req2 = resume_req(&r2_id, r.path(), logs.path());
+        req2.chain = Some(vec!["claude".to_string()]);
+        req2.accept = Some("test -f a.txt && test -f b.txt && grep -q fixed state.txt".to_string());
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req2,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+        let r3 = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == r2_id.as_str())
+            .unwrap();
+        assert_eq!(r3["base"], original_base);
+        let b3 = r3["branch"].as_str().unwrap();
+        let changed = git(
+            r.path(),
+            &["diff", "--name-only", &format!("{original_base}..{b3}")],
+        );
+        assert!(
+            changed.contains("a.txt") && changed.contains("b.txt") && changed.contains("state.txt"),
+            "{changed}"
+        );
+        // Also verify remote preflight sees carried-over work directly via check command passing
+        // only when a.txt exists (fails on original_base).
+        let mut req3 = resume_req(&r2_id, r.path(), logs.path());
+        req3.accept = Some("test -f a.txt && test -f b.txt".to_string());
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req3,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text3 = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text3}");
+        assert!(
+            text3.contains("already passes before any agent ran"),
+            "remote preflight should check carried-over work, not original base: {text3}"
+        );
+    }
+
+    #[test]
+    fn continue_hint_is_printed_only_when_not_accepted_and_logged() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+
+        // No log_root -> no Continue hint.
+        let o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        assert!(!String::from_utf8(out).unwrap().contains("Continue:"));
+
+        // Interrupted with log_root -> Continue hint.
+        let stop = StopFlag::new();
+        stop.request(130);
+        let mut o_int = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o_int.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_with_stop(&mut out, bin.path().as_os_str(), &o_int, &stop),
+            130
+        );
+        let text = String::from_utf8(out).unwrap();
+        // Stopped before worktree/record created, so no Continue hint here.
+        assert!(!text.contains("Continue:"), "{text}");
+
+        // Interrupted during a stage with log_root -> Continue hint.
+        let rec = tempfile::tempdir().unwrap();
+        let started = rec.path().join("started");
+        script(
+            bin.path(),
+            "agy",
+            &format!("touch '{}'; sleep 30", started.display()),
+        );
+        let stop = StopFlag::new();
+        let mut o_mid = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o_mid.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !started.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if started.exists() {
+                    stop.request(130);
+                }
+            });
+            run_with_stop(&mut out, bin.path().as_os_str(), &o_mid, &stop)
+        });
+        assert_eq!(code, 130);
+        let text = String::from_utf8(out).unwrap();
+        let id_mid = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains("Interrupted.")
+                && text.contains(&format!("Continue:  pipishrimp relay --resume {id_mid}")),
+            "{text}"
+        );
+
+        // Out of usage with passing check -> Not finished + Continue hint.
+        let logs2 = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "claude",
+            "echo fixed > state.txt; echo 'Error: usage limit reached' >&2; exit 1",
+        );
+        let mut o_ou = opts(r.path(), &["claude"], Duration::from_secs(10));
+        o_ou.log_root = Some(logs2.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o_ou), 1);
+        let text = String::from_utf8(out).unwrap();
+        let id = crate::relay_log::runs(logs2.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains("Not finished:")
+                && text.contains(&format!("Continue:  pipishrimp relay --resume {id}")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn resume_carries_untracked_files_when_show_untracked_is_no() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let old_wt = PathBuf::from(first["worktree"].as_str().unwrap());
+
+        git(&old_wt, &["config", "status.showUntrackedFiles", "no"]);
+        std::fs::write(old_wt.join("new_file.txt"), "hello\n").unwrap();
+
+        let mut req = resume_req(&first_id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let resumed = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == first_id.as_str())
+            .unwrap();
+        let new_wt = PathBuf::from(resumed["worktree"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(new_wt.join("new_file.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[test]
+    fn resume_notes_commits_and_dirt_on_other_branch_or_detached_head() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let old_wt = PathBuf::from(first["worktree"].as_str().unwrap());
+        let old_tip = git(&old_wt, &["rev-parse", "HEAD"]).trim().to_string();
+
+        // Other branch, 0 commits ahead, clean -> NO note.
+        git(&old_wt, &["checkout", "-q", "-b", "same-clean"]);
+        let mut req = resume_req(&first_id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("old worktree"), "{text}");
+
+        // Other branch, 2 commits ahead, clean -> names branch, count, git merge; no uncommitted.
+        std::fs::write(old_wt.join("c1.txt"), "1\n").unwrap();
+        git(&old_wt, &["add", "c1.txt"]);
+        git(&old_wt, &["commit", "-q", "-m", "c1"]);
+        std::fs::write(old_wt.join("c2.txt"), "2\n").unwrap();
+        git(&old_wt, &["add", "c2.txt"]);
+        git(&old_wt, &["commit", "-q", "-m", "c2"]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("same-clean")
+                && text.contains("2 commits")
+                && text.contains("git merge same-clean"),
+            "{text}"
+        );
+        assert!(!text.contains("uncommitted"), "{text}");
+
+        // Detached HEAD, 1 commit ahead, plus dirty file -> names sha, count, git merge, uncommitted.
+        git(&old_wt, &["checkout", "-q", "--detach", &old_tip]);
+        std::fs::write(old_wt.join("d1.txt"), "d1\n").unwrap();
+        git(&old_wt, &["add", "d1.txt"]);
+        git(&old_wt, &["commit", "-q", "-m", "d1"]);
+        let detached_sha = git(&old_wt, &["rev-parse", "HEAD"]).trim().to_string();
+        std::fs::write(old_wt.join("dirty.txt"), "dirty\n").unwrap();
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(&detached_sha)
+                && text.contains("1 commit")
+                && text.contains(&format!("git merge {detached_sha}"))
+                && text.contains("uncommitted"),
+            "{text}"
+        );
+
+        // Other branch, 0 commits ahead, dirty only -> mentions uncommitted, not commits.
+        git(
+            &old_wt,
+            &["checkout", "-q", "-f", "-b", "same-dirty", &old_tip],
+        );
+        std::fs::write(old_wt.join("dirty2.txt"), "dirty\n").unwrap();
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("were not carried over"), "{text}");
+        assert!(
+            !text.contains("commit not on") && !text.contains("commits not on"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn resume_notes_new_nested_repo_and_dirty_submodule() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let sub_src = tempfile::tempdir().unwrap();
+        std::fs::write(sub_src.path().join("s.txt"), "sub\n").unwrap();
+        git(sub_src.path(), &["init", "-q"]);
+        git(sub_src.path(), &["add", "-A"]);
+        git(sub_src.path(), &["commit", "-q", "-m", "sub base"]);
+        git(
+            r.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &sub_src.path().to_string_lossy(),
+                "submod",
+            ],
+        );
+        git(r.path(), &["commit", "-q", "-m", "add submod"]);
+
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let old_wt = PathBuf::from(first["worktree"].as_str().unwrap());
+
+        // Populate submodule in old_wt and dirty it (only dirty thing in old_wt).
+        git(
+            &old_wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "-q",
+            ],
+        );
+        std::fs::write(old_wt.join("submod/s.txt"), "changed\n").unwrap();
+        // The note must not depend on this setting.
+        git(&old_wt, &["config", "diff.ignoreSubmodules", "all"]);
+        let mut req = resume_req(&first_id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("submod") && text.contains(&old_wt.display().to_string()),
+            "{text}"
+        );
+
+        // Also add a new nested repo with a commit.
+        let nested = old_wt.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("n.txt"), "n\n").unwrap();
+        git(&nested, &["init", "-q"]);
+        git(&nested, &["add", "-A"]);
+        git(&nested, &["commit", "-q", "-m", "nested"]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text2 = String::from_utf8(out).unwrap();
+        assert!(
+            text2.contains("nested")
+                && text2.contains("submod")
+                && text2.contains(&old_wt.display().to_string()),
+            "{text2}"
+        );
+    }
+
+    #[test]
+    fn resume_notes_a_nested_repo_an_earlier_stage_committed() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git init -q lib && cd lib && echo a > f && git add f && git -c user.name=a -c user.email=a@a commit -qm s",
+        );
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let old_wt = PathBuf::from(first["worktree"].as_str().unwrap());
+        assert_eq!(git(&old_wt, &["status", "--porcelain"]).trim(), "");
+
+        let mut req = resume_req(&first_id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("note: lib is a submodule or nested repository"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn resume_continues_when_git_add_fails_on_empty_nested_repo() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let old_wt = PathBuf::from(first["worktree"].as_str().unwrap());
+
+        git(&old_wt, &["init", "-q", "empty_nested"]);
+        std::fs::write(old_wt.join("keep.txt"), "kept\n").unwrap();
+
+        let mut req = resume_req(&first_id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("could not be staged")
+                && text.contains("empty_nested")
+                && text.contains(&old_wt.display().to_string()),
+            "{text}"
+        );
+        let resumed = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == first_id.as_str())
+            .unwrap();
+        let new_wt = PathBuf::from(resumed["worktree"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(new_wt.join("keep.txt")).unwrap(),
+            "kept\n"
+        );
+    }
+
+    #[test]
+    fn resume_carries_over_unfinished_merge_and_names_conflict_files() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let first = crate::relay_log::runs(logs.path())[0].clone();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        let old_branch = first["branch"].as_str().unwrap().to_string();
+        let old_wt = PathBuf::from(first["worktree"].as_str().unwrap());
+
+        git(&old_wt, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(old_wt.join("state.txt"), "from-side\n").unwrap();
+        git(&old_wt, &["add", "state.txt"]);
+        git(&old_wt, &["commit", "-q", "-m", "side"]);
+        git(&old_wt, &["checkout", "-q", &old_branch]);
+        std::fs::write(old_wt.join("state.txt"), "from-ours\n").unwrap();
+        git(&old_wt, &["add", "state.txt"]);
+        git(&old_wt, &["commit", "-q", "-m", "ours"]);
+        let _ = git(&old_wt, &["merge", "side"]);
+
+        let mut req = resume_req(&first_id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("conflict markers") && text.contains("state.txt"),
+            "{text}"
+        );
+        let resumed = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == first_id.as_str())
+            .unwrap();
+        let new_branch = resumed["branch"].as_str().unwrap();
+        let carried_tip = git(r.path(), &["rev-parse", &format!("{new_branch}~1")])
+            .trim()
+            .to_string();
+        let content = git(r.path(), &["show", &format!("{carried_tip}:state.txt")]);
+        assert!(content.contains("<<<<<<<"), "{content}");
+    }
+
+    #[test]
+    fn accept_check_dirt_is_restored_except_when_stage_not_taken() {
+        let bin = tempfile::tempdir().unwrap();
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        // Files the check created must be seen with this setting too.
+        git(r.path(), &["config", "status.showUntrackedFiles", "no"]);
+
+        // (a) Run ends without acceptance after a taken stage whose check wrote a file -> restored.
+        script(bin.path(), "agy", "echo attempt > attempt.txt");
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "echo dirt > check_dirty.txt; echo changed > state.txt; exit 1".into();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let r1 = crate::relay_log::runs(logs.path())[0].clone();
+        let wt1 = PathBuf::from(r1["worktree"].as_str().unwrap());
+        assert!(!wt1.join("check_dirty.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(wt1.join("state.txt")).unwrap(),
+            "broken\n"
+        );
+
+        // (a2) The same when the check only created a file.
+        let mut o_new = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o_new.accept = "echo dirt > check_dirty.txt; exit 1".into();
+        let logs_new = tempfile::tempdir().unwrap();
+        o_new.log_root = Some(logs_new.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o_new), 1);
+        let r_new = crate::relay_log::runs(logs_new.path())[0].clone();
+        let wt_new = PathBuf::from(r_new["worktree"].as_str().unwrap());
+        assert!(!wt_new.join("check_dirty.txt").exists());
+
+        // (b) Stage check interrupted after writing a file -> restored.
+        let rec = tempfile::tempdir().unwrap();
+        let stage_started = rec.path().join("stage_check_started");
+        let mut o_int = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o_int.accept = format!(
+            "if [ -f attempt.txt ]; then echo dirt > check_dirty.txt; touch '{}'; sleep 30; fi; exit 1",
+            stage_started.display()
+        );
+        let logs_int = tempfile::tempdir().unwrap();
+        o_int.log_root = Some(logs_int.path().to_path_buf());
+        let stop = StopFlag::new();
+        let mut out = Vec::new();
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !stage_started.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if stage_started.exists() {
+                    stop.request(130);
+                }
+            });
+            run_with_stop(&mut out, bin.path().as_os_str(), &o_int, &stop)
+        });
+        assert_eq!(code, 130);
+        let r2 = crate::relay_log::runs(logs_int.path())[0].clone();
+        assert_eq!(r2["stages"].as_array().unwrap().len(), 1, "{r2}");
+        let wt2 = PathBuf::from(r2["worktree"].as_str().unwrap());
+        assert!(!wt2.join("check_dirty.txt").exists());
+
+        // (c) Preflight check interrupted after writing a file -> restored.
+        let pre_started = rec.path().join("pre_check_started");
+        let mut o_pre = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o_pre.accept = format!(
+            "echo dirt > pre_dirty.txt; touch '{}'; sleep 30",
+            pre_started.display()
+        );
+        let logs_pre = tempfile::tempdir().unwrap();
+        o_pre.log_root = Some(logs_pre.path().to_path_buf());
+        let stop2 = StopFlag::new();
+        let mut out = Vec::new();
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !pre_started.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if pre_started.exists() {
+                    stop2.request(130);
+                }
+            });
+            run_with_stop(&mut out, bin.path().as_os_str(), &o_pre, &stop2)
+        });
+        assert_eq!(code, 130);
+        let r3 = crate::relay_log::runs(logs_pre.path())[0].clone();
+        let wt3 = PathBuf::from(r3["worktree"].as_str().unwrap());
+        assert!(!wt3.join("pre_dirty.txt").exists());
+
+        // (d) Stage not taken (CommitFailed) -> agent's dirty file must NOT be restored.
+        git(
+            r.path(),
+            &["config", "--unset", "status.showUntrackedFiles"],
+        );
+        script(
+            bin.path(),
+            "agy",
+            "git init -q empty_nested; echo agent > agent.txt",
+        );
+        let logs_cf = tempfile::tempdir().unwrap();
+        let mut o_cf = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o_cf.log_root = Some(logs_cf.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o_cf), 1);
+        let r_cf = crate::relay_log::runs(logs_cf.path())[0].clone();
+        let wt_cf = PathBuf::from(r_cf["worktree"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(wt_cf.join("agent.txt")).unwrap(),
+            "agent\n"
+        );
+    }
+
+    #[test]
+    fn resume_of_resumed_run_with_no_stages_keeps_origin_unless_carried_over() {
+        let bin = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        let ssh_count = rem_root.path().join("ssh_count");
+        script(
+            bin.path(),
+            "ssh",
+            &format!(
+                "n=$(cat '{0}' 2>/dev/null || echo 0)\n\
+n=$((n + 1))\n\
+echo \"$n\" > '{0}'\n\
+if [ \"$n\" -ge 2 ]; then exit 255; fi\n\
+while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; break ;;\n    *) break ;;\n  esac\ndone\nhost=\"$1\"\nshift\nexec sh -c \"$*\"",
+                ssh_count.display()
+            ),
+        );
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let logs = tempfile::tempdir().unwrap();
+
+        // Prepare origin run A with clean last stage, check unanswered, no preflight.
+        git(r.path(), &["branch", "relay/origin", &base]);
+        let wt_tmp = tempfile::tempdir().unwrap();
+        let wt_a = wt_tmp.path().join("wt-a");
+        git(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &wt_a.to_string_lossy(),
+                "relay/origin",
+            ],
+        );
+        std::fs::write(wt_a.join("state.txt"), "fixed\n").unwrap();
+        git(&wt_a, &["add", "state.txt"]);
+        git(&wt_a, &["commit", "-q", "-m", "fix"]);
+        write_run_json(
+            logs.path(),
+            "relay-origin",
+            &json!({
+                "id": "relay-origin", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/origin", "worktree": wt_a.display().to_string(),
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "finished", "exit": 0,
+                    "timed_out": false, "stalled": false, "ended_early": false,
+                    "result_error": false, "out_of_usage": false, "usage_limit": null,
+                    "accepted": false, "accept_timed_out": false,
+                    "accept_unavailable": "ssh exited 255", "settled": "Ours",
+                    "check_secs": 1, "files": 1,
+                }],
+            }),
+        );
+
+        // B = resume A with remote host unavailable during preflight (stages: [], no carry-over).
+        std::fs::write(&ssh_count, "0").unwrap();
+        let mut req_b = resume_req("relay-origin", r.path(), logs.path());
+        req_b.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req_b,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
+        let b = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == "relay-origin")
+            .unwrap();
+        let b_id = b["id"].as_str().unwrap().to_string();
+        assert!(b["stages"].as_array().unwrap().is_empty());
+
+        // C = resume B (run locally since fakehost ssh fails).
+        let mut b_local = b.clone();
+        b_local.as_object_mut().unwrap().remove("accept_host");
+        write_run_json(logs.path(), &b_id, &b_local);
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req(&b_id, r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("without another agent"), "{text}");
+        assert!(!text.contains("stage 1"), "{text}");
+
+        // Same case, but with an untracked file in A's old worktree -> an agent MUST run.
+        std::fs::write(&ssh_count, "0").unwrap();
+        std::fs::write(wt_a.join("untracked.txt"), "extra\n").unwrap();
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req_b,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
+        let b2 = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == "relay-origin" && v["carried_over"] == true)
+            .unwrap();
+        let b2_id = b2["id"].as_str().unwrap().to_string();
+        let mut b2_local = b2.clone();
+        b2_local.as_object_mut().unwrap().remove("accept_host");
+        write_run_json(logs.path(), &b2_id, &b2_local);
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req(&b2_id, r.path(), logs.path()),
+        );
+        let text2 = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text2}");
+        assert!(text2.contains("stage 1"), "{text2}");
+        assert!(!text2.contains("without another agent"), "{text2}");
+
+        // Also: exhausted agent from origin survives a resumed run that ended before stage 1.
+        let future = default_now_secs() + 3600;
+        write_run_json(
+            logs.path(),
+            "relay-ex-origin",
+            &json!({
+                "id": "relay-ex-origin", "started": 2_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy", "cursor-agent"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/origin", "worktree": "/no/such/wt",
+                "exhausted": { "agy": future },
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "exit 1", "exit": 1,
+                    "out_of_usage": true, "usage_limit": "usage limit reached",
+                    "resets_at": future, "accepted": false, "files": 0,
+                }],
+            }),
+        );
+        write_run_json(
+            logs.path(),
+            "relay-ex-empty",
+            &json!({
+                "id": "relay-ex-empty", "started": 2_500, "finished": false, "interrupted": true,
+                "accepted": null, "resumed_from": "relay-ex-origin",
+                "task": "make state.txt say fixed", "chain": ["agy", "cursor-agent"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/origin", "worktree": "/no/such/wt",
+                "stages": [],
+            }),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-ex-empty", r.path(), logs.path()),
+        );
+        let text3 = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text3}");
+        assert!(text3.contains("skipping agy"), "{text3}");
+    }
+
+    #[test]
+    fn resume_keeps_exhausted_agents_across_skipped_runs() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo 'Error: usage limit reached, resets in 2h' >&2; exit 1",
+        );
+        script(bin.path(), "cursor-agent", "exit 1");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let r1 = crate::relay_log::runs(logs.path())[0].clone();
+        let r1_id = r1["id"].as_str().unwrap().to_string();
+        assert!(r1["exhausted"]["agy"].is_i64(), "{r1}");
+
+        // Resume 1 skips `agy` (leaves no stage for it) and fails on `cursor-agent`.
+        let mut out = Vec::new();
+        assert_eq!(
+            run_resume(
+                &mut out,
+                bin.path().as_os_str(),
+                &resume_req(&r1_id, r.path(), logs.path())
+            ),
+            1
+        );
+        let t1 = String::from_utf8(out).unwrap();
+        assert!(t1.contains("skipping agy"), "{t1}");
+        let r2 = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == r1_id.as_str())
+            .unwrap();
+        let r2_id = r2["id"].as_str().unwrap().to_string();
+        assert!(r2["exhausted"]["agy"].is_i64(), "{r2}");
+
+        // Resume 2 must still skip `agy` using `r2["exhausted"]`.
+        let mut out = Vec::new();
+        assert_eq!(
+            run_resume(
+                &mut out,
+                bin.path().as_os_str(),
+                &resume_req(&r2_id, r.path(), logs.path())
+            ),
+            1
+        );
+        let t2 = String::from_utf8(out).unwrap();
+        assert!(t2.contains("skipping agy"), "{t2}");
+    }
+
+    #[test]
+    fn resume_replays_out_of_usage_guard_across_stages() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt; exit 1");
+        let r = repo();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        git(r.path(), &["branch", "relay/guard", &base]);
+        let logs = tempfile::tempdir().unwrap();
+
+        // Stage 1 out of usage while check passed, stage 2 unclean -> guard MUST remain set.
+        write_run_json(
+            logs.path(),
+            "relay-guard-on",
+            &json!({
+                "id": "relay-guard-on", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/guard", "worktree": "/no/such/wt",
+                "stages": [
+                    {
+                        "n": 1, "agent": "claude", "how": "exit 1", "exit": 1,
+                        "out_of_usage": true, "usage_limit": "usage limit reached",
+                        "accepted": true, "files": 1,
+                    },
+                    {
+                        "n": 2, "agent": "agy", "how": "exit 1", "exit": 1,
+                        "out_of_usage": false, "accepted": true, "files": 0,
+                    },
+                ],
+            }),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-guard-on", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("Not finished: claude"), "{text}");
+
+        // Stage 1 out of usage while check passed, stage 2 clean finish -> guard cleared.
+        write_run_json(
+            logs.path(),
+            "relay-guard-off",
+            &json!({
+                "id": "relay-guard-off", "started": 2_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/guard", "worktree": "/no/such/wt",
+                "stages": [
+                    {
+                        "n": 1, "agent": "claude", "how": "exit 1", "exit": 1,
+                        "out_of_usage": true, "usage_limit": "usage limit reached",
+                        "accepted": true, "files": 1,
+                    },
+                    {
+                        "n": 2, "agent": "agy", "how": "finished", "exit": 0,
+                        "timed_out": false, "stalled": false, "ended_early": false,
+                        "result_error": false, "out_of_usage": false, "usage_limit": null,
+                        "accepted": false, "files": 1,
+                    },
+                ],
+            }),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-guard-off", r.path(), logs.path()),
+        );
+        let text2 = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text2}");
+        assert!(text2.contains("Accepted"), "{text2}");
+    }
+
+    /// A run record on `relay/guard` whose only stage ran out of usage with the check passed.
+    fn write_out_of_usage_run(logs: &Path, repo: &Path, id: &str) {
+        let base = git(repo, &["rev-parse", "HEAD"]).trim().to_string();
+        git(repo, &["branch", "relay/guard", &base]);
+        write_run_json(
+            logs,
+            id,
+            &json!({
+                "id": id, "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": repo.display().to_string(),
+                "base": base, "branch": "relay/guard", "worktree": "/no/such/wt",
+                "stages": [{
+                    "n": 1, "agent": "claude", "how": "exit 1", "exit": 1,
+                    "out_of_usage": true, "usage_limit": "usage limit reached",
+                    "accepted": true, "files": 1,
+                }],
+            }),
+        );
+    }
+
+    #[test]
+    fn resume_of_a_resume_keeps_the_out_of_usage_guard() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo fixed > state.txt; echo more >> more.txt; exit 1",
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        write_out_of_usage_run(logs.path(), r.path(), "guard-a");
+
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("guard-a", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let second = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == "guard-a")
+            .unwrap();
+        assert_eq!(second["usage_guard"]["agent"], "claude", "{second}");
+        assert_eq!(second["usage_guard"]["passed"], true, "{second}");
+
+        let second_id = second["id"].as_str().unwrap();
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req(second_id, r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("Not finished: claude"), "{text}");
+    }
+
+    #[test]
+    fn resume_with_another_accept_drops_the_recorded_out_of_usage_pass() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo done > done.txt; exit 1");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        write_out_of_usage_run(logs.path(), r.path(), "guard-other");
+
+        let mut req = resume_req("guard-other", r.path(), logs.path());
+        req.accept = Some("test -f done.txt".to_string());
+        let mut out = Vec::new();
+        let code = run_resume(&mut out, bin.path().as_os_str(), &req);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("Accepted"), "{text}");
+    }
+
+    #[test]
+    fn stage_check_early_returns_record_out_of_usage_and_resets_at() {
+        let bin = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        let fail_flag = rem_root.path().join("fail_ssh");
+        script(
+            bin.path(),
+            "ssh",
+            &format!(
+                "if [ -f '{}' ]; then exit 255; fi\n\
+while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; break ;;\n    *) break ;;\n  esac\ndone\nhost=\"$1\"\nshift\nexec sh -c \"$*\"",
+                fail_flag.display()
+            ),
+        );
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "touch '{}'; echo 'Error: usage limit reached, resets in 2h' >&2; exit 1",
+                fail_flag.display()
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+
+        // (a) accept_unavailable early return.
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_inner(
+                &mut out,
+                bin.path().as_os_str(),
+                &o,
+                &StopFlag::new(),
+                &fast_clock()
+            ),
+            1
+        );
+        let r_unavail = crate::relay_log::runs(logs.path())[0].clone();
+        let s1 = &r_unavail["stages"][0];
+        assert_eq!(s1["out_of_usage"], true, "{s1}");
+        assert!(s1["resets_at"].is_i64(), "{s1}");
+        assert_eq!(r_unavail["exhausted"]["agy"], s1["resets_at"]);
+
+        // (b) accept_interrupted early return.
+        let started = rem_root.path().join("int_accept_started");
+        let agent_ran = rem_root.path().join("agent_ran");
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "touch '{}'; echo 'Error: usage limit reached, resets in 2h' >&2; exit 1",
+                agent_ran.display()
+            ),
+        );
+        let logs2 = tempfile::tempdir().unwrap();
+        let mut o2 = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o2.accept = format!(
+            "if [ -f '{}' ]; then touch '{}'; sleep 30; fi; exit 1",
+            agent_ran.display(),
+            started.display()
+        );
+        o2.log_root = Some(logs2.path().to_path_buf());
+        let stop = StopFlag::new();
+        let mut out = Vec::new();
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !started.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if started.exists() {
+                    stop.request(130);
+                }
+            });
+            run_with_stop(&mut out, bin.path().as_os_str(), &o2, &stop)
+        });
+        assert_eq!(code, 130);
+        let r_int = crate::relay_log::runs(logs2.path())[0].clone();
+        let s_int = &r_int["stages"][0];
+        assert_eq!(s_int["out_of_usage"], true, "{s_int}");
+        assert!(s_int["resets_at"].is_i64(), "{s_int}");
+        assert_eq!(r_int["exhausted"]["agy"], s_int["resets_at"]);
+    }
+
+    #[test]
+    fn resume_keeps_agent_adopted_branches_that_are_ancestors() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q -b feat && echo p1 > p1.txt && git add p1.txt && git commit -q -m p1",
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            "git checkout -q feat && echo fixed > state.txt && git add state.txt && git commit -q -m fix",
+        );
+        script(bin.path(), "claude", "echo nope > nope.txt");
+        let r = repo();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let logs = tempfile::tempdir().unwrap();
+
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let r1 = crate::relay_log::runs(logs.path())[0].clone();
+        let r1_id = r1["id"].as_str().unwrap().to_string();
+        assert_eq!(r1["adopted"], json!(["feat"]));
+
+        // Resume of resume passes `adopted` along when no new branch is made.
+        let mut req2 = resume_req(&r1_id, r.path(), logs.path());
+        req2.chain = Some(vec!["claude".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req2), 1);
+        let r2 = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == r1_id.as_str() && v["accepted"] == false)
+            .unwrap();
+        assert_eq!(r2["adopted"], json!(["feat"]));
+
+        // Diverged and deleted branches are dropped when resuming.
+        git(r.path(), &["branch", "diverged", &base]);
+        let div_wt = tempfile::tempdir().unwrap();
+        git(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &div_wt.path().join("dw").to_string_lossy(),
+                "diverged",
+            ],
+        );
+        std::fs::write(div_wt.path().join("dw/div.txt"), "d\n").unwrap();
+        git(&div_wt.path().join("dw"), &["add", "div.txt"]);
+        git(&div_wt.path().join("dw"), &["commit", "-q", "-m", "div"]);
+        let mut modified = r1.clone();
+        modified["id"] = json!("relay-adopted-filter");
+        modified["adopted"] = json!(["feat", "diverged", "gone"]);
+        write_run_json(logs.path(), "relay-adopted-filter", &modified);
+        let mut req3 = resume_req("relay-adopted-filter", r.path(), logs.path());
+        req3.chain = Some(vec!["claude".to_string()]);
+        let mut out = Vec::new();
+        assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req3), 1);
+        let r3 = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == "relay-adopted-filter")
+            .unwrap();
+        assert_eq!(r3["adopted"], json!(["feat"]));
+
+        // Resume of the resume, with the agent returning to `feat`: it is still the agent's
+        // branch, not the user's.
+        let r2_id = r2["id"].as_str().unwrap().to_string();
+        let mut req4 = resume_req(&r2_id, r.path(), logs.path());
+        req4.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        let code = run_resume(&mut out, bin.path().as_os_str(), &req4);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("your branch feat"), "{text}");
+    }
+
+    #[test]
+    fn resume_with_different_accept_runs_agent() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        git(r.path(), &["branch", "relay/diffacc", &base]);
+        let wt_tmp = tempfile::tempdir().unwrap();
+        let wt_dir = wt_tmp.path().join("old");
+        git(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &wt_dir.to_string_lossy(),
+                "relay/diffacc",
+            ],
+        );
+        std::fs::write(wt_dir.join("state.txt"), "fixed\n").unwrap();
+        git(&wt_dir, &["add", "state.txt"]);
+        git(&wt_dir, &["commit", "-q", "-m", "fix"]);
+        let logs = tempfile::tempdir().unwrap();
+        write_run_json(
+            logs.path(),
+            "relay-diffacc",
+            &json!({
+                "id": "relay-diffacc", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/diffacc", "worktree": wt_dir.display().to_string(),
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "finished", "exit": 0,
+                    "timed_out": false, "stalled": false, "ended_early": false,
+                    "result_error": false, "out_of_usage": false, "usage_limit": null,
+                    "accepted": false, "accept_timed_out": false,
+                    "accept_unavailable": "ssh exited 255", "settled": "Ours",
+                    "check_secs": 1, "files": 1,
+                }],
+            }),
+        );
+        let mut req = resume_req("relay-diffacc", r.path(), logs.path());
+        req.accept = Some("true".to_string());
+        let mut out = Vec::new();
+        let code = run_resume(&mut out, bin.path().as_os_str(), &req);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("stage 1"), "{text}");
+        assert!(!text.contains("without another agent"), "{text}");
+    }
+
+    #[test]
+    fn resume_checks_how_when_result_error_is_absent() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        git(r.path(), &["branch", "relay/legacy-re", &base]);
+        let wt_tmp = tempfile::tempdir().unwrap();
+        let wt_dir = wt_tmp.path().join("old");
+        git(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                &wt_dir.to_string_lossy(),
+                "relay/legacy-re",
+            ],
+        );
+        std::fs::write(wt_dir.join("state.txt"), "fixed\n").unwrap();
+        git(&wt_dir, &["add", "state.txt"]);
+        git(&wt_dir, &["commit", "-q", "-m", "fix"]);
+        let logs = tempfile::tempdir().unwrap();
+
+        // Absent result_error + how == "finished" -> clean, accepts without agent.
+        write_run_json(
+            logs.path(),
+            "relay-no-re-ok",
+            &json!({
+                "id": "relay-no-re-ok", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/legacy-re", "worktree": wt_dir.display().to_string(),
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "finished", "exit": 0,
+                    "timed_out": false, "stalled": false, "ended_early": false,
+                    "out_of_usage": false, "usage_limit": null,
+                    "accepted": false, "accept_timed_out": false,
+                    "accept_unavailable": "ssh exited 255", "settled": "Ours",
+                    "check_secs": 1, "files": 1,
+                }],
+            }),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-no-re-ok", r.path(), logs.path()),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("without another agent"), "{text}");
+
+        // Absent result_error + how != "finished" -> NOT clean, runs an agent.
+        write_run_json(
+            logs.path(),
+            "relay-no-re-unk",
+            &json!({
+                "id": "relay-no-re-unk", "started": 2_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/legacy-re", "worktree": wt_dir.display().to_string(),
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "interrupted (SIGINT) (acceptance interrupted)",
+                    "exit": 0, "timed_out": false, "stalled": false, "ended_early": false,
+                    "interrupted": true, "out_of_usage": false, "usage_limit": null,
+                    "accepted": false, "accept_timed_out": false, "settled": "Ours",
+                    "check_secs": 1, "files": 1,
+                }],
+            }),
+        );
+        let mut out = Vec::new();
+        let code = run_resume(
+            &mut out,
+            bin.path().as_os_str(),
+            &resume_req("relay-no-re-unk", r.path(), logs.path()),
+        );
+        let text2 = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text2}");
+        assert!(text2.contains("stage 1"), "{text2}");
+        assert!(!text2.contains("without another agent"), "{text2}");
+    }
+
+    #[test]
+    fn finish_remote_unavailable_points_to_continue_when_logged() {
+        let r = repo();
+        let wt = Worktree::create(r.path()).unwrap();
+        let host = AcceptHost::parse("fakehost:/tmp/repo").unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(logs.path(), &wt.branch, json!({ "task": "t" }));
+        let mut out = Vec::new();
+        assert_eq!(
+            finish_remote_unavailable(&mut out, &wt, &host, "ssh down", &mut log),
+            1
+        );
+        let with_log = String::from_utf8(out).unwrap();
+        assert!(with_log.contains("Continue:"), "{with_log}");
+        assert!(
+            !with_log.contains("re-run `pipishrimp relay`"),
+            "{with_log}"
+        );
+
+        let mut no_log = None;
+        let mut out2 = Vec::new();
+        assert_eq!(
+            finish_remote_unavailable(&mut out2, &wt, &host, "ssh down", &mut no_log),
+            1
+        );
+        let without_log = String::from_utf8(out2).unwrap();
+        assert!(
+            without_log.contains("re-run `pipishrimp relay`"),
+            "{without_log}"
+        );
+        assert!(!without_log.contains("Continue:"), "{without_log}");
     }
 }

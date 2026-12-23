@@ -527,6 +527,27 @@ The logs contain your task text and whatever the agents printed, so they stay on
   files do not count as changes. A run whose process cannot be checked is left alone. After `--yes` removes a
   worktree, a stripped record goes the next time a relay starts.
 
+**Resuming a run (`--resume`).** When a relay ends without an accepted result and has a record, it prints
+`Continue:  pipishrimp relay --resume <id>`. `RUN` is a run id, a unique prefix, or `last` (the newest run of
+this repository).
+
+- A resume is a new run: new id, branch, worktree and record (`resumed_from`). The old branch, worktree, index
+  and record are only read.
+- The task comes from the old record; giving a `PROMPT` is an error. Every other option keeps the old run's
+  value unless you give it again. The run works in the same repository and subdirectory, wherever you start it.
+- It refuses (exit 2) a run that is unknown, ambiguous, still running, already accepted (it prints the
+  `git merge` command), or whose branch or repository is gone.
+- The new branch starts at the tip of the old one. Uncommitted changes in the old worktree (new files too, not
+  ignored ones) are added as one commit. Relay prints a note about whatever it cannot carry: commits on another
+  branch or a detached commit (with the `git merge` command), contents of nested repositories and submodules,
+  paths git refuses. It also names files that may hold conflict markers.
+- The acceptance command runs first, on the carried-over work. If only the check was missing (the last stage
+  finished cleanly, the host was unavailable or you stopped relay during the check, nothing uncommitted was
+  carried over, `--accept` is the same), a pass accepts the run without starting an agent.
+- Otherwise the chain starts from its first agent with the hand-off packet. Agents that are still out of usage
+  are skipped, or waited for with `--wait-for-limit`. `base` stays the original one, so the review diff shows
+  all the work.
+
 ### Teaching Claude the relay workflow
 
 ```sh
