@@ -721,4 +721,6 @@ Times include the check.
 - **Upgrading.** Runs left by the released 0.1.14 were listed, resumed (with an uncommitted file) and cleaned up by the new version, with a stand-in agent.
 - **One more review, of the parts together.** After eleven batches it still found six real defects between them, and all six were reproduced with the real program. The worst: `relay-clean --yes` deleted the only copy of a repository that an agent had made inside its worktree, because git showed a clean tree.
 
+- **A wrong check costs repairs.** In the last batch a stand-in `ssh` of the drill was broken. Claude changed correct code twice more because the check kept failing, 241 s for nothing. Relay cannot tell a broken check from broken work; the person who writes the check has to see it pass once.
+
 **Limits.** `--resume` has not been tried with a real agent, only with stand-ins. Nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.
