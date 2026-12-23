@@ -15,7 +15,7 @@ description: >-
 `pipishrimp relay` needs no API key of its own: the agents it starts use their own logins and plans.
 
 ## Before you start
-1. `pipishrimp --version` (this skill matches 0.1.13 and later) and `pipishrimp agents` (which agents are installed here).
+1. `pipishrimp --version` (this skill matches 0.1.14 and later) and `pipishrimp agents` (which agents are installed here).
 2. The agents must be installed and signed in on this machine. relay only drives agents with checked unattended
    flags: `agy`, `cursor-agent`, `claude`, and `grok` (SuperGrok / xAI login).
 3. Work from a git checkout. relay starts from the **last commit**: uncommitted changes are not carried over.
@@ -23,10 +23,10 @@ description: >-
 ## Run one task
 ```bash
 cd <git checkout>
-pipishrimp relay - --chain agy,grok:grok-4.7 --stage-timeout 2400 \
+pipishrimp relay - --chain agy,grok:grok-4.7 --repair 2 --stage-timeout 2400 \
   --accept '<shell command that exits 0 when the work is right>' < prompt.md > relay.log 2>&1
 ```
-Run it in the background. `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
+Run it in the background. When this machine cannot build the project, add `--accept-host` (**Remote checks**). `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
 work, so a live run shows what the agent is doing. `pipishrimp relay-status` (a run id, or none for every current relay; `--json`) shows what each agent is
 doing, how long it has been quiet, and files changed so far (`--here`: only this repository's runs). After the agent stops, status says "checking the
 result" while relay commits and runs `--accept`. relay makes its own worktree and branch `relay/<id>`,
