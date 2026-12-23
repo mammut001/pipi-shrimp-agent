@@ -653,6 +653,14 @@ pub(crate) fn compact_duration(secs: u64) -> String {
     }
 }
 
+/// Format a stage's agent and acceptance-check times for stage lines.
+pub(crate) fn format_stage_times(agent_secs: u64, check_secs: Option<u64>) -> String {
+    match check_secs {
+        Some(check) => format!("agent {agent_secs}s, check {check}s"),
+        None => format!("agent {agent_secs}s"),
+    }
+}
+
 pub(crate) fn ago(secs: u64) -> String {
     format!("{} ago", compact_duration(now().saturating_sub(secs)))
 }
@@ -943,13 +951,16 @@ pub fn show<W: Write>(
         } else {
             "FAILED".to_string()
         };
+        let times = match s["agent_secs"].as_u64() {
+            Some(agent_secs) => format_stage_times(agent_secs, s["check_secs"].as_u64()),
+            None => format!("{}s", s["secs"]),
+        };
         let _ = writeln!(
             w,
-            "stage {}  {:<13}{repair_note} {}, {}s, {} file(s) changed, acceptance: {verdict}{}",
+            "stage {}  {:<13}{repair_note} {}, {times}, {} file(s) changed, acceptance: {verdict}{}",
             s["n"],
             one_line(s["agent"].as_str().unwrap_or("?"), usize::MAX),
             s["how"].as_str().unwrap_or("?"),
-            s["secs"],
             s["files"],
             s["usage_limit"]
                 .as_str()
@@ -2312,5 +2323,94 @@ mod tests {
         );
         assert!(text.contains("(repair 1/2)"), "{text}");
         assert!(text.contains("UNAVAILABLE (ssh exited 255)"), "{text}");
+    }
+
+    #[test]
+    fn format_stage_times_with_and_without_check() {
+        assert_eq!(format_stage_times(33, Some(302)), "agent 33s, check 302s");
+        assert_eq!(format_stage_times(33, None), "agent 33s");
+    }
+
+    #[test]
+    fn show_formats_new_and_old_stage_times() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/9-9-2", meta("split times")).unwrap();
+        log.stage(
+            1,
+            "done",
+            "",
+            "ok",
+            json!({
+                "agent": "agy",
+                "how": "finished",
+                "secs": 335,
+                "agent_secs": 33,
+                "check_secs": 302,
+                "files": 1,
+                "accepted": true,
+            }),
+        );
+        log.stage(
+            2,
+            "",
+            "",
+            "",
+            json!({
+                "agent": "agy",
+                "how": "interrupted (SIGINT)",
+                "secs": 12,
+                "agent_secs": 12,
+                "check_secs": Value::Null,
+                "files": 0,
+                "accepted": false,
+            }),
+        );
+        log.stage(
+            3,
+            "",
+            "",
+            "fail",
+            json!({
+                "agent": "claude",
+                "how": "exit 1",
+                "secs": 180,
+                "files": 2,
+                "accepted": false,
+            }),
+        );
+        log.finish(false);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("last"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        let stage1 = text.lines().find(|l| l.starts_with("stage 1")).unwrap();
+        assert!(
+            stage1.contains("finished, agent 33s, check 302s,"),
+            "{stage1}"
+        );
+        assert!(!stage1.contains("335s"), "{stage1}");
+        let stage2 = text.lines().find(|l| l.starts_with("stage 2")).unwrap();
+        assert!(
+            stage2.contains("interrupted (SIGINT), agent 12s, 0 file(s) changed"),
+            "{stage2}"
+        );
+        assert!(!stage2.contains("check "), "{stage2}");
+        let stage3 = text.lines().find(|l| l.starts_with("stage 3")).unwrap();
+        assert!(
+            stage3.contains("exit 1, 180s, 2 file(s) changed"),
+            "{stage3}"
+        );
+        assert!(!stage3.contains("agent "), "{stage3}");
+        assert!(!stage3.contains("check "), "{stage3}");
     }
 }
