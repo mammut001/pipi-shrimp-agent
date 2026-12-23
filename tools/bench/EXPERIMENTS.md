@@ -636,3 +636,28 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
 **Process notes.** The acceptance commands of all three jobs were wrong once more (`git status` is empty because relay commits first), the mistake written down the night before. Running the suites six times turned up one flaky test that two full runs had not: it looked at a worker's request before the worker had made one.
 
 **Limits.** One run per drill, one model. The macOS fix is based on the measurement above; the program itself was not built or run on macOS.
+
+## 2026-12-23 · Process note: 39 relay jobs, and what one accepted half-finished job led to
+
+**The jobs.** Two nights, one supervisor that wrote prompts and read diffs, writers behind `pipishrimp relay`. The writer's machine compiled nothing; the acceptance command built and tested on a server. 39 jobs, 47 agent stages, 2.8 agent hours. 35 jobs were accepted.
+
+| Writer | Stages | Median | Accepted on the first stage |
+|---|---:|---:|---:|
+| Claude (plan login) | 38 | 183 s | 30 of 34 jobs |
+| agy (gemini-helium-high) | 9 | 317 s | 1 of 5 jobs |
+
+The two rows are not a comparison: agy got the five largest jobs (700 to 3,000 changed lines), Claude the 34 smaller ones.
+
+**An accepted job that was not finished.** In job 34 Claude ran into its five-hour limit part way (`exit 1`). The acceptance command passed all the same, so relay said "Accepted" with a hint. From this came two features: a stage cut off by a usage limit is never accepted and goes to the next agent (or waits for the reset), and the check can run on another machine with the failure handed back to the writer.
+
+**Repair pays.** 8 of the 39 jobs failed their first check. 6 of them had another stage, and 4 were repaired from the check's output alone, 3 in a single extra round. The other two needed a hand; in one the last failing test had found a real bug (Claude's own limit notice was taken for the agent going on).
+
+**Three reviews of the new code, each finding challenged by a second reader.** 13 of 13, 17 of 18 and 11 of 12 findings held, while every test passed each time. The worst ones:
+
+- A process that ignores TERM lived on at the remote machine after Ctrl-C and shared the directory with the next check.
+- A busy lock or a slow connection counted as the agent's failure.
+- The fix for ignored signals started `python3 -c` in the directory under test. A project file named `types.py` or `signal.py` then stopped every check, and the agent was blamed. The fix of a small finding had brought the most serious one.
+
+**Drills.** The built binary with stand-in agents: repair, handing over, waiting for a reset, a host that is down, a host lost half way, Ctrl-C. The remote script also ran over real ssh; there a dropped connection turned out to leave two marker files, which no test had shown.
+
+**Limits.** One repository, one supervisor, no control group. A real usage limit has not been met with the new version yet.
