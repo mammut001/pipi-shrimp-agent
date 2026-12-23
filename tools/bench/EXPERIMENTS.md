@@ -718,4 +718,7 @@ Times include the check.
 - **What real records said about the hand-over.** 91 of 130 real reports were longer than the 1200 characters passed on, and only their end was kept. Agents put the conclusion and what they could not confirm first, so exactly that was lost.
 - **Two relays in the same second.** `git worktree add` failed in 3 of 60 rounds, because git reads the half-made entry of the other one.
 
+- **Upgrading.** Runs left by the released 0.1.14 were listed, resumed (with an uncommitted file) and cleaned up by the new version, with a stand-in agent.
+- **One more review, of the parts together.** After eleven batches it still found six real defects between them, and all six were reproduced with the real program. The worst: `relay-clean --yes` deleted the only copy of a repository that an agent had made inside its worktree, because git showed a clean tree.
+
 **Limits.** `--resume` has not been tried with a real agent, only with stand-ins. Nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.

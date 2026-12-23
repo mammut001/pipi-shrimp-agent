@@ -561,7 +561,9 @@ be written (a full disk), relay says so.
   user lacks (no commit of their own, only commits with the same files as the base, or already merged). It never runs
   `git worktree prune`, so your own worktrees stay registered. A branch with unmerged work is never deleted. A
   worktree with uncommitted changes, or whose state cannot be read, or a detached HEAD with commits that are
-  not on any branch, is kept together with its branch, and relay-clean prints the path and the reason. Ignored
+  not on any branch, is kept together with its branch, and relay-clean prints the path and the reason. So is one
+  with a repository made inside it, or a submodule with commits on no remote, and the run of a killed relay whose
+  agent or check is still running (`relay-status`). Ignored
   files do not count as changes. It also lists, without removing them, worktree directories that no run record names
   (path, age, and the `git worktree remove` command). A run whose process cannot be checked is left alone. After `--yes` removes a
   worktree, a stripped record goes the next time a relay starts.

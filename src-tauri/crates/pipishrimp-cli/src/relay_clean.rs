@@ -11,11 +11,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pipishrimp_core::external::worktree_place;
+use pipishrimp_core::external::{worktree_place, GIT_REPO_VARS};
 use serde_json::Value;
 
-use crate::relay_log::{ago, alive, is_interrupted, runs, try_runs};
+use crate::relay_log::{ago, alive, is_interrupted, runs, still_running, try_runs};
 use crate::relay_remote::sh_quote;
+
+const DEFAULT_DAYS: u64 = 3;
+const STILL_RUNNING: &str = "its agent or check is still running; see `pipishrimp relay-status`";
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -81,18 +84,68 @@ fn hold_reason(repo: &Path, wt: &Path) -> Option<&'static str> {
     {
         return Some(".git is gone, probably removed by the system's clean-up of old temp files; delete the directory yourself if you do not need it");
     }
-    let status = match git_cmd(wt, &["status", "--porcelain", "--untracked-files=all"]) {
+    let status = match git_cmd(
+        wt,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    ) {
         Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => return Some("could not read the worktree"),
     };
     if !status.trim().is_empty() {
         return Some("uncommitted changes");
     }
+    if let Some(reason) = nested_repo_reason(wt) {
+        return Some(reason);
+    }
     match detached_commits_unreferenced(wt) {
         Some(true) => Some("detached HEAD has commits not on any branch"),
         Some(false) => None,
         None => Some("could not read the worktree"),
     }
+}
+
+/// A repository inside the worktree is on the branch only as a pointer (a 160000 entry), so
+/// `status` can be clean while the worktree holds the only copy of its commits.
+fn nested_repo_reason(wt: &Path) -> Option<&'static str> {
+    let Some(index) = git_ok(wt, &["ls-files", "-s", "-z"]) else {
+        return Some("could not read the worktree");
+    };
+    for entry in index.split('\0').filter(|e| e.starts_with("160000 ")) {
+        let Some((_, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let inner = wt.join(path);
+        // Not checked out: there is no `.git`, and nothing to lose.
+        let Ok(dot_git) = std::fs::metadata(inner.join(".git")) else {
+            continue;
+        };
+        if dot_git.is_dir() {
+            return Some("has a nested git repository whose files are not on the branch");
+        }
+        // A submodule: its git directory goes with the worktree. A tag can come from upstream and
+        // be on no branch there, so tags alone show nothing.
+        let unpushed = git_ok(
+            &inner,
+            &[
+                "rev-list",
+                "--max-count=1",
+                "HEAD",
+                "--exclude=refs/tags/*",
+                "--all",
+                "--not",
+                "--remotes",
+            ],
+        );
+        if unpushed.is_none_or(|s| !s.trim().is_empty()) {
+            return Some("has a submodule with commits that are on no remote");
+        }
+    }
+    None
 }
 
 fn git_is_gone(wt: &Path) -> bool {
@@ -314,11 +367,37 @@ fn remove_worktree_dir(repo: &Path, wt: &str) -> Result<(), &'static str> {
     Err("git worktree remove refused")
 }
 
+/// The top of the checkout `dir` is in (relay can be started in a subdirectory, where
+/// [`git_cmd`]'s ceiling would hide the repository). `dir` itself when git names none.
+fn top_level(dir: PathBuf) -> PathBuf {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(&dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(std::process::Stdio::null());
+    for var in GIT_REPO_VARS {
+        cmd.env_remove(var);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let top = String::from_utf8_lossy(&out.stdout);
+            let top = top.trim_end_matches(['\r', '\n']);
+            if top.is_empty() {
+                dir
+            } else {
+                PathBuf::from(top)
+            }
+        }
+        _ => dir,
+    }
+}
+
 /// Where to run git for a recorded run. The directory relay was started from may be gone (a
 /// linked worktree removed after its merge): then ask the relay worktree, then the record.
 fn run_repo(r: &Value) -> Option<PathBuf> {
     let dir = |key: &str| r[key].as_str().map(PathBuf::from).filter(|p| p.is_dir());
     dir("repo")
+        .map(top_level)
         .or_else(|| {
             let common = git_ok(
                 &dir("worktree")?,
@@ -329,7 +408,15 @@ fn run_repo(r: &Value) -> Option<PathBuf> {
         .or_else(|| dir("git_dir"))
 }
 
-fn classify_runs(all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) {
+/// A killed relay can leave its agent or check running, and that may still write to the worktree.
+fn left_running(root: &Path, r: &Value) -> bool {
+    r["finished"].as_bool() != Some(true)
+        && r["id"]
+            .as_str()
+            .is_some_and(|id| still_running(&root.join(id)).is_some())
+}
+
+fn classify_runs(root: &Path, all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) {
     let cutoff = now().saturating_sub(older_than_days.saturating_mul(86_400));
     let mut out = Vec::new();
     let mut holds = Vec::new();
@@ -346,6 +433,14 @@ fn classify_runs(all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) 
             continue;
         }
         if !branch.starts_with("relay/") {
+            continue;
+        }
+        if left_running(root, r) {
+            holds.push(Hold {
+                id: id.to_string(),
+                path: r["worktree"].as_str().unwrap_or(branch).to_string(),
+                reason: STILL_RUNNING,
+            });
             continue;
         }
         let wt_dir = r["worktree"].as_str().filter(|w| Path::new(w).is_dir());
@@ -410,7 +505,7 @@ fn classify_runs(all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) 
 }
 
 pub fn plan(root: &Path, older_than_days: u64) -> Vec<Plan> {
-    classify_runs(&runs(root), older_than_days).0
+    classify_runs(root, &runs(root), older_than_days).0
 }
 
 /// Checked again here: the tree can change after [`plan`].
@@ -535,7 +630,7 @@ fn run_in<W: Write>(
             return 2;
         }
     };
-    let (plans, holds) = classify_runs(&all, older_than_days);
+    let (plans, holds) = classify_runs(root, &all, older_than_days);
     let unrecorded = place.map(|p| orphans(p, &all)).unwrap_or_default();
     if plans.is_empty() && holds.is_empty() && unrecorded.is_empty() {
         let _ = writeln!(w, "nothing to clean (runs older than {older_than_days} day(s) with a worktree or a branch that holds nothing new)");
@@ -554,6 +649,11 @@ fn run_in<W: Write>(
         };
         let base = r["base"].as_str().unwrap_or("");
         let _ = writeln!(w, "{}", p.id);
+        // Checked again: it can have been recorded after the plan was made.
+        if yes && left_running(root, r) {
+            let _ = writeln!(w, "  kept      {} ({STILL_RUNNING})", p.id);
+            continue;
+        }
         carry_out(w, &repo.to_string_lossy(), base, p, yes);
     }
     if !unrecorded.is_empty() {
@@ -575,9 +675,14 @@ fn run_in<W: Write>(
         }
     }
     if !yes && !plans.is_empty() {
+        let days = if older_than_days == DEFAULT_DAYS {
+            String::new()
+        } else {
+            format!(" --days {older_than_days}")
+        };
         let _ = writeln!(
             w,
-            "\nThis was a preview. Run `pipishrimp relay-clean --yes` to do it. Branches that hold work you have not merged are never deleted. Worktrees with uncommitted changes are kept, and so are their branches."
+            "\nThis was a preview. Run `pipishrimp relay-clean{days} --yes` to do it. Branches that hold work you have not merged are never deleted. Worktrees with uncommitted changes are kept, and so are their branches."
         );
     }
     0
@@ -1415,30 +1520,11 @@ mod tests {
         assert!(merged_lists_branch("+ relay/1-1-0\n", "relay/1-1-0"));
         assert!(merged_lists_branch("  relay/1-1-0\n", "relay/1-1-0"));
 
-        let root = tempfile::tempdir().unwrap();
+        // A recorded subdirectory is resolved by `run_repo`; the checks themselves never climb.
         let parent = repo();
-        branch_at_main(parent.path(), "relay/1-1-0");
         let child = parent.path().join("child");
         std::fs::create_dir(&child).unwrap();
-        let base = g(parent.path(), &["rev-parse", "main"]).trim().to_string();
-        let mut l = RunLog::create(
-            root.path(),
-            "relay/1-1-0",
-            json!({
-                "repo": child.display().to_string(),
-                "base": base,
-                "branch": "relay/1-1-0",
-                "worktree": "/nonexistent",
-            }),
-        )
-        .unwrap();
-        l.finish(true);
-        let p = l.dir().join("run.json");
-        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        v["started"] = json!(now() - 10 * 86_400);
-        std::fs::write(p, v.to_string()).unwrap();
-
-        assert!(plan(root.path(), 3).is_empty());
+        assert!(git_ok(&child, &["rev-parse", "--git-dir"]).is_none());
     }
 
     #[test]
@@ -1648,5 +1734,159 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&out)
         );
+    }
+
+    fn worktree_at(repo: &Path, path: &Path, branch: &str) {
+        let path = path.to_str().unwrap();
+        g(repo, &["worktree", "add", "-q", "-b", branch, path, "main"]);
+    }
+
+    #[test]
+    fn a_repository_made_inside_the_worktree_keeps_it() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        worktree_at(r.path(), &wa, "relay/1-1-0");
+        let inner = wa.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        g(&inner, &["init", "-q"]);
+        g(&inner, &["config", "user.email", "t@t"]);
+        g(&inner, &["config", "user.name", "t"]);
+        std::fs::write(inner.join("only-copy"), "work").unwrap();
+        g(&inner, &["add", "-A"]);
+        g(&inner, &["commit", "-q", "-m", "inner"]);
+        g(&wa, &["add", "-A"]);
+        g(&wa, &["commit", "-q", "-m", "pointer"]);
+        let at = wa.to_str().unwrap();
+        record(root.path(), r.path(), "relay/1-1-0", at, 10);
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("nested git repository"), "{text}");
+        assert!(inner.join("only-copy").is_file());
+    }
+
+    #[test]
+    fn a_submodule_holds_the_worktree_only_with_work_of_its_own() {
+        let lib = repo();
+        g(lib.path(), &["checkout", "-q", "-b", "side"]);
+        g(lib.path(), &["commit", "-q", "--allow-empty", "-m", "s"]);
+        g(lib.path(), &["tag", "v1"]);
+        g(lib.path(), &["checkout", "-q", "main"]);
+        g(lib.path(), &["branch", "-q", "-D", "side"]);
+        let r = repo();
+        let from = lib.path().to_string_lossy().into_owned();
+        let file = "protocol.file.allow=always";
+        g(
+            r.path(),
+            &["-c", file, "submodule", "add", "-q", &from, "lib"],
+        );
+        g(
+            r.path(),
+            &["config", "-f", ".gitmodules", "submodule.lib.ignore", "all"],
+        );
+        g(r.path(), &["add", ".gitmodules"]);
+        g(r.path(), &["commit", "-q", "-m", "lib"]);
+        let place = tempfile::tempdir().unwrap();
+        let wt = place.path().join("wt");
+        worktree_at(r.path(), &wt, "relay/1");
+        g(&wt, &["-c", file, "submodule", "update", "-q", "--init"]);
+        let sub = wt.join("lib");
+        assert!(sub.join("a").is_file());
+        assert!(g(&sub, &["tag"]).contains("v1"));
+        // The clone has upstream's tag, which is on no branch there.
+        assert_eq!(hold_reason(r.path(), &wt), None);
+        // Hidden from a plain `git status` by `ignore = all`.
+        std::fs::write(sub.join("new"), "work").unwrap();
+        assert_eq!(hold_reason(r.path(), &wt), Some("uncommitted changes"));
+        // Committed there and on the branch: only the submodule's own commit is left to see.
+        for dir in [&sub, &wt] {
+            g(dir, &["config", "user.email", "t@t"]);
+            g(dir, &["config", "user.name", "t"]);
+        }
+        g(&sub, &["add", "new"]);
+        g(&sub, &["commit", "-q", "-m", "mine"]);
+        g(&sub, &["tag", "v2"]);
+        g(&wt, &["add", "-f", "lib"]);
+        g(&wt, &["commit", "-q", "-m", "pointer"]);
+        assert_eq!(
+            hold_reason(r.path(), &wt),
+            Some("has a submodule with commits that are on no remote")
+        );
+    }
+
+    #[test]
+    fn a_run_started_in_a_subdirectory_is_cleaned() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let sub = r.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        worktree_at(r.path(), &wa, "relay/1-1-0");
+        // `record` asks for `main`, which works from a subdirectory too.
+        let at = wa.to_str().unwrap();
+        record(root.path(), &sub, "relay/1-1-0", at, 10);
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        assert!(!wa.exists(), "{}", String::from_utf8_lossy(&out));
+        assert!(!g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_left_running_keeps_the_worktree_and_the_branch() {
+        use std::os::unix::process::CommandExt;
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        worktree_at(r.path(), &wa, "relay/1-1-0");
+        let at = wa.to_str().unwrap();
+        open_record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            at,
+            10,
+            Some(0x7fff_fff0),
+        );
+        let plans = plan(root.path(), 3);
+        assert_eq!(plans.len(), 1, "{plans:?}");
+        let mut child = Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let start = crate::relay_log::process_start(child.id()).unwrap().1;
+        std::fs::write(
+            root.path().join("relay-1-1-0/checking.json"),
+            json!({"pgid": child.id(), "pgid_start": start}).to_string(),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 3, true);
+        let _ = child.kill();
+        let _ = child.wait();
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("still running") && text.contains("relay-status"),
+            "{text}"
+        );
+        assert!(wa.exists());
+        assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/1-1-0"));
+    }
+
+    #[test]
+    fn the_preview_repeats_the_days_it_was_given() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        branch_at_main(r.path(), "relay/1-1-0");
+        record(root.path(), r.path(), "relay/1-1-0", "/nonexistent", 10);
+        let mut out = Vec::new();
+        run(&mut out, root.path(), 0, false);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("relay-clean --days 0 --yes"), "{text}");
     }
 }
