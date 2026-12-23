@@ -82,8 +82,10 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
                     Some(AgentEvent::ToolFinished { id: String::new() })
                 }
                 StreamEvent::Finished { ok, text, .. } => Some(AgentEvent::Finished { ok, text }),
-                StreamEvent::Background(_) => Some(AgentEvent::Other),
-                StreamEvent::NewRound => None,
+                StreamEvent::Background(_)
+                | StreamEvent::ShellEnded { .. }
+                | StreamEvent::ShellsAborted => Some(AgentEvent::Other),
+                StreamEvent::ShellBackgrounded { .. } | StreamEvent::NewRound => None,
             })
             .collect(),
     }
@@ -133,6 +135,16 @@ struct OpenTool {
     /// The event had no id. A finish with no id closes the newest of these.
     idless: bool,
     action: String,
+    /// Set when the call is a shell that was moved to the background and is still running.
+    shell: Option<BackgroundShell>,
+}
+
+/// What a later line can name a background shell by. Empty strings were not given.
+#[derive(Debug)]
+struct BackgroundShell {
+    shell_id: String,
+    command: String,
+    description: String,
 }
 
 impl StreamState {
@@ -176,6 +188,13 @@ impl StreamState {
                         error_text,
                     } => self.on_finished(ok, text, error_text),
                     StreamEvent::Background(waiting) => self.background = waiting,
+                    StreamEvent::ShellBackgrounded { id, shell } => {
+                        self.on_shell_backgrounded(&id, shell)
+                    }
+                    StreamEvent::ShellEnded { task_id, title } => {
+                        self.on_shell_ended(&task_id, &title)
+                    }
+                    StreamEvent::ShellsAborted => self.on_shells_aborted(),
                     // The agent went on after a result, so that was not its last one.
                     StreamEvent::NewRound => {
                         self.result = None;
@@ -385,6 +404,7 @@ impl StreamState {
             id,
             idless,
             action: action.clone(),
+            shell: None,
         });
         self.last_action = Some(action);
     }
@@ -436,6 +456,46 @@ impl StreamState {
             if let Some(next) = next {
                 self.last_action = Some(next);
             }
+        }
+    }
+
+    fn on_shell_backgrounded(&mut self, id: &str, shell: BackgroundShell) {
+        if let Some(tool) = self.open.iter_mut().find(|t| !t.idless && t.id == id) {
+            tool.shell = Some(shell);
+        }
+    }
+
+    /// Close the background shell a notification is about. The title counts only for a shell
+    /// that gave no id: notifications about other tasks may carry the same words.
+    fn on_shell_ended(&mut self, task_id: &str, title: &str) {
+        let by_id = self.open.iter().find(|t| {
+            t.shell
+                .as_ref()
+                .is_some_and(|s| !task_id.is_empty() && s.shell_id == task_id)
+        });
+        let ended = by_id.or_else(|| {
+            self.open.iter().find(|t| {
+                t.shell.as_ref().is_some_and(|s| {
+                    s.shell_id.is_empty()
+                        && !title.is_empty()
+                        && (s.command == title || s.description == title)
+                })
+            })
+        });
+        if let Some(id) = ended.map(|t| t.id.clone()) {
+            self.on_tool_finished(&id);
+        }
+    }
+
+    fn on_shells_aborted(&mut self) {
+        let ids: Vec<String> = self
+            .open
+            .iter()
+            .filter(|t| t.shell.is_some())
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ids {
+            self.on_tool_finished(&id);
         }
     }
 
@@ -507,6 +567,18 @@ enum StreamEvent {
     },
     /// The complete list of background tasks, as a status line.
     Background(Option<String>),
+    /// cursor-agent moved a running shell to the background; the call `id` stays open.
+    ShellBackgrounded {
+        id: String,
+        shell: BackgroundShell,
+    },
+    /// A `task_notification`: the end of a background shell, or news about some other task.
+    ShellEnded {
+        task_id: String,
+        title: String,
+    },
+    /// cursor-agent stopped waiting and aborted every shell left in the background.
+    ShellsAborted,
     /// The start of a turn of the main agent.
     NewRound,
 }
@@ -580,6 +652,11 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
             Some("background_tasks_changed") => {
                 Parsed::Known(vec![StreamEvent::Background(waiting_line(value))])
             }
+            Some("task_notification") => Parsed::Known(vec![StreamEvent::ShellEnded {
+                task_id: id_str(value.get("task_id")),
+                title: shell_text(value.get("title")),
+            }]),
+            Some("background_shell_timeout") => Parsed::Known(vec![StreamEvent::ShellsAborted]),
             _ => public_events(vec![AgentEvent::Other]),
         },
         "rate_limit_event" => Parsed::Known(vec![rate_limit(value)]),
@@ -614,7 +691,10 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
         "error" => public_events(vec![AgentEvent::Retry(
             agent_error_text(value).unwrap_or_default(),
         )]),
-        "tool_call" => public_events(tool_call_events(value)),
+        "tool_call" => match backgrounded_shell(value) {
+            Some(event) => Parsed::Known(vec![event]),
+            None => public_events(tool_call_events(value)),
+        },
         "retry" => public_events(vec![AgentEvent::Retry(retry_message(value))]),
         "result" => {
             let ok = !is_error(value)
@@ -893,19 +973,45 @@ fn tool_call_events(value: &Value) -> Vec<AgentEvent> {
                 .unwrap_or_else(|| ("tool".into(), String::new()));
             vec![AgentEvent::ToolStarted { id, name, detail }]
         }
-        // Moving a shell to the background reports `completed` at once, with
-        // `result.isBackground`. The command is still running.
-        Some("completed") if shell_moved_to_background(value) => Vec::new(),
         Some("completed") => vec![AgentEvent::ToolFinished { id }],
         _ => Vec::new(),
     }
 }
 
-fn shell_moved_to_background(value: &Value) -> bool {
-    value
-        .pointer("/tool_call/shellToolCall/result/isBackground")
-        .and_then(Value::as_bool)
-        == Some(true)
+/// Moving a shell to the background reports `completed` at once, with `result.isBackground`.
+/// The command is still running.
+fn backgrounded_shell(value: &Value) -> Option<StreamEvent> {
+    if value.get("subtype").and_then(Value::as_str) != Some("completed") {
+        return None;
+    }
+    let call = value.pointer("/tool_call/shellToolCall")?;
+    let result = call.get("result")?;
+    if result.get("isBackground").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let shell_id = [Some(result), result.get("success")]
+        .into_iter()
+        .flatten()
+        .flat_map(|at| [at.get("shellId"), at.get("backgroundShellId")])
+        .map(id_str)
+        .find(|id| !id.is_empty())
+        .unwrap_or_default();
+    Some(StreamEvent::ShellBackgrounded {
+        id: call_id_of(value),
+        shell: BackgroundShell {
+            shell_id,
+            command: shell_text(call.pointer("/args/command")),
+            description: shell_text(call.pointer("/args/description")),
+        },
+    })
+}
+
+/// A command or title, bounded the same way on both sides so that they still compare.
+fn shell_text(value: Option<&Value>) -> String {
+    cut_start(
+        value.and_then(Value::as_str).unwrap_or_default(),
+        DETAIL_CAP,
+    )
 }
 
 fn call_id_of(value: &Value) -> String {
@@ -2182,6 +2288,115 @@ mod tests {
         assert!(!state.tool_running());
         assert_eq!(state.finished(), Some(true));
         assert_eq!(state.final_text(), "done");
+    }
+
+    /// A state with one cursor-agent shell per `(call id, command, result fields)`, each moved
+    /// to the background.
+    fn backgrounded(shells: &[(&str, &str, serde_json::Value)]) -> StreamState {
+        let mut state = StreamState::default();
+        for (id, command, fields) in shells {
+            let args = serde_json::json!({"command": command, "description": format!("Run {id}")});
+            let mut result = fields.clone();
+            result["isBackground"] = true.into();
+            for (subtype, call) in [
+                ("started", serde_json::json!({"args": args})),
+                (
+                    "completed",
+                    serde_json::json!({"args": args, "result": result}),
+                ),
+            ] {
+                state.push_line(
+                    &serde_json::json!({
+                        "type": "tool_call",
+                        "subtype": subtype,
+                        "call_id": id,
+                        "tool_call": {"shellToolCall": call}
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        state
+    }
+
+    fn notification(task_id: &str, title: &str) -> String {
+        serde_json::json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": task_id,
+            "status": "completed",
+            "title": title
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_background_shell_ends_on_the_notification_with_its_id() {
+        for fields in [
+            serde_json::json!({"shellId": "41"}),
+            serde_json::json!({"backgroundShellId": 41}),
+            serde_json::json!({"success": {"shellId": 41}}),
+            serde_json::json!({"success": {"backgroundShellId": "41"}}),
+        ] {
+            let mut state = backgrounded(&[("s", "sleep 20", fields.clone())]);
+            // Progress of another task, even one with the same words.
+            state.push_line(&notification("99", "sleep 20"));
+            state.push_line(&notification("99", "Run s"));
+            assert!(state.tool_running(), "{fields}");
+            state.push_line(&notification("41", "something else"));
+            assert!(!state.tool_running(), "{fields}");
+            assert_eq!(state.tool_calls(), 1);
+            assert_eq!(state.last_action(), Some("shell: sleep 20"));
+        }
+    }
+
+    #[test]
+    fn a_background_shell_without_an_id_ends_on_its_title() {
+        for title in ["sleep 20", "Run a"] {
+            let mut state = backgrounded(&[
+                ("a", "sleep 20", serde_json::json!({})),
+                ("b", "sleep 30", serde_json::json!({})),
+            ]);
+            state.push_line(&notification("7", "unrelated"));
+            assert_eq!(state.last_action(), Some("shell: sleep 30"));
+            state.push_line(&notification("8", "Run b"));
+            assert!(state.tool_running(), "{title}");
+            assert_eq!(state.last_action(), Some("shell: sleep 20"));
+            state.push_line(&notification("9", title));
+            assert!(!state.tool_running(), "{title}");
+            assert_eq!(state.tool_calls(), 2);
+        }
+    }
+
+    #[test]
+    fn the_background_shell_timeout_closes_only_background_shells() {
+        let mut state = backgrounded(&[
+            ("a", "sleep 20", serde_json::json!({"shellId": 1})),
+            ("b", "sleep 30", serde_json::json!({})),
+        ]);
+        state.push_line(r#"{"type":"tool_call","subtype":"started","call_id":"r","tool_call":{"readToolCall":{"args":{"path":"a.rs"}}}}"#);
+        let timeout = r#"{"type":"system","subtype":"background_shell_timeout","aborted_count":2,"timeout_ms":120000}"#;
+        state.push_line(timeout);
+        assert!(state.tool_running());
+        assert_eq!(state.last_action(), Some("read: a.rs"));
+        state.push_line(r#"{"type":"tool_call","subtype":"completed","call_id":"r","tool_call":{"readToolCall":{"args":{"path":"a.rs"}}}}"#);
+        assert!(!state.tool_running());
+        assert_eq!(state.tool_calls(), 3);
+        assert_eq!(parse_line(timeout), vec![AgentEvent::Other]);
+    }
+
+    #[test]
+    fn a_claude_task_notification_changes_nothing() {
+        let mut state = StreamState::default();
+        state.push_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","description":"Run delayed write"}]}"#);
+        state.push_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 20","description":"Run delayed write"}}]},"parent_tool_use_id":null}"#);
+        let line = r#"{"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"toolu_1","status":"completed","title":"Run delayed write"}"#;
+        state.push_line(line);
+        assert!(state.tool_running());
+        assert!(state.background_running());
+        assert_eq!(state.tool_calls(), 1);
+        assert_eq!(state.last_action(), Some("Bash: sleep 20"));
+        assert_eq!(parse_line(line), vec![AgentEvent::Other]);
     }
 
     #[test]

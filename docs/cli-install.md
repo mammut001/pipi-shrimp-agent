@@ -413,6 +413,7 @@ fails, goes quiet, runs out of time or hits a limit and another should pick up w
 
 **Silence and status.** `--idle-timeout <seconds>` defaults to 600; `0` turns it off. If no event arrives for that
 long while no command of the agent is running, that agent is stopped. A long build it started pauses the clock.
+cursor-agent waits at most 120 s for commands it left running in the background, then they are stopped.
 Stderr does not count as activity. An agent that ends without a final answer (for example it asked for a command
 nobody can approve) is treated like a silent one. On that stop, the next agent takes over, and the last agent in
 the chain is tried once more, only when the acceptance check does not already pass. A stage marked as a usage
