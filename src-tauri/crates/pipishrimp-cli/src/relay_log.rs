@@ -55,79 +55,7 @@ pub(crate) fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Phrases agents print when their plan or quota is used up.
-const LIMIT_PHRASES: [&str; 9] = [
-    "usage limit",
-    "rate limit",
-    "limit reached",
-    "too many requests",
-    "out of credits",
-    "out of usage",
-    "resets at",
-    "resets in",
-    "upgrade your plan",
-];
-
-/// Words too ordinary on their own: the first counts only with one of the others on the line.
-const LIMIT_PAIRS: [(&str, &[&str]); 3] = [
-    ("quota", &["exceed", "reached", "exhausted"]),
-    ("insufficient", &["credit", "quota", "balance", "funds"]),
-    ("reached your", &["limit", "quota", "usage"]),
-];
-
-/// The first line of `text` that reads like a usage-limit message, cut to 160 characters.
-pub fn usage_limit_line(text: &str) -> Option<String> {
-    text.lines()
-        .find(|l| {
-            let low = l.to_lowercase();
-            LIMIT_PHRASES.iter().any(|p| low.contains(p))
-                || LIMIT_PAIRS
-                    .iter()
-                    .any(|(a, with)| low.contains(a) && with.iter().any(|b| low.contains(b)))
-                || says_exhausted(&low)
-                || says_429(&low)
-        })
-        .map(|l| l.trim().chars().take(160).collect())
-}
-
-fn says_exhausted(low: &str) -> bool {
-    const WHAT: [&str; 7] = [
-        "usage", "quota", "balance", "credit", "credits", "resource", "limit",
-    ];
-    let mut words = low.split(|c: char| !c.is_ascii_alphanumeric());
-    low.contains("resourceexhausted")
-        || (words.any(|w| w == "exhausted")
-            && low
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|w| WHAT.contains(&w)))
-}
-
-/// 429 as an HTTP status, not a line number.
-fn says_429(low: &str) -> bool {
-    let is_word = |c: char| c.is_ascii_alphanumeric();
-    low.match_indices("429").any(|(at, _)| {
-        let (before, after) = (&low[..at], &low[at + 3..]);
-        // `app.rs:429` is a place in a file; `"code":429` is JSON.
-        if before.ends_with(is_word)
-            || after.starts_with(is_word)
-            || (before.ends_with(':') && !before.ends_with("\":"))
-        {
-            return false;
-        }
-        let mut earlier = before.rsplit(|c| !is_word(c)).filter(|w| !w.is_empty());
-        let previous = earlier.next().unwrap_or("");
-        // `HTTP/1.1 429`
-        let http_version = previous.bytes().all(|b| b.is_ascii_digit())
-            && earlier.find(|w| !w.bytes().all(|b| b.is_ascii_digit())) == Some("http");
-        let next = after.split(|c| !is_word(c)).find(|w| !w.is_empty());
-        http_version
-            || matches!(
-                previous,
-                "http" | "status" | "statuscode" | "error" | "code"
-            )
-            || matches!(next, Some("error" | "status"))
-    })
-}
+pub use pipishrimp_core::agent_stream::usage_limit_line;
 
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
@@ -260,15 +188,49 @@ impl RunLog {
         self.save();
     }
 
+    /// Record that relay is waiting for a usage limit to reset until `until_unix`.
+    pub fn set_waiting(&mut self, agent: &str, until_unix: i64, until_hhmm: &str) {
+        self.clear_live();
+        let body = json!({
+            "agent": agent,
+            "until": until_unix,
+            "until_hhmm": until_hhmm,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&body) {
+            let tmp = self.dir.join("waiting.json.tmp");
+            if write_private(&tmp, &text).is_ok() {
+                let _ = std::fs::rename(&tmp, self.dir.join("waiting.json"));
+            }
+        }
+    }
+
+    pub fn clear_waiting(&self) {
+        let _ = std::fs::remove_file(self.dir.join("waiting.json"));
+    }
+
     fn clear_live(&self) {
         let _ = std::fs::remove_file(self.dir.join("live.json"));
         // The stage handle's drop wrote this for the commit and the acceptance command.
         let _ = std::fs::remove_file(self.dir.join("checking.json"));
+        self.clear_waiting();
     }
 
     /// Call before stage `n` starts. Makes `live.json` and `stage<n>.events.jsonl` in the run's
     /// directory. The returned [`LiveStage`] owns its paths; it does not borrow this log.
     pub fn start_stage(&mut self, n: usize, agent: &str, model: Option<&str>) -> LiveStage {
+        self.start_repair_stage(n, agent, model, None)
+    }
+
+    /// Like [`RunLog::start_stage`], optionally recording a repair round `(round, max)` in
+    /// `live.json` so `relay-status` can display `repair 1/2`.
+    pub fn start_repair_stage(
+        &mut self,
+        n: usize,
+        agent: &str,
+        model: Option<&str>,
+        repair: Option<(usize, usize)>,
+    ) -> LiveStage {
+        self.clear_waiting();
         let started = now();
         let mut stage = LiveStage {
             events_path: self.dir.join(format!("stage{n}.events.jsonl")),
@@ -276,6 +238,7 @@ impl RunLog {
             stage: n,
             agent: agent.to_string(),
             model: model.map(str::to_string),
+            repair,
             started,
             last_event: started,
             last_action: None,
@@ -297,6 +260,7 @@ pub struct LiveStage {
     stage: usize,
     agent: String,
     model: Option<String>,
+    repair: Option<(usize, usize)>,
     started: u64,
     last_event: u64,
     last_action: Option<String>,
@@ -343,7 +307,7 @@ impl LiveStage {
     }
 
     fn write_live(&mut self) {
-        let body = json!({
+        let mut body = json!({
             "stage": self.stage,
             "agent": self.agent,
             "model": self.model,
@@ -353,6 +317,10 @@ impl LiveStage {
             "action_since": self.action_since,
             "tool_calls": self.tool_calls,
         });
+        if let (Some((round, max)), Some(obj)) = (self.repair, body.as_object_mut()) {
+            obj.insert("repair".to_string(), json!(round));
+            obj.insert("repair_max".to_string(), json!(max));
+        }
         let Ok(text) = serde_json::to_string_pretty(&body) else {
             return;
         };
@@ -371,10 +339,17 @@ impl Drop for LiveStage {
         // and status would otherwise keep growing elapsed from the clock. A killed relay does
         // not run Drop, so an interrupted run keeps `live.json`. That is wanted.
         let checking = self.live_path.with_file_name("checking.json");
-        let body = json!({
+        let mut body = json!({
+            "stage": self.stage,
+            "agent": self.agent,
+            "model": self.model,
             "last_event": self.last_event,
             "last_action": self.last_action,
         });
+        if let (Some((round, max)), Some(obj)) = (self.repair, body.as_object_mut()) {
+            obj.insert("repair".to_string(), json!(round));
+            obj.insert("repair_max".to_string(), json!(max));
+        }
         if let Ok(text) = serde_json::to_string_pretty(&body) {
             let _ = write_private(&checking, &text);
         }
@@ -765,6 +740,7 @@ fn result_word(r: &Value) -> &'static str {
             "accepted (!)"
         }
         (Some(true), Some(true)) => "accepted",
+        (Some(true), _) if r["out_of_usage"].is_object() => "out of usage",
         (Some(true), _) => "not accepted",
         _ if is_interrupted(r) => "interrupted",
         _ => match alive(r) {
@@ -916,6 +892,12 @@ pub fn show<W: Write>(
         one_line(r["task"].as_str().unwrap_or(""), 200)
     );
     let _ = writeln!(w, "accept   {}", r["accept"].as_str().unwrap_or(""));
+    if let Some(host) = r["accept_host"].as_str().filter(|s| !s.is_empty()) {
+        let _ = writeln!(w, "check on {}", one_line(host, 200));
+    }
+    if let Some(err) = r["accept_error"].as_str().filter(|s| !s.is_empty()) {
+        let _ = writeln!(w, "error    check could not run: {}", one_line(err, 200));
+    }
     let _ = writeln!(
         w,
         "branch   {}   base {}",
@@ -923,6 +905,23 @@ pub fn show<W: Write>(
         r["base"].as_str().unwrap_or("?")
     );
     let _ = writeln!(w, "worktree {}", r["worktree"].as_str().unwrap_or("?"));
+    if let Some(info) = r["out_of_usage"].as_object() {
+        let agent = one_line(
+            info.get("agent").and_then(Value::as_str).unwrap_or("?"),
+            usize::MAX,
+        );
+        let msg = one_line(
+            info.get("message").and_then(Value::as_str).unwrap_or(""),
+            200,
+        );
+        let reset = info
+            .get("resets_at")
+            .and_then(Value::as_i64)
+            .and_then(pipishrimp_core::agent_stream::format_local_datetime)
+            .map(|t| format!(", resets {t}"))
+            .unwrap_or_default();
+        let _ = writeln!(w, "usage    {agent} ran out of usage ({msg}{reset})");
+    }
     if let Some(list) = r["cautions"].as_array() {
         for c in list {
             if let Some(text) = c.as_str() {
@@ -931,24 +930,36 @@ pub fn show<W: Write>(
         }
     }
     for s in r["stages"].as_array().into_iter().flatten() {
+        let repair_note = match (s["repair"].as_u64(), s["repair_max"].as_u64()) {
+            (Some(round), Some(max)) => format!(" (repair {round}/{max})"),
+            _ => String::new(),
+        };
+        let verdict = if s["accepted"].as_bool() == Some(true) {
+            "PASSED".to_string()
+        } else if let Some(why) = s["accept_unavailable"].as_str().filter(|s| !s.is_empty()) {
+            format!("UNAVAILABLE ({})", one_line(why, 120))
+        } else if s["accept_timed_out"].as_bool() == Some(true) {
+            "FAILED (stopped at the time limit; see --accept-timeout)".to_string()
+        } else {
+            "FAILED".to_string()
+        };
         let _ = writeln!(
             w,
-            "stage {}  {:<13} {}, {}s, {} file(s) changed, acceptance: {}{}",
+            "stage {}  {:<13}{repair_note} {}, {}s, {} file(s) changed, acceptance: {verdict}{}",
             s["n"],
             one_line(s["agent"].as_str().unwrap_or("?"), usize::MAX),
             s["how"].as_str().unwrap_or("?"),
             s["secs"],
             s["files"],
-            if s["accepted"].as_bool() == Some(true) {
-                "PASSED"
-            } else if s["accept_timed_out"].as_bool() == Some(true) {
-                "FAILED (stopped at the time limit; see --accept-timeout)"
-            } else {
-                "FAILED"
-            },
             s["usage_limit"]
                 .as_str()
-                .map(|l| format!("  (looks like a usage limit: \"{l}\")"))
+                .map(|l| {
+                    if s["out_of_usage"].as_bool() == Some(true) {
+                        format!("  (out of usage: \"{l}\")")
+                    } else {
+                        format!("  (looks like a usage limit: \"{l}\")")
+                    }
+                })
                 .unwrap_or_default()
         );
         if s["accepted"].as_bool() != Some(true) {
@@ -1501,13 +1512,16 @@ mod tests {
             "events stay; only live.json is the stage handle"
         );
         let checking = read_json(&log.dir().join("checking.json"));
+        assert_eq!(checking["stage"], 1);
+        assert_eq!(checking["agent"], "agy");
+        assert!(checking["model"].is_null());
         assert!(checking["last_event"].as_u64().is_some());
         assert_eq!(checking["last_action"], "shell: cargo test");
         let keys: std::collections::BTreeSet<_> =
             checking.as_object().unwrap().keys().cloned().collect();
         assert_eq!(
             keys,
-            ["last_action", "last_event"]
+            ["agent", "last_action", "last_event", "model", "stage"]
                 .into_iter()
                 .map(str::to_string)
                 .collect()
@@ -2087,6 +2101,15 @@ mod tests {
             "the quota table is now sorted",
             "there is insufficient test coverage here",
             "I reached your helper function",
+            "the button that hit your limit switch",
+            "the car hit your bumper",
+            "we hit your limit of 10",
+            "hit your limit test",
+            "the credit limit field is validated",
+            "hit the size limit of the buffer",
+            "hit the limit of 10",
+            "hit your cap",
+            "Server is temporarily limiting requests (not your usage limit)",
         ] {
             assert_eq!(usage_limit_line(ordinary), None, "{ordinary}");
         }
@@ -2099,8 +2122,195 @@ mod tests {
             "you exceeded your current quota",
             "insufficient_quota",
             "Insufficient funds",
+            "You've hit your 5-hour limit · resets 9pm (America/Toronto)",
+            "You've hit your weekly limit",
+            "hit your usage limit",
+            "You've hit your limit.",
+            "hit your limit · resets 9pm",
+            "hit your daily limit",
+            "You hit your 5 hour limit",
+            "hit your quota",
+            "You're out of extra usage · resets 9pm",
+            "You've hit your org's monthly spend limit",
+            "You've hit your channel's monthly spend limit.",
+            "Credit balance is too low",
+            "You've hit the credit limit for your plan.",
+            "You've hit your spending cap.",
+            "Individual quota reached. Resets in 2h10m",
         ] {
             assert!(usage_limit_line(limit).is_some(), "{limit}");
         }
+    }
+
+    #[test]
+    fn out_of_usage_is_shown_and_old_run_json_still_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/8-1-0", meta("finish feature")).unwrap();
+        log.set("started", json!(1_000));
+        log.stage(
+            1,
+            "You've hit your 5-hour limit · resets 9pm",
+            "",
+            "",
+            json!({
+                "agent": "claude",
+                "how": "exit 1",
+                "secs": 180,
+                "files": 8,
+                "accepted": true,
+                "usage_limit": "You've hit your 5-hour limit · resets 9pm",
+                "out_of_usage": true,
+            }),
+        );
+        log.set(
+            "out_of_usage",
+            json!({
+                "agent": "claude",
+                "message": "You've hit your 5-hour limit · resets 9pm",
+                "resets_at": 1_797_991_200,
+            }),
+        );
+        log.finish(false);
+
+        let mut old = RunLog::create(root.path(), "relay/8-0-0", meta("old fail")).unwrap();
+        old.set("started", json!(900));
+        old.stage(
+            1,
+            "",
+            "boom",
+            "fail",
+            json!({"agent": "agy", "how": "exit 1", "secs": 2, "files": 0, "accepted": false}),
+        );
+        old.finish(false);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), None, false, false),
+            0
+        );
+        let list = String::from_utf8(out).unwrap();
+        assert!(
+            list.contains("relay-8-1-0") && list.contains("out of usage"),
+            "{list}"
+        );
+        assert!(
+            list.contains("relay-8-0-0") && list.contains("not accepted"),
+            "{list}"
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-8-1-0"),
+                false,
+                false
+            ),
+            0
+        );
+        let detail = String::from_utf8(out).unwrap();
+        assert!(detail.contains("(out of usage)"), "{detail}");
+        assert!(
+            detail.contains("claude ran out of usage (You've hit your 5-hour limit"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("(out of usage: \"You've hit your 5-hour limit"),
+            "{detail}"
+        );
+        let expected_reset =
+            pipishrimp_core::agent_stream::format_local_datetime(1_797_991_200).unwrap();
+        assert!(
+            detail.contains(&format!(", resets {expected_reset})")),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn set_waiting_is_cleared_by_start_stage_and_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/8-2-0", meta("wait")).unwrap();
+        let wait_path = log.dir().join("waiting.json");
+        log.set_waiting("claude", 1_797_991_200, "21:00");
+        assert!(wait_path.is_file());
+        let w = read_json(&wait_path);
+        assert_eq!(w["agent"], "claude");
+        assert_eq!(w["until_hhmm"], "21:00");
+        let live = log.start_stage(2, "claude", None);
+        assert!(!wait_path.exists());
+        drop(live);
+        log.set_waiting("claude", 1_797_991_200, "21:05");
+        assert!(wait_path.is_file());
+        log.finish(false);
+        assert!(!wait_path.exists());
+    }
+
+    #[test]
+    fn show_prints_accept_host_accept_error_and_repair_round() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(
+            root.path(),
+            "relay/9-9-1",
+            json!({
+                "task": "remote repair",
+                "chain": ["agy"],
+                "accept": "cargo test",
+                "accept_host": "build:/srv/repo",
+                "branch": "relay/9-9-1",
+                "base": "abc",
+                "worktree": "/w",
+            }),
+        )
+        .unwrap();
+        let live = log.start_repair_stage(2, "agy", None, Some((1, 2)));
+        let v = read_json(&log.dir().join("live.json"));
+        assert_eq!(v["repair"], 1);
+        assert_eq!(v["repair_max"], 2);
+        drop(live);
+        let checking = read_json(&log.dir().join("checking.json"));
+        assert_eq!(checking["stage"], 2);
+        assert_eq!(checking["agent"], "agy");
+        assert_eq!(checking["repair"], 1);
+        assert_eq!(checking["repair_max"], 2);
+        log.stage(
+            2,
+            "fixed",
+            "",
+            "ok",
+            json!({
+                "agent": "agy",
+                "how": "finished",
+                "secs": 3,
+                "files": 1,
+                "accepted": false,
+                "accept_unavailable": "ssh exited 255",
+                "repair": 1,
+                "repair_max": 2,
+            }),
+        );
+        log.set("accept_error", json!("ssh exited 255"));
+        log.finish(false);
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("last"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("check on build:/srv/repo"), "{text}");
+        assert!(
+            text.contains("error    check could not run: ssh exited 255"),
+            "{text}"
+        );
+        assert!(text.contains("(repair 1/2)"), "{text}");
+        assert!(text.contains("UNAVAILABLE (ssh exited 255)"), "{text}");
     }
 }

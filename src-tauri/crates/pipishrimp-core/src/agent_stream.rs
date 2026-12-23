@@ -75,9 +75,13 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
             .into_iter()
             .filter_map(|event| match event {
                 StreamEvent::Public(event) => Some(event),
+                StreamEvent::Subagent(event) => Some(event),
+                StreamEvent::UsageLimit { message, .. } => Some(AgentEvent::UsageLimit(message)),
+                StreamEvent::RateLimitAllowed => Some(AgentEvent::Other),
                 StreamEvent::AgyIdlessFinished { .. } => {
                     Some(AgentEvent::ToolFinished { id: String::new() })
                 }
+                StreamEvent::Finished { ok, text, .. } => Some(AgentEvent::Finished { ok, text }),
                 StreamEvent::Background(_) => Some(AgentEvent::Other),
                 StreamEvent::NewRound => None,
             })
@@ -104,9 +108,19 @@ pub struct StreamState {
     /// Character count of `assistant` so `add_text` trims only past twice [`TEXT_CAP`].
     assistant_chars: usize,
     retries: String,
+    /// Last retry/error message from the agent's own stream, kept apart from assistant text.
+    last_retry: Option<String>,
+    /// Bumped whenever `last_retry` is replaced (not when cleared or kept over a generic error).
+    retry_seq: u64,
+    /// Bumped on main-agent progress or allowed rate-limit recovery.
+    progress_seq: u64,
     usage_limit: Option<String>,
+    /// Unix seconds when the stream reported the rejected limit resets.
+    usage_limit_resets_at: Option<i64>,
     /// Set by the result event. `ok` is the verdict; the string is the result text.
     result: Option<(bool, String)>,
+    /// Explicit error field (or non-agy error result text) for a failed result.
+    result_error_text: Option<String>,
     /// The status line for the background tasks still running; `None` when there are none.
     background: Option<String>,
 }
@@ -127,13 +141,36 @@ impl StreamState {
             self.saw_events = true;
             for event in events {
                 match event {
-                    StreamEvent::Public(event) => self.apply(event),
-                    StreamEvent::AgyIdlessFinished { name, detail } => {
-                        self.on_agy_idless_finished(name, detail);
+                    StreamEvent::Public(event) => self.apply(event, false),
+                    StreamEvent::Subagent(event) => self.apply(event, true),
+                    StreamEvent::UsageLimit { message, resets_at } => {
+                        self.push_retry_text(&message);
+                        self.usage_limit = Some(message);
+                        self.usage_limit_resets_at = resets_at.or(self.usage_limit_resets_at);
                     }
+                    StreamEvent::RateLimitAllowed => {
+                        if self.result.is_none() {
+                            self.clear_usage_limit();
+                        }
+                    }
+                    StreamEvent::AgyIdlessFinished {
+                        name,
+                        detail,
+                        subagent,
+                    } => {
+                        self.on_agy_idless_finished(name, detail, subagent);
+                    }
+                    StreamEvent::Finished {
+                        ok,
+                        text,
+                        error_text,
+                    } => self.on_finished(ok, text, error_text),
                     StreamEvent::Background(waiting) => self.background = waiting,
                     // The agent went on after a result, so that was not its last one.
-                    StreamEvent::NewRound => self.result = None,
+                    StreamEvent::NewRound => {
+                        self.result = None;
+                        self.result_error_text = None;
+                    }
                 }
             }
         }
@@ -170,9 +207,39 @@ impl StreamState {
             .or(self.last_action.as_deref())
     }
 
+    /// Last retry or error message emitted by the agent's own stream, kept apart from
+    /// assistant text.
+    pub fn last_retry(&self) -> Option<&str> {
+        self.last_retry.as_deref()
+    }
+
+    /// Bumped whenever `last_retry` is replaced.
+    pub fn retry_seq(&self) -> u64 {
+        self.retry_seq
+    }
+
+    /// Bumped whenever the main agent makes progress or a rate-limit event allows continuing.
+    pub fn main_progress(&self) -> u64 {
+        self.progress_seq
+    }
+
     /// Set when the stream itself said the usage limit was hit, not merely quoted such words.
     pub fn usage_limit(&self) -> Option<&str> {
         self.usage_limit.as_deref()
+    }
+
+    /// Unix seconds when the stream's rejected usage limit resets, if reported.
+    pub fn usage_limit_resets_at(&self) -> Option<i64> {
+        self.usage_limit_resets_at
+    }
+
+    /// Error text of the result event when it reported an error (`ok == false`). For agy,
+    /// returns only the `error` field so assistant prose in `response` is not misread as a limit.
+    pub fn error_result_text(&self) -> Option<&str> {
+        match &self.result {
+            Some((false, _)) => self.result_error_text.as_deref(),
+            _ => None,
+        }
     }
 
     /// `Some(ok)` after a result event, until a new round starts.
@@ -202,19 +269,48 @@ impl StreamState {
         out
     }
 
-    fn apply(&mut self, event: AgentEvent) {
+    fn apply(&mut self, event: AgentEvent, subagent: bool) {
         match event {
             AgentEvent::Started { .. } | AgentEvent::Other => {}
-            AgentEvent::ToolStarted { id, name, detail } => self.on_tool_started(id, name, detail),
+            AgentEvent::ToolStarted { id, name, detail } => {
+                self.on_tool_started(id, name, detail, subagent)
+            }
             AgentEvent::ToolFinished { id } => self.on_tool_finished(&id),
-            AgentEvent::Text(text) => self.add_text(&text),
-            AgentEvent::Retry(message) => self.add_retry(&message),
+            AgentEvent::Text(text) => {
+                // Main-agent text after a rejection means the agent went on.
+                if !subagent && self.result.is_none() && !text.is_empty() {
+                    self.clear_usage_limit();
+                }
+                self.add_text(&text)
+            }
+            AgentEvent::Retry(message) => {
+                self.push_retry_text(&message);
+                if self.result.is_none() && !message.is_empty() {
+                    let next = cut_start(&message, DETAIL_CAP);
+                    let keep_existing = self
+                        .last_retry
+                        .as_deref()
+                        .is_some_and(|prev| usage_limit_line(prev).is_some())
+                        && usage_limit_line(&next).is_none();
+                    if !keep_existing {
+                        self.last_retry = Some(next);
+                        self.retry_seq = self.retry_seq.wrapping_add(1);
+                    }
+                }
+            }
             AgentEvent::UsageLimit(message) => {
-                self.add_retry(&message);
+                self.push_retry_text(&message);
                 self.usage_limit = Some(message);
             }
-            AgentEvent::Finished { ok, text } => self.on_finished(ok, text),
+            AgentEvent::Finished { ok, text } => self.on_finished(ok, text, None),
         }
+    }
+
+    fn clear_usage_limit(&mut self) {
+        self.last_retry = None;
+        self.usage_limit = None;
+        self.usage_limit_resets_at = None;
+        self.progress_seq = self.progress_seq.wrapping_add(1);
     }
 
     fn record_seen(&mut self, id: String) -> bool {
@@ -230,7 +326,7 @@ impl StreamState {
         true
     }
 
-    fn on_tool_started(&mut self, id: String, name: String, detail: String) {
+    fn on_tool_started(&mut self, id: String, name: String, detail: String, subagent: bool) {
         // No id would make every such call the same tool, and `seen` would swallow the next one.
         let idless = id.is_empty();
         // The result already closed the run: a late start must not look still in flight.
@@ -254,6 +350,10 @@ impl StreamState {
                 return;
             }
         }
+        if !subagent {
+            // A new tool call of the main agent means it went on past the rejection.
+            self.clear_usage_limit();
+        }
         self.tool_calls += 1;
         let id = if idless {
             self.idless_seq = self.idless_seq.saturating_add(1);
@@ -273,7 +373,7 @@ impl StreamState {
         self.last_action = Some(action);
     }
 
-    fn on_agy_idless_finished(&mut self, name: String, detail: String) {
+    fn on_agy_idless_finished(&mut self, name: String, detail: String, subagent: bool) {
         if self.result.is_some() {
             return;
         }
@@ -286,6 +386,9 @@ impl StreamState {
                 }
             }
             return;
+        }
+        if !subagent {
+            self.clear_usage_limit();
         }
         self.tool_calls += 1;
         if self.open.is_empty() {
@@ -333,7 +436,7 @@ impl StreamState {
         }
     }
 
-    fn add_retry(&mut self, message: &str) {
+    fn push_retry_text(&mut self, message: &str) {
         if self.result.is_some() || message.is_empty() {
             return;
         }
@@ -345,21 +448,45 @@ impl StreamState {
         trim_tail(&mut self.retries, RETRY_CAP);
     }
 
-    fn on_finished(&mut self, ok: bool, mut text: String) {
+    fn on_finished(&mut self, ok: bool, mut text: String, error_text: Option<String>) {
         // A tool that never printed its completion is not still running once the agent is done.
         self.open.clear();
         trim_tail(&mut text, TEXT_CAP);
+        self.result_error_text = if ok {
+            None
+        } else {
+            error_text.filter(|s| !s.is_empty()).map(|mut s| {
+                trim_tail(&mut s, TEXT_CAP);
+                s
+            })
+        };
         self.result = Some((ok, text));
     }
 }
 
 enum StreamEvent {
     Public(AgentEvent),
+    /// Event from a subagent: counts as activity, but must not clear the main agent's limit.
+    Subagent(AgentEvent),
+    /// A rejected usage-limit event, keeping `resetsAt` as a timestamp instead of only text.
+    UsageLimit {
+        message: String,
+        resets_at: Option<i64>,
+    },
+    /// A non-rejected (or overage) `rate_limit_event`: clears a previous rejection.
+    RateLimitAllowed,
     /// An agy tool/subagent finish without `step_index`: closes the newest open id-less tool,
     /// or counts one call and leaves nothing open when none is open.
     AgyIdlessFinished {
         name: String,
         detail: String,
+        subagent: bool,
+    },
+    /// A result event whose explicit error field is kept separate from assistant prose.
+    Finished {
+        ok: bool,
+        text: String,
+        error_text: Option<String>,
     },
     /// The complete list of background tasks, as a status line.
     Background(Option<String>),
@@ -416,7 +543,7 @@ fn classify_agy(event: &str, value: &Value) -> Option<Parsed> {
             model: model_of(value.get("model")).or_else(|| model_of(value.pointer("/init/model"))),
         }]),
         "step_update" => Parsed::Known(step_events(value)),
-        "result" => public_events(vec![agy_result(value)]),
+        "result" => Parsed::Known(vec![agy_result(value)]),
         // Some builds put the delta on the event itself rather than on a step.
         "agent_response" => public_events(text_delta(value)),
         _ => return None,
@@ -438,13 +565,32 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
             }
             _ => public_events(vec![AgentEvent::Other]),
         },
-        "rate_limit_event" => public_events(vec![rate_limit(value)]),
-        "user" => public_events(content_events(value, false)),
+        "rate_limit_event" => Parsed::Known(vec![rate_limit(value)]),
+        "user" => {
+            let subagent = from_subagent(value);
+            let events = content_events(value, false).into_iter().map(|event| {
+                if subagent {
+                    StreamEvent::Subagent(event)
+                } else {
+                    StreamEvent::Public(event)
+                }
+            });
+            Parsed::Known(events.collect())
+        }
         "assistant" => {
-            let new_round = (!from_subagent(value)).then_some(StreamEvent::NewRound);
-            let events = content_events(value, true)
-                .into_iter()
-                .map(StreamEvent::Public);
+            let subagent = from_subagent(value);
+            let new_round = (!subagent).then_some(StreamEvent::NewRound);
+            // Claude Code words its own API errors as an assistant message of this model; that
+            // is not the agent going on, so it must not clear a limit.
+            let notice =
+                value.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>");
+            let events = content_events(value, true).into_iter().map(|event| {
+                if subagent || notice {
+                    StreamEvent::Subagent(event)
+                } else {
+                    StreamEvent::Public(event)
+                }
+            });
             Parsed::Known(new_round.into_iter().chain(events).collect())
         }
         "thinking" => public_events(vec![]),
@@ -460,7 +606,12 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
                     .and_then(Value::as_str)
                     .is_none_or(|s| s == "success");
             let text = value.get("result").map(value_text).unwrap_or_default();
-            public_events(vec![AgentEvent::Finished { ok, text }])
+            let error_text = (!ok && !text.is_empty()).then(|| text.clone());
+            Parsed::Known(vec![StreamEvent::Finished {
+                ok,
+                text,
+                error_text,
+            }])
         }
         _ => return None,
     };
@@ -468,26 +619,31 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
 }
 
 /// Claude Code reports its limits on every run; only `rejected` means it was refused.
-fn rate_limit(value: &Value) -> AgentEvent {
-    let info = value.get("rate_limit_info");
-    let field = |key: &str| info.and_then(|i| i.get(key));
+fn rate_limit(value: &Value) -> StreamEvent {
+    let Some(info) = value.get("rate_limit_info") else {
+        return StreamEvent::Public(AgentEvent::Other);
+    };
+    let field = |key: &str| info.get(key);
     // With overage in use the run goes on although the plan's own limit is reached.
     if field("status").and_then(Value::as_str) != Some("rejected")
         || field("isUsingOverage").and_then(Value::as_bool) == Some(true)
     {
-        return AgentEvent::Other;
+        return StreamEvent::RateLimitAllowed;
     }
     let mut text = "usage limit reached".to_string();
     if let Some(kind) = field("rateLimitType").and_then(Value::as_str) {
         text.push_str(&format!(" ({})", cut_start(&one_line(kind), NAME_CAP)));
     }
-    if let Some(at) = field("resetsAt")
+    let resets_at = field("resetsAt")
         .and_then(Value::as_i64)
-        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
-    {
+        .filter(|&secs| chrono::DateTime::from_timestamp(secs, 0).is_some());
+    if let Some(at) = resets_at.and_then(|secs| chrono::DateTime::from_timestamp(secs, 0)) {
         text.push_str(&format!(", resets at {}", at.format("%Y-%m-%d %H:%M UTC")));
     }
-    AgentEvent::UsageLimit(text)
+    StreamEvent::UsageLimit {
+        message: text,
+        resets_at,
+    }
 }
 
 fn step_events(value: &Value) -> Vec<StreamEvent> {
@@ -542,7 +698,8 @@ fn agy_tool(step: &Value) -> Vec<StreamEvent> {
         return Vec::new();
     }
     let id = id_str(step.get("step_index"));
-    let name = if step.get("step_type").and_then(Value::as_str) == Some("subagent") {
+    let is_subagent = step.get("step_type").and_then(Value::as_str) == Some("subagent");
+    let name = if is_subagent {
         "subagent"
     } else {
         step.get("tool_name")
@@ -555,41 +712,56 @@ fn agy_tool(step: &Value) -> Vec<StreamEvent> {
         .pointer("/tool_info/parameters")
         .map(detail_of)
         .unwrap_or_default();
+    let wrap = |event| {
+        if is_subagent {
+            StreamEvent::Subagent(event)
+        } else {
+            StreamEvent::Public(event)
+        }
+    };
     if active {
-        return vec![StreamEvent::Public(AgentEvent::ToolStarted {
-            id,
-            name,
-            detail,
-        })];
+        return vec![wrap(AgentEvent::ToolStarted { id, name, detail })];
     }
     if id.is_empty() {
-        return vec![StreamEvent::AgyIdlessFinished { name, detail }];
+        return vec![StreamEvent::AgyIdlessFinished {
+            name,
+            detail,
+            subagent: is_subagent,
+        }];
     }
     vec![
-        StreamEvent::Public(AgentEvent::ToolStarted {
+        wrap(AgentEvent::ToolStarted {
             id: id.clone(),
             name,
             detail,
         }),
-        StreamEvent::Public(AgentEvent::ToolFinished { id }),
+        wrap(AgentEvent::ToolFinished { id }),
     ]
 }
 
-fn agy_result(value: &Value) -> AgentEvent {
+fn agy_result(value: &Value) -> StreamEvent {
     let body = value
         .get("result")
         .filter(|v| v.is_object())
         .unwrap_or(value);
     let ok = body.get("status").and_then(Value::as_str) == Some("SUCCESS");
-    // Failures often leave `response` empty and put the reason in `error`. An empty string
-    // is not a response, so it must not hide that field.
     let response = body.get("response").map(value_text).unwrap_or_default();
-    let text = if response.is_empty() {
-        body.get("error").map(error_text).unwrap_or_default()
+    let err = body.get("error").map(error_text).filter(|s| !s.is_empty());
+    // For a failed result, `error` must win over assistant prose in `response`; prose is kept
+    // only when there is no error field, and never passed as `error_text` for limit detection.
+    let text = if !ok {
+        err.clone().unwrap_or(response)
+    } else if response.is_empty() {
+        err.clone().unwrap_or_default()
     } else {
         response
     };
-    AgentEvent::Finished { ok, text }
+    let error_text = if ok { None } else { err };
+    StreamEvent::Finished {
+        ok,
+        text,
+        error_text,
+    }
 }
 
 fn error_text(value: &Value) -> String {
@@ -928,6 +1100,297 @@ fn trim_tail(text: &mut String, max_chars: usize) {
     if byte > 0 {
         text.drain(..byte);
     }
+}
+
+/// Phrases agents print when their plan or quota is used up.
+const LIMIT_PHRASES: [&str; 11] = [
+    "usage limit",
+    "rate limit",
+    "limit reached",
+    "too many requests",
+    "out of credits",
+    "out of usage",
+    "out of extra usage",
+    "credit balance is too low",
+    "resets at",
+    "resets in",
+    "upgrade your plan",
+];
+
+/// Words too ordinary on their own: the first counts only with one of the others on the line.
+const LIMIT_PAIRS: [(&str, &[&str]); 3] = [
+    ("quota", &["exceed", "reached", "exhausted"]),
+    ("insufficient", &["credit", "quota", "balance", "funds"]),
+    ("reached your", &["limit", "quota", "usage"]),
+];
+
+/// The first line of `text` that reads like a usage-limit message, cut to 160 characters.
+pub fn usage_limit_line(text: &str) -> Option<String> {
+    text.lines()
+        .find(|l| {
+            let low = l.to_lowercase();
+            if low.contains("not your usage limit") {
+                return false;
+            }
+            LIMIT_PHRASES.iter().any(|p| low.contains(p))
+                || LIMIT_PAIRS
+                    .iter()
+                    .any(|(a, with)| low.contains(a) && with.iter().any(|b| low.contains(b)))
+                || says_hit_limit(&low)
+                || says_exhausted(&low)
+                || says_429(&low)
+        })
+        .map(|l| l.trim().chars().take(160).collect())
+}
+
+/// Match phrases such as "You've hit your 5-hour limit · resets 9pm", "hit your org's monthly
+/// spend limit", "hit the credit limit", or "hit your spending cap.", while ignoring ordinary
+/// phrases like "hit your limit switch" or "hit the size limit of the buffer".
+fn says_hit_limit(low: &str) -> bool {
+    for prefix in ["hit your ", "hit the "] {
+        let is_the = prefix == "hit the ";
+        let mut from = 0;
+        while let Some(rel) = low[from..].find(prefix) {
+            let start = from + rel;
+            from = start + prefix.len();
+            if low[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let mut rest = &low[from..];
+            let mut tokens = 0;
+            while tokens < 4 {
+                let rest_trimmed = rest.trim_start();
+                let tok_end = rest_trimmed
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'' && c != '’')
+                    .unwrap_or(rest_trimmed.len());
+                let tok = &rest_trimmed[..tok_end];
+                if tok.is_empty() {
+                    break;
+                }
+                let tail = &rest_trimmed[tok_end..];
+                if matches!(tok, "limit" | "quota" | "cap")
+                    && (tok == "quota"
+                        || tokens > 0
+                        || (!is_the && tok == "limit" && ok_after_bare_limit(tail)))
+                {
+                    return true;
+                }
+                let tok_base = tok
+                    .strip_suffix("'s")
+                    .or_else(|| tok.strip_suffix("’s"))
+                    .unwrap_or(tok);
+                if !is_limit_qualifier(tok_base) {
+                    break;
+                }
+                tokens += 1;
+                rest = tail;
+            }
+        }
+    }
+    false
+}
+
+fn ok_after_bare_limit(tail: &str) -> bool {
+    let tail_trimmed = tail.trim_start();
+    let next_word = tail_trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    tail_trimmed.is_empty()
+        || tail_trimmed.starts_with(|c: char| !c.is_ascii_alphanumeric())
+        || matches!(
+            next_word,
+            "for"
+                | "on"
+                | "in"
+                | "until"
+                | "reset"
+                | "resets"
+                | "please"
+                | "try"
+                | "today"
+                | "now"
+                | "again"
+        )
+}
+
+fn is_limit_qualifier(tok: &str) -> bool {
+    if matches!(
+        tok,
+        "usage"
+            | "rate"
+            | "plan"
+            | "session"
+            | "daily"
+            | "weekly"
+            | "monthly"
+            | "hourly"
+            | "hour"
+            | "hours"
+            | "day"
+            | "days"
+            | "minute"
+            | "minutes"
+            | "spend"
+            | "spending"
+            | "token"
+            | "tokens"
+            | "request"
+            | "requests"
+            | "api"
+            | "credit"
+            | "credits"
+            | "message"
+            | "messages"
+            | "prompt"
+            | "prompts"
+            | "free"
+            | "opus"
+            | "sonnet"
+            | "org"
+            | "organization"
+            | "team"
+            | "workspace"
+            | "account"
+            | "channel"
+            | "extra"
+    ) {
+        return true;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    for suffix in [
+        "-hour", "-hours", "-hr", "-day", "-days", "-minute", "-min", "-week",
+    ] {
+        if let Some(num) = tok.strip_suffix(suffix) {
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn says_exhausted(low: &str) -> bool {
+    const WHAT: [&str; 7] = [
+        "usage", "quota", "balance", "credit", "credits", "resource", "limit",
+    ];
+    let mut words = low.split(|c: char| !c.is_ascii_alphanumeric());
+    low.contains("resourceexhausted")
+        || (words.any(|w| w == "exhausted")
+            && low
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| WHAT.contains(&w)))
+}
+
+/// 429 as an HTTP status, not a line number.
+fn says_429(low: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric();
+    low.match_indices("429").any(|(at, _)| {
+        let (before, after) = (&low[..at], &low[at + 3..]);
+        // `app.rs:429` is a place in a file; `"code":429` is JSON.
+        if before.ends_with(is_word)
+            || after.starts_with(is_word)
+            || (before.ends_with(':') && !before.ends_with("\":"))
+        {
+            return false;
+        }
+        let mut earlier = before.rsplit(|c| !is_word(c)).filter(|w| !w.is_empty());
+        let previous = earlier.next().unwrap_or("");
+        // `HTTP/1.1 429`
+        let http_version = previous.bytes().all(|b| b.is_ascii_digit())
+            && earlier.find(|w| !w.bytes().all(|b| b.is_ascii_digit())) == Some("http");
+        let next = after.split(|c| !is_word(c)).find(|w| !w.is_empty());
+        http_version
+            || matches!(
+                previous,
+                "http" | "status" | "statuscode" | "error" | "code"
+            )
+            || matches!(next, Some("error" | "status"))
+    })
+}
+
+/// A clock time up to this far in the past still counts as reached.
+const RESET_GRACE_SECS: i64 = 15 * 60;
+
+/// Unix timestamp for local wall-clock `(hour, min, 0)` at or up to 15 minutes before `now_secs`,
+/// else the next future occurrence. Tries both occurrences on fall-back nights.
+pub fn next_local_time_unix(now_secs: i64, hour: u32, min: u32) -> Option<i64> {
+    use chrono::{DateTime, Local, LocalResult, TimeZone};
+    let now_date = DateTime::from_timestamp(now_secs, 0)?
+        .with_timezone(&Local)
+        .date_naive();
+    next_local_time_with(now_secs, now_date, hour, min, |ndt| {
+        match Local.from_local_datetime(&ndt) {
+            LocalResult::Single(dt) => LocalResult::Single(dt.timestamp()),
+            LocalResult::Ambiguous(a, b) => LocalResult::Ambiguous(a.timestamp(), b.timestamp()),
+            LocalResult::None => LocalResult::None,
+        }
+    })
+}
+
+fn next_local_time_with(
+    now_secs: i64,
+    now_date: chrono::NaiveDate,
+    hour: u32,
+    min: u32,
+    resolve: impl Fn(chrono::NaiveDateTime) -> chrono::LocalResult<i64>,
+) -> Option<i64> {
+    use chrono::{LocalResult, NaiveTime};
+    let time = NaiveTime::from_hms_opt(hour, min, 0)?;
+    let earliest_ok = now_secs.saturating_sub(RESET_GRACE_SECS);
+    // Start from yesterday in case `now` is just past midnight and the message names late last night.
+    let mut date = now_date.pred_opt().unwrap_or(now_date);
+    for _ in 0..4 {
+        let candidates = match resolve(date.and_time(time)) {
+            LocalResult::Single(ts) => [Some(ts), None],
+            LocalResult::Ambiguous(first, second) => [Some(first), Some(second)],
+            LocalResult::None => [None, None],
+        };
+        for ts in candidates.into_iter().flatten() {
+            if ts >= earliest_ok {
+                return Some(ts);
+            }
+        }
+        date = date.succ_opt()?;
+    }
+    None
+}
+
+/// Format unix seconds as local `HH:MM`.
+pub fn format_local_hhmm(secs: i64) -> Option<String> {
+    use chrono::{DateTime, Local};
+    Some(
+        DateTime::from_timestamp(secs, 0)?
+            .with_timezone(&Local)
+            .format("%H:%M")
+            .to_string(),
+    )
+}
+
+/// Format unix seconds as local `"Sat 12-26 09:01"` (always with the date).
+pub fn format_local_datetime(secs: i64) -> Option<String> {
+    use chrono::{DateTime, Local};
+    Some(
+        DateTime::from_timestamp(secs, 0)?
+            .with_timezone(&Local)
+            .format("%a %m-%d %H:%M")
+            .to_string(),
+    )
+}
+
+/// Format unix seconds as local `HH:MM` when on the same local day as `now_secs`,
+/// otherwise `"Sat 12-26 09:01"`.
+pub fn format_local_time(secs: i64, now_secs: i64) -> Option<String> {
+    use chrono::{DateTime, Local};
+    let dt = DateTime::from_timestamp(secs, 0)?.with_timezone(&Local);
+    let now_dt = DateTime::from_timestamp(now_secs, 0)?.with_timezone(&Local);
+    Some(if dt.date_naive() == now_dt.date_naive() {
+        dt.format("%H:%M").to_string()
+    } else {
+        dt.format("%a %m-%d %H:%M").to_string()
+    })
 }
 
 #[cfg(test)]
@@ -2005,22 +2468,22 @@ mod tests {
         let mut state = StreamState::default();
         for i in 0..=SEEN_CAP {
             let id = format!("id-{i}");
-            state.on_tool_started(id.clone(), "t".into(), String::new());
+            state.on_tool_started(id.clone(), "t".into(), String::new(), false);
             state.on_tool_finished(&id);
         }
         assert_eq!(state.seen.len(), SEEN_CAP);
         assert_eq!(state.seen_order.len(), SEEN_CAP);
         assert_eq!(state.tool_calls(), SEEN_CAP + 1);
         // Oldest id was evicted; newest and second-oldest are still deduplicated.
-        state.on_tool_started("id-1".into(), "t".into(), String::new());
-        state.on_tool_started(format!("id-{SEEN_CAP}"), "t".into(), String::new());
+        state.on_tool_started("id-1".into(), "t".into(), String::new(), false);
+        state.on_tool_started(format!("id-{SEEN_CAP}"), "t".into(), String::new(), false);
         assert_eq!(state.tool_calls(), SEEN_CAP + 1);
-        state.on_tool_started("id-0".into(), "t".into(), String::new());
+        state.on_tool_started("id-0".into(), "t".into(), String::new(), false);
         assert_eq!(state.tool_calls(), SEEN_CAP + 2);
 
         let mut state = StreamState::default();
         for i in 0..=OPEN_CAP {
-            state.on_tool_started(format!("open-{i}"), "t".into(), String::new());
+            state.on_tool_started(format!("open-{i}"), "t".into(), String::new(), false);
         }
         assert_eq!(state.open.len(), OPEN_CAP);
         // Oldest open tool was already dropped.
@@ -2156,9 +2619,232 @@ mod tests {
             "{limit}"
         );
         assert_eq!(state.final_text(), limit);
+        assert_eq!(state.usage_limit_resets_at(), Some(1_797_991_200));
+        // A later rejected event without resetsAt keeps the earlier timestamp.
+        state.push_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#);
+        assert_eq!(state.usage_limit_resets_at(), Some(1_797_991_200));
         assert_eq!(
             parse_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#),
             vec![AgentEvent::UsageLimit("usage limit reached".into())]
+        );
+    }
+
+    #[test]
+    fn error_result_text_and_local_time_helpers() {
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"usage limit"}]}}"#,
+        );
+        assert_eq!(state.error_result_text(), None);
+        state.push_line(r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#);
+        assert_eq!(state.error_result_text(), None);
+        state.push_line(
+            r#"{"type":"result","subtype":"error","is_error":true,"result":"hit your weekly limit"}"#,
+        );
+        assert_eq!(state.error_result_text(), Some("hit your weekly limit"));
+
+        let now = 1_797_991_200;
+        let next = next_local_time_unix(now, 21, 0).unwrap();
+        assert!(next >= now - RESET_GRACE_SECS && next <= now + 3 * 86_400);
+        let hhmm = format_local_hhmm(next).unwrap();
+        assert_eq!(hhmm, "21:00");
+        assert_eq!(next_local_time_unix(now, 25, 0), None);
+    }
+
+    #[test]
+    fn last_retry_is_kept_apart_from_assistant_text() {
+        let mut state = StreamState::default();
+        state.push_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"rate limit mentioned"}]}}"#,
+        );
+        assert_eq!(state.last_retry(), None);
+        assert_eq!(state.retry_seq(), 0);
+        let progress_before = state.main_progress();
+        state.push_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"error","message":"Individual quota reached. Resets in 2h10m"}}"#,
+        );
+        assert_eq!(
+            state.last_retry(),
+            Some("Individual quota reached. Resets in 2h10m")
+        );
+        let seq_at_limit = state.retry_seq();
+        assert_eq!(seq_at_limit, 1);
+        // A generic error must not replace a message that named a limit (or bump its seq).
+        state.push_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"error","message":"Agent execution terminated due to error."}}"#,
+        );
+        assert_eq!(
+            state.last_retry(),
+            Some("Individual quota reached. Resets in 2h10m")
+        );
+        assert_eq!(state.retry_seq(), seq_at_limit);
+        // A non-limit note ("not your usage limit") must not replace it either.
+        state.push_line(
+            r#"{"type":"retry","message":"Server is temporarily limiting requests (not your usage limit)"}"#,
+        );
+        assert_eq!(
+            state.last_retry(),
+            Some("Individual quota reached. Resets in 2h10m")
+        );
+        assert_eq!(state.retry_seq(), seq_at_limit);
+        // A later message of the main agent means it went on past that error.
+        state.push_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"still going"}]}}"#,
+        );
+        assert_eq!(state.last_retry(), None);
+        assert!(state.main_progress() > progress_before);
+        // A rejected rate_limit_event sets `usage_limit`, not `last_retry`.
+        let mut rl_state = StreamState::default();
+        rl_state.push_line(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797991200}}"#,
+        );
+        assert!(rl_state.usage_limit().is_some());
+        assert_eq!(rl_state.last_retry(), None);
+    }
+
+    #[test]
+    fn failed_agy_result_prefers_error_over_response_prose() {
+        let mut with_error = StreamState::default();
+        with_error.push_line(
+            r#"{"event":"result","result":{"status":"ERROR","response":"I was writing about rate limit handling","error":{"message":"Individual quota reached"}}}"#,
+        );
+        assert_eq!(with_error.finished(), Some(false));
+        assert_eq!(with_error.final_text(), "Individual quota reached");
+        assert_eq!(
+            with_error.error_result_text(),
+            Some("Individual quota reached")
+        );
+
+        let mut prose_only = StreamState::default();
+        prose_only.push_line(
+            r#"{"event":"result","result":{"status":"ERROR","response":"I was writing about rate limit handling"}}"#,
+        );
+        assert_eq!(prose_only.finished(), Some(false));
+        assert_eq!(
+            prose_only.final_text(),
+            "I was writing about rate limit handling"
+        );
+        assert_eq!(prose_only.error_result_text(), None);
+    }
+
+    #[test]
+    fn usage_limit_clears_on_recovery_but_not_on_subagent_events() {
+        let reject = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797991200}}"#;
+
+        // Allowed and overage rate_limit_event clear it.
+        for clear_line in [
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","isUsingOverage":true}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"continuing"}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"ls"}}}}"#,
+        ] {
+            let mut state = StreamState::default();
+            state.push_line(reject);
+            assert!(state.usage_limit().is_some(), "{clear_line}");
+            assert_eq!(state.usage_limit_resets_at(), Some(1_797_991_200));
+            state.push_line(clear_line);
+            assert_eq!(state.usage_limit(), None, "{clear_line}");
+            assert_eq!(state.usage_limit_resets_at(), None, "{clear_line}");
+        }
+
+        // Subagent events (Claude parent_tool_use_id and agy step_type: "subagent") do not clear it.
+        let mut state = StreamState::default();
+        state.push_line(reject);
+        state.push_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"sub"},{"type":"tool_use","id":"s1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":"t0"}"#,
+        );
+        state.push_line(
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"subagent","tool_info":{"parameters":{"CommandLine":"ls"}}}}"#,
+        );
+        // Nor does Claude Code's own notice about the rejection.
+        state.push_line(
+            r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your limit"}]}}"#,
+        );
+        assert!(state.usage_limit().is_some());
+        assert_eq!(state.usage_limit_resets_at(), Some(1_797_991_200));
+    }
+
+    #[test]
+    fn next_local_time_respects_grace_window_and_fallback_repeat() {
+        use chrono::{LocalResult, NaiveDate, NaiveTime};
+        let day = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let target_ts = 1_000_000i64;
+        let resolve_single = |ndt: chrono::NaiveDateTime| {
+            let days = ndt.date().signed_duration_since(day).num_days();
+            let secs = ndt
+                .time()
+                .signed_duration_since(NaiveTime::from_hms_opt(21, 0, 0).unwrap())
+                .num_seconds();
+            LocalResult::Single(target_ts + days * 86_400 + secs)
+        };
+        // 5s past and exactly 15m past stay on today.
+        assert_eq!(
+            next_local_time_with(target_ts + 5, day, 21, 0, resolve_single),
+            Some(target_ts)
+        );
+        assert_eq!(
+            next_local_time_with(target_ts + 900, day, 21, 0, resolve_single),
+            Some(target_ts)
+        );
+        // 15m01s past moves to tomorrow.
+        assert_eq!(
+            next_local_time_with(target_ts + 901, day, 21, 0, resolve_single),
+            Some(target_ts + 86_400)
+        );
+        // Fall-back night: 01:30 occurs at t1 and t1 + 3600.
+        let t1 = 2_000_000i64;
+        let t2 = t1 + 3_600;
+        let repeat_time = NaiveTime::from_hms_opt(1, 30, 0).unwrap();
+        let resolve_fallback = |ndt: chrono::NaiveDateTime| {
+            let days = ndt.date().signed_duration_since(day).num_days();
+            let secs = ndt.time().signed_duration_since(repeat_time).num_seconds();
+            if days == 0 && secs == 0 {
+                LocalResult::Ambiguous(t1, t2)
+            } else {
+                LocalResult::Single(t2 + days * 86_400 + secs)
+            }
+        };
+        assert_eq!(
+            next_local_time_with(t1 - 60, day, 1, 30, resolve_fallback),
+            Some(t1)
+        );
+        assert_eq!(
+            next_local_time_with(t1 + 60, day, 1, 30, resolve_fallback),
+            Some(t1)
+        );
+        // 20m past the first occurrence picks the second occurrence, not tomorrow.
+        assert_eq!(
+            next_local_time_with(t1 + 1_200, day, 1, 30, resolve_fallback),
+            Some(t2)
+        );
+        assert_eq!(
+            next_local_time_with(t2 + 1_200, day, 1, 30, resolve_fallback),
+            Some(t2 + 86_400)
+        );
+    }
+
+    #[test]
+    fn format_local_time_adds_date_only_on_other_days() {
+        use chrono::{DateTime, Local};
+        let now = 1_797_991_200i64;
+        let now_dt = DateTime::from_timestamp(now, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        let same_day = format_local_time(now, now).unwrap();
+        assert_eq!(same_day, now_dt.format("%H:%M").to_string());
+        let later = now + 2 * 86_400;
+        let later_dt = DateTime::from_timestamp(later, 0)
+            .unwrap()
+            .with_timezone(&Local);
+        assert_eq!(
+            format_local_time(later, now).unwrap(),
+            later_dt.format("%a %m-%d %H:%M").to_string()
+        );
+        assert_eq!(
+            format_local_datetime(now).unwrap(),
+            now_dt.format("%a %m-%d %H:%M").to_string()
         );
     }
 
