@@ -639,9 +639,9 @@ cost -0.0120 [-0.0323, +0.0006]. Pooled over both days (2 runs per arm per task)
 
 ## 2026-12-23 · Process note: 39 relay jobs, and what one accepted half-finished job led to
 
-**The jobs.** Two nights, one supervisor that wrote prompts and read diffs, writers behind `pipishrimp relay`. The writer's machine compiled nothing; the acceptance command built and tested on a server. 39 jobs, 47 agent stages, 2.8 agent hours. 35 jobs were accepted.
+**The jobs.** Two nights, one supervisor that wrote prompts and read diffs, writers behind `pipishrimp relay`. The writer's machine compiled nothing; the acceptance command built and tested on a server. 39 jobs, 47 agent stages, 2.8 hours of stages (writing and the check after it; relay did not time them apart). 35 jobs were accepted.
 
-| Writer | Stages | Median | Accepted on the first stage |
+| Writer | Stages | Median, check included | Accepted on the first stage |
 |---|---:|---:|---:|
 | Claude (plan login) | 38 | 183 s | 30 of 34 jobs |
 | agy (gemini-helium-high) | 9 | 317 s | 1 of 5 jobs |
@@ -661,3 +661,5 @@ The two rows are not a comparison: agy got the five largest jobs (700 to 3,000 c
 **Drills.** The built binary with stand-in agents: repair, handing over, waiting for a reset, a host that is down, a host lost half way, Ctrl-C. The remote script also ran over real ssh; there a dropped connection turned out to leave two marker files, which no test had shown.
 
 **Limits.** One repository, one supervisor, no control group. A real usage limit has not been met with the new version yet.
+
+**First real job with the released 0.1.14.** "`pipishrimp agents` says which agents relay can use", written on a Mac by agy (gemini-helium-high), checked on the Linux server with `--accept-host`. Accepted on the first stage, two files, exactly the ones allowed; nothing had to be corrected in review. relay reported 335 s. The logs show 33 s of writing and 302 s of the server's first build and 962 tests: the stage time hides which of the two is slow, and it includes the check in the table above as well. Repair, hand-over and waiting were switched on but not needed, so they still have not met a real failure.
