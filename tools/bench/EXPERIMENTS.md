@@ -706,4 +706,6 @@ Times include the check.
 - **A format read from an installed program can be checked cheaply.** One 41 s run of the real cursor-agent, with its output recorded, confirmed the events the code reads.
 - **A supervisor's mistake:** one full check ran on the old commit, because the push had failed and the script went on. The script now prints the commit it tested and the one it wanted.
 
+- **Looking at real leftovers found the worst one.** Three more readers went over all the changes together. One of them looked at the worktrees still on the Mac: of 66, the 14 from four days earlier had lost `.git` and most files. macOS deletes files in the temp directory after 3 days, and an interrupted stage's edits exist only there. Relay's worktrees are now in the home directory (one job: 199 s, repairs 281 s and 275 s, accepted). No reading of the code alone had shown this. The first new place was a hidden directory; a reviewer ran an Express 5 app there and got 404 where the same code answers 200, so it is `~/pipishrimp-relay-worktrees`.
+
 **Limits.** `--resume` has not been tried with a real agent, only with stand-ins. Nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.

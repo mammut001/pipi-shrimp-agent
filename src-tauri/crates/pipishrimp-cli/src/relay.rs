@@ -687,12 +687,17 @@ fn handoff_packet_with_facts(
         )
     };
     let mut work = String::new();
-    if let Some(paths) = facts.previous_changed {
+    // With nothing changed at all, neither "(none)" nor "already committed" says anything.
+    let nothing = changed == "(no file was changed)";
+    if let Some(paths) = facts
+        .previous_changed
+        .filter(|p| !(nothing && *p == "(none)"))
+    {
         work.push_str(&format!(
             "\nChanged by the previous agent ({previous}): {paths}"
         ));
     }
-    if let Some(base) = facts.base {
+    if let Some(base) = facts.base.filter(|_| !nothing) {
         work.push_str(&format!(
             "\nThe work is already committed; to see it: git diff {base} HEAD"
         ));
@@ -3194,7 +3199,11 @@ fn run_inner_with_resume<W: Write>(
         if let Some(note) = &reason_note {
             let _ = writeln!(w, "{note}");
         }
-        if files == 0 && taken && !clean_finish && !stage_accepted {
+        // Tool calls up to a limit, silence or a missing answer: it did work, on something.
+        let cut_off_at_work = tool_calls > 0
+            && out_of_usage.is_none()
+            && (outcome.timed_out || outcome.stalled || ended_early);
+        if files == 0 && taken && !clean_finish && !stage_accepted && !cut_off_at_work {
             let why = match &out_of_usage {
                 Some(message) => format!("out of usage: {message}"),
                 None => reason.clone().unwrap_or_else(|| how.clone()),
@@ -3721,6 +3730,7 @@ mod tests {
     }
 
     fn repo() -> tempfile::TempDir {
+        pipishrimp_core::external::keep_worktrees_in_temp();
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("state.txt"), "broken\n").unwrap();
         git(d.path(), &["init", "-q"]);
@@ -4720,6 +4730,20 @@ mod tests {
             None,
             facts,
         )
+    }
+
+    #[test]
+    fn a_packet_with_nothing_changed_does_not_point_at_committed_work() {
+        let facts = PacketFacts {
+            base: Some("abc123"),
+            previous_changed: Some("(none)"),
+            ..PacketFacts::default()
+        };
+        let p =
+            handoff_packet_with_facts("T", "agy", 2, "", "nope", None, false, false, None, &facts);
+        assert!(p.contains("(no file was changed)"), "{p}");
+        assert!(!p.contains("already committed"), "{p}");
+        assert!(!p.contains("Changed by the previous agent"), "{p}");
     }
 
     #[test]
@@ -9129,6 +9153,24 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         // The header quotes the command itself; only the block of its output must be gone.
         assert!(!out.contains("  | MISSING: the-thing"), "{out}");
         assert!(!out.contains("last output:"), "{out}");
+    }
+
+    #[test]
+    fn an_agent_cut_off_at_work_without_a_change_is_not_one_that_could_not_work() {
+        let bin = tempfile::tempdir().unwrap();
+        let init = r#"{"type":"system","subtype":"init","model":"grok-4.7"}"#;
+        let tool = r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}"#;
+        let body = format!("{}\n{}", echo_json(init), echo_json(tool));
+        script(bin.path(), "grok", &body);
+        let r = repo();
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
+        o.accept = "echo 'MISSING: the-thing'; exit 1".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("ended without a final answer"), "{out}");
+        assert!(!out.contains("No agent could work"), "{out}");
+        assert!(out.contains("  | MISSING: the-thing"), "{out}");
     }
 
     #[test]

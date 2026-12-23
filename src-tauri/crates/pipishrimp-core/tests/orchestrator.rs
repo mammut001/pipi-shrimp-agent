@@ -2252,6 +2252,7 @@ static PATH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_external_profile_runs_the_agent_in_a_worktree_and_reports_where_the_changes_are() {
     let _path_guard = PATH_LOCK.lock().await;
+    pipishrimp_core::external::keep_worktrees_in_temp();
     use std::os::unix::fs::PermissionsExt;
     let git = |dir: &std::path::Path, args: &[&str]| {
         std::process::Command::new("git")
@@ -2759,6 +2760,7 @@ async fn auto_continue_does_not_resend_or_store_user_images() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_session_refuses_while_external_worker_runs() {
     let _path_guard = PATH_LOCK.lock().await;
+    pipishrimp_core::external::keep_worktrees_in_temp();
     use std::os::unix::fs::PermissionsExt;
     let git = |dir: &std::path::Path, args: &[&str]| {
         std::process::Command::new("git")
@@ -2851,6 +2853,7 @@ async fn delete_session_refuses_while_external_worker_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_chosen_as_a_role_model_runs_that_agent_with_its_model() {
     let _path_guard = PATH_LOCK.lock().await;
+    pipishrimp_core::external::keep_worktrees_in_temp();
     use std::os::unix::fs::PermissionsExt;
     let git = |dir: &std::path::Path, args: &[&str]| {
         std::process::Command::new("git")
