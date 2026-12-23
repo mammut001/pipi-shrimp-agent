@@ -649,6 +649,10 @@ fn stage_paths(paths: &[String]) -> String {
 fn limit_blocks(key: &str, binary: &str, model: Option<&str>) -> bool {
     match key.split_once(':') {
         None => key == binary,
+        // agy's limit on the models that are not Gemini; its default model may be one.
+        Some(("agy", "third-party")) => {
+            binary == "agy" && !model.is_some_and(|m| m.to_ascii_lowercase().contains("gemini"))
+        }
         Some((of, family)) => {
             of == binary && model.is_some_and(|m| m.to_ascii_lowercase().contains(family))
         }
@@ -785,12 +789,13 @@ fn handoff_stat(stat: &str, base: &str) -> String {
 
 /// The `--accept` command. It runs in a background process group, where reading the terminal
 /// stops it, so it gets no stdin. stderr joins stdout in the order printed, so the end of the
-/// output is the end of what happened.
-fn acceptance_command(dir: &std::path::Path, script: &str) -> Command {
+/// output is the end of what happened. `RELAY_BASE` is the commit the run started from.
+fn acceptance_command(dir: &std::path::Path, script: &str, base: &str) -> Command {
     let mut command = Command::new("sh");
     command
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
+        .env("RELAY_BASE", base)
         .args(["-c", &format!("exec 2>&1\n{script}")]);
     command
 }
@@ -2005,6 +2010,9 @@ fn run_inner_with_resume<W: Write>(
                 if !plan.exhausted.is_empty() {
                     obj.insert("exhausted".to_string(), exhausted_json(&plan.exhausted));
                 }
+                if let Some(passes) = plan.base_passes {
+                    obj.insert("base_passes".to_string(), json!(passes));
+                }
                 if !initial_adopted.is_empty() {
                     obj.insert("adopted".to_string(), json!(initial_adopted));
                 }
@@ -2025,7 +2033,8 @@ fn run_inner_with_resume<W: Write>(
     let mut acceptance_output = String::new();
     let mut accept_timed_out = false;
     let mut accept_ended: Option<String> = None;
-    let mut preflight_passes = false;
+    // The check passed on the untouched checkout, before any agent of this or an earlier run.
+    let mut base_passes = resume.as_ref().and_then(|p| p.base_passes) == Some(true);
     // Set when the stage we accepted was killed while it was still working.
     let mut accepted_stop: Option<&'static str> = None;
     // Set when the stage we accepted exited 0 without a final answer.
@@ -2045,6 +2054,9 @@ fn run_inner_with_resume<W: Write>(
     let mut accepted_off_branch: Vec<String> = Vec::new();
     let mut accepted_without_agent = false;
     let mut pre_accept_passed = false;
+    // The agent (and how it ended) of a last stage whose pass shows nothing: the check passed
+    // before any agent ran, and this one did not finish.
+    let mut unproven: Option<(&str, String)> = None;
     // The acceptance command on the untouched checkout (or carried-over work on resume): if it
     // already passes it cannot tell whether the task was done, and if it cannot even run (exit
     // 126/127) no agent can satisfy it.
@@ -2088,6 +2100,7 @@ fn run_inner_with_resume<W: Write>(
                     path_var,
                     &wt.repo,
                     &wt.start,
+                    &wt.base,
                     &ref_name,
                     remote_subdir,
                     &opts.accept,
@@ -2107,7 +2120,7 @@ fn run_inner_with_resume<W: Write>(
                 }
             }
         } else {
-            let pre = acceptance_command(&work_dir, &opts.accept);
+            let pre = acceptance_command(&work_dir, &opts.accept, &wt.base);
             run_limited(pre, opts.accept_timeout, Some(stop.as_cancel()))
         };
         let state_label = if resume.is_some() {
@@ -2121,6 +2134,15 @@ fn run_inner_with_resume<W: Write>(
                 .as_ref()
                 .ok()
                 .map(|o| check_ended(o, opts.accept_timeout));
+        }
+        // A check that was stopped or could not run gave no answer.
+        if let (None, Ok(o)) = (&resume, &pre_outcome) {
+            if !o.cancelled && !o.timed_out && !matches!(o.exit, None | Some(126 | 127)) {
+                base_passes = o.exit == Some(0);
+                if let Some(l) = log.as_mut() {
+                    l.set("base_passes", json!(base_passes));
+                }
+            }
         }
         match pre_outcome {
             Ok(o) if o.cancelled => {
@@ -2159,13 +2181,17 @@ fn run_inner_with_resume<W: Write>(
                         l.set("accepted_without_agent", json!(true));
                     }
                 } else {
-                    let _ = writeln!(
-                        w,
-                        "note: the acceptance command already passes before any agent ran, so a pass will not show the task was done"
-                    );
-                    preflight_passes = true;
                     if resume.is_some() {
+                        let _ = writeln!(
+                            w,
+                            "note: the acceptance command already passes on the carried-over work"
+                        );
                         acceptance_output = o.output();
+                    } else {
+                        let _ = writeln!(
+                            w,
+                            "note: the acceptance command already passes before any agent ran, so a pass will not show the task was done"
+                        );
                     }
                     if let Some(l) = log.as_mut() {
                         l.set("preflight", json!("passes"));
@@ -2811,6 +2837,7 @@ fn run_inner_with_resume<W: Write>(
                             path_var,
                             &wt.repo,
                             &commit,
+                            &wt.base,
                             &ref_name,
                             remote_subdir,
                             &opts.accept,
@@ -2833,7 +2860,7 @@ fn run_inner_with_resume<W: Write>(
                     }
                 }
             } else {
-                let accept = acceptance_command(&work_dir, &opts.accept);
+                let accept = acceptance_command(&work_dir, &opts.accept, &wt.base);
                 let check_started = Instant::now();
                 let verdict = run_limited(accept, opts.accept_timeout, Some(stop.as_cancel()));
                 let check_secs = Some(check_started.elapsed().as_secs());
@@ -2964,7 +2991,14 @@ fn run_inner_with_resume<W: Write>(
             let hint = reason_hint(reason, f.agent.binary, files, id);
             format!("note: {} said: {reason}{hint}", f.agent.binary)
         });
-        let limit_key = match state.usage_limit_model() {
+        let third_party = f.agent.binary == "agy"
+            && out_of_usage
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("third-party usage limit"));
+        let limit_key = match state
+            .usage_limit_model()
+            .or(third_party.then_some("third-party"))
+        {
             Some(family) => format!("{}:{family}", f.agent.binary),
             None => f.agent.binary.to_string(),
         };
@@ -3162,11 +3196,17 @@ fn run_inner_with_resume<W: Write>(
         }
         // Refuse a later agent's unclean pass only when the check already passed as the usage ran
         // out (it then proves nothing). A stage cut off by a usage limit never settles.
-        accepted = stage_accepted && out_of_usage.is_none() && !out_of_usage_passed;
+        let pass_shows_nothing =
+            stage_accepted && base_passes && !clean_finish && out_of_usage.is_none();
+        unproven = pass_shows_nothing.then(|| (f.agent.binary, how.clone()));
+        accepted =
+            stage_accepted && out_of_usage.is_none() && !out_of_usage_passed && !pass_shows_nothing;
         if accepted {
             ended_out_of_usage = None;
         }
-        let verdict = if stage_accepted {
+        let verdict = if pass_shows_nothing {
+            "PASSED, but it also passed before any agent ran".to_string()
+        } else if stage_accepted {
             "PASSED".to_string()
         } else if passed_not_taken.is_some() {
             "PASSED, but the work is not on the relay branch".to_string()
@@ -3285,7 +3325,8 @@ fn run_inner_with_resume<W: Write>(
                 "agent_secs": agent_secs,
                 "check_secs": check_secs,
                 "files": files,
-                "accepted": stage_accepted,
+                "accepted": stage_accepted && !pass_shows_nothing,
+                "unproven": pass_shows_nothing,
                 "accept_timed_out": accept_timed_out,
                 "changed_paths": changed_paths,
                 "error_text": said,
@@ -3389,6 +3430,7 @@ fn run_inner_with_resume<W: Write>(
         let retry = is_last
             && (outcome.stalled || ended_early)
             && !accepted
+            && !pass_shows_nothing
             && taken
             && limit.is_none()
             && !retried;
@@ -3436,7 +3478,7 @@ fn run_inner_with_resume<W: Write>(
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
     let mut cautions: Vec<String> = Vec::new();
     if accepted {
-        if preflight_passes {
+        if base_passes {
             cautions.push(
                 "the acceptance command already passes before any agent ran, so a pass will not show the task was done"
                     .to_string(),
@@ -3485,6 +3527,9 @@ fn run_inner_with_resume<W: Write>(
                 }),
             );
         }
+        if let Some((agent, how)) = unproven.as_ref().filter(|_| !accepted) {
+            log.set("unproven", json!({"agent": agent, "how": how}));
+        }
         if !cautions.is_empty() {
             log.set("cautions", json!(cautions.clone()));
         }
@@ -3530,6 +3575,16 @@ fn run_inner_with_resume<W: Write>(
         } else {
             let _ = writeln!(w, "Branch and worktree were kept: {branch} ({work})");
         }
+        note_log(w, &log);
+        note_continue(w, &log);
+        1
+    } else if let Some((agent, how)) = &unproven {
+        let _ = writeln!(
+            w,
+            "\nNot finished: {agent} {how}. The acceptance command passes, but it also passed before any agent ran.\n\
+             Review:  git diff {base}..{branch}\n\
+             Keep it:  git merge {branch}   (worktree: {work})"
+        );
         note_log(w, &log);
         note_continue(w, &log);
         1
@@ -5394,6 +5449,72 @@ mod tests {
     }
 
     #[test]
+    fn a_stage_that_changed_nothing_adds_no_commit() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo wip > state.txt");
+        script(bin.path(), "cursor-agent", "true");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let rec = &crate::relay_log::runs(logs.path())[0];
+        let range = format!(
+            "{}..{}",
+            rec["base"].as_str().unwrap(),
+            rec["branch"].as_str().unwrap()
+        );
+        assert_eq!(git(r.path(), &["rev-list", "--count", &range]).trim(), "1");
+    }
+
+    #[test]
+    fn the_acceptance_command_sees_the_base_commit() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        o.accept =
+            format!("test \"$RELAY_BASE\" = {base} && ! git diff --quiet $RELAY_BASE -- state.txt");
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+    }
+
+    #[test]
+    fn a_pass_from_before_any_agent_does_not_accept_an_agent_that_failed() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "exit 1");
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(20));
+        o.accept = "true".into();
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("stage 2"), "{text}");
+
+        o.chain = vec!["agy".to_string()];
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("Not finished: agy exit 1."), "{text}");
+    }
+
+    #[test]
+    fn agys_third_party_limit_leaves_its_gemini_models() {
+        let key = "agy:third-party";
+        assert!(limit_blocks(key, "agy", None));
+        assert!(limit_blocks(key, "agy", Some("claude-sonnet-5-5")));
+        assert!(!limit_blocks(key, "agy", Some("Gemini-helium-high")));
+        assert!(!limit_blocks(key, "claude", None));
+        assert!(limit_blocks("agy", "agy", Some("gemini-helium-high")));
+    }
+
+    #[test]
     fn an_acceptance_that_already_passes_is_a_caution_on_the_verdict() {
         let bin = tempfile::tempdir().unwrap();
         script(bin.path(), "agy", "echo fixed > state.txt");
@@ -6882,6 +7003,7 @@ exit 0\n",
         let command = acceptance_command(
             dir.path(),
             "[ /dev/stdin -ef /dev/null ] || exit 3\necho one >&2; echo two; echo three >&2",
+            "0",
         );
         let o = run_limited(command, Duration::from_secs(20), None).unwrap();
         assert_eq!(o.exit, Some(0));
@@ -10146,7 +10268,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let text3 = String::from_utf8(out).unwrap();
         assert_eq!(code, 0, "{text3}");
         assert!(
-            text3.contains("already passes before any agent ran"),
+            text3.contains("already passes on the carried-over work"),
             "remote preflight should check carried-over work, not original base: {text3}"
         );
     }
@@ -11011,6 +11133,131 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 1, "{text}");
         assert!(text.contains("Not finished: claude"), "{text}");
+    }
+
+    /// A record of a run that was not accepted, on a branch whose state.txt says `state`.
+    fn write_unaccepted_run(logs: &Path, repo: &Path, id: &str, accept: &str, state: &str) {
+        let base = git(repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let branch = format!("relay/{id}");
+        git(repo, &["checkout", "-q", "-b", &branch]);
+        std::fs::write(repo.join("state.txt"), format!("{state}\n")).unwrap();
+        git(repo, &["commit", "-q", "--allow-empty", "-am", "stage"]);
+        git(repo, &["checkout", "-q", "-"]);
+        write_run_json(
+            logs,
+            id,
+            &json!({
+                "id": id, "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"], "accept": accept,
+                "repo": repo.display().to_string(), "base": base, "branch": branch,
+                "stages": [],
+            }),
+        );
+    }
+
+    fn resumed_from(logs: &Path, id: &str) -> serde_json::Value {
+        crate::relay_log::runs(logs)
+            .into_iter()
+            .find(|v| v["resumed_from"] == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn base_passes_is_recorded_by_a_fresh_run_and_kept_by_resumes() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo more >> notes.txt; exit 1");
+        for (accept, expected) in [
+            ("true", json!(true)),
+            ("false", json!(false)),
+            ("no-such-command-xyz", json!(null)),
+        ] {
+            let r = repo();
+            let logs = tempfile::tempdir().unwrap();
+            let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+            o.accept = accept.into();
+            o.log_root = Some(logs.path().to_path_buf());
+            run(&mut Vec::new(), bin.path().as_os_str(), &o);
+            let first = crate::relay_log::runs(logs.path())[0].clone();
+            assert_eq!(first["base_passes"], expected, "{accept}");
+            let id = first["id"].as_str().unwrap();
+            let req = resume_req(id, r.path(), logs.path());
+            run_resume(&mut Vec::new(), bin.path().as_os_str(), &req);
+            let second = resumed_from(logs.path(), id);
+            assert_eq!(second["base_passes"], expected, "{accept}");
+            let id = second["id"].as_str().unwrap();
+            let mut req = resume_req(id, r.path(), logs.path());
+            req.accept = Some("test -f no-such-file".to_string());
+            run_resume(&mut Vec::new(), bin.path().as_os_str(), &req);
+            assert!(resumed_from(logs.path(), id)["base_passes"].is_null());
+        }
+
+        // Records without the field: only one that is not a resume knows the answer.
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        for (id, parent, expected) in [
+            ("old-fresh", None, json!(true)),
+            ("old-resume", Some("gone"), json!(null)),
+        ] {
+            write_unaccepted_run(logs.path(), r.path(), id, "true", "broken");
+            let mut v = read_run_json(logs.path(), id);
+            v["preflight"] = json!("passes");
+            if let Some(parent) = parent {
+                v["resumed_from"] = json!(parent);
+            }
+            write_run_json(logs.path(), id, &v);
+            let req = resume_req(id, r.path(), logs.path());
+            run_resume(&mut Vec::new(), bin.path().as_os_str(), &req);
+            assert_eq!(resumed_from(logs.path(), id)["base_passes"], expected);
+        }
+    }
+
+    #[test]
+    fn a_resume_judges_an_unfinished_pass_by_the_untouched_checkout() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo fixed > state.txt; echo done > done.txt; exit 1",
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        // Passed before any agent, broken by one since: the repair by a killed agent shows nothing.
+        // Failed before any agent, passing since: a pass is worth what it was.
+        for (id, base_passes, state, code) in [
+            ("broken-since", true, "wrong", 1),
+            ("repaired-since", false, "fixed", 0),
+        ] {
+            let accept = "grep -q fixed state.txt";
+            write_unaccepted_run(logs.path(), r.path(), id, accept, state);
+            let mut v = read_run_json(logs.path(), id);
+            v["base_passes"] = json!(base_passes);
+            write_run_json(logs.path(), id, &v);
+            let req = resume_req(id, r.path(), logs.path());
+            let mut out = Vec::new();
+            let got = run_resume(&mut out, bin.path().as_os_str(), &req);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(got, code, "{text}");
+            assert_eq!(text.contains("before any agent ran"), base_passes, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_resume_says_the_check_passes_on_the_carried_work() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "true");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let accept = "grep -q fixed state.txt";
+        write_unaccepted_run(logs.path(), r.path(), "carried", accept, "fixed");
+        let req = resume_req("carried", r.path(), logs.path());
+        let mut out = Vec::new();
+        run_resume(&mut out, bin.path().as_os_str(), &req);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("note: the acceptance command already passes on the carried-over work\n"),
+            "{text}"
+        );
+        assert!(!text.contains("before any agent ran"), "{text}");
     }
 
     #[test]

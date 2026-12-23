@@ -708,4 +708,7 @@ Times include the check.
 
 - **Looking at real leftovers found the worst one.** Three more readers went over all the changes together. One of them looked at the worktrees still on the Mac: of 66, the 14 from four days earlier had lost `.git` and most files. macOS deletes files in the temp directory after 3 days, and an interrupted stage's edits exist only there. Relay's worktrees are now in the home directory (one job: 199 s, repairs 281 s and 275 s, accepted). No reading of the code alone had shown this. The first new place was a hidden directory; a reviewer ran an Express 5 app there and got 404 where the same code answers 200, so it is `~/pipishrimp-relay-worktrees`.
 
+- **Old run records are a test set.** A reader went through 61 real records. Two runs had finished work that the check rejected: relay adds a commit after every stage, an empty one too, and the check looked at `HEAD~1`. 22 of the 61 checks used `HEAD~1`, and 17 of those passed before any agent had run. Relay now adds no empty commit and gives the check `RELAY_BASE`.
+- **A real usage limit was waited out.** Claude's 5-hour limit ended a job after 79 s. Relay waited until one minute after the reset, started the same task again by itself, and the second try passed in 457 s. Nobody touched it.
+
 **Limits.** `--resume` has not been tried with a real agent, only with stand-ins. Nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.

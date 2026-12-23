@@ -416,7 +416,7 @@ enum Command {
         /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`); `agent:model` picks that agent's model, e.g. `agy:gemini-helium-high,claude:claude-sonnet-5-5`
         #[arg(long, value_delimiter = ',', required_unless_present = "resume")]
         chain: Option<Vec<String>>,
-        /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage (in the starting subdirectory, or the worktree root if missing there)
+        /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage (in the starting subdirectory, or the worktree root if missing there). relay commits the work before the check, so compare with `git diff --name-only $RELAY_BASE -- <paths>` (the run's base commit), not with HEAD or HEAD~1
         #[arg(long, required_unless_present = "resume")]
         accept: Option<String>,
         /// Run --accept over ssh in a reusable worktree `<PATH>-relay-check` next to an existing git checkout on HOST (PATH is absolute or relative to the remote home)

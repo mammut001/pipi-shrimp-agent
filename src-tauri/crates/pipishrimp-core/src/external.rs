@@ -1531,6 +1531,30 @@ fn worktree_parent(repo: &Path) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// Where worktrees are made, for `relay-clean` to look for those it has no record of.
+pub fn worktree_place() -> PathBuf {
+    if cfg!(test) || WORKTREES_IN_TEMP.load(Ordering::SeqCst) {
+        return std::env::temp_dir();
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match (
+        lasting_place(std::env::var_os("PIPI_SHRIMP_DATA_DIR"), home),
+        std::env::current_dir(),
+    ) {
+        (Some(place), Ok(here)) => here.join(place),
+        _ => std::env::temp_dir(),
+    }
+}
+
+fn lasting_place(data_dir: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let set = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
+    // No hidden directory: some tools refuse a path with a dot in it (Express 5 answers 404).
+    Some(match set(data_dir) {
+        Some(dir) => dir.join("relay-worktrees"),
+        None => set(home)?.join("pipishrimp-relay-worktrees"),
+    })
+}
+
 /// A directory the system does not clean up (macOS and Linux delete old files in the temp
 /// directory), made if needed. `None` without one, when it cannot be made, or when it would lie
 /// inside `repo`.
@@ -1539,12 +1563,7 @@ fn lasting_parent(
     home: Option<OsString>,
     repo: &Path,
 ) -> Option<PathBuf> {
-    let set = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
-    // No hidden directory: some tools refuse a path with a dot in it (Express 5 answers 404).
-    let place = match set(data_dir) {
-        Some(dir) => dir.join("relay-worktrees"),
-        None => set(home)?.join("pipishrimp-relay-worktrees"),
-    };
+    let place = lasting_place(data_dir, home)?;
     // Git runs in the repository: a relative path would be read from there.
     let parent = std::env::current_dir().ok()?.join(place);
     // Links resolved as far as the path exists, so it can be compared before it is made.
@@ -1806,6 +1825,16 @@ impl Worktree {
         let mut add = vec!["add", what];
         add.extend(sparse_flag(&self.path));
         git_or_why(&self.path, "add", &add, COMMIT_LIMIT)?;
+        // No commit for nothing: an empty one would move `HEAD~1` off the last work. A merge
+        // in progress is committed even when its files equal HEAD's.
+        let unchanged = git_checked(
+            &self.path,
+            &["diff", "--cached", "--quiet", "--ignore-submodules=none"],
+        );
+        let merging = git_checked(&self.path, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+        if unchanged.is_some() && merging.is_none() {
+            return Ok(());
+        }
         let committed = git_or_why(
             &self.path,
             "commit",
@@ -1817,7 +1846,6 @@ impl Worktree {
                 "commit",
                 "--no-verify",
                 "-q",
-                "--allow-empty",
                 "-m",
                 label,
             ],
@@ -2040,7 +2068,7 @@ impl Worktree {
                     return Settled::LeftAside(b);
                 }
                 if untouched {
-                    // Or the empty checkpoint would be kept as if it were work left behind.
+                    // Or commits that add up to nothing would be kept as work left behind.
                     git(&self.path, &["reset", "-q", "--soft", tip]);
                 }
                 let sha = git(&self.path, &["rev-parse", &b]).trim().to_string();

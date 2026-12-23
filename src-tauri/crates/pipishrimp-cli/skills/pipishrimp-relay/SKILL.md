@@ -45,11 +45,14 @@ when the pass needs a look (below).
 - **`--accept` is the authority.** Make it follow the task text exactly (a build, a test command, a `grep`). A check
   that is stricter than the task makes the next agent bend the spec to pass it. Started from a subdirectory, `--accept`
   runs in the same subdirectory of the worktree (or at the top, with a note, if missing there). `--accept` runs once
-  before any agent: if it already passes, or cannot run, relay only prints a `note:` and starts the agents anyway, so
+  before any agent: if it already passes, or cannot run, relay only prints a `note:` and starts the agents anyway (when
+  it already passed, a pass by an agent that did not finish normally is not accepted: the next agent takes over), so
   read the output right after the start and stop the run (SIGINT or SIGTERM) when that note is there. In 30 real runs, 8
   checks passed before any work. Include something only the finished task makes true (a new name with `grep`, a new
   test) next to the build. It runs with `sh` (dash on Debian and Ubuntu), also on `--accept-host`: use `bash -c '...'`
-  for `pipefail`, `source` or `[[ ]]`.
+  for `pipefail`, `source` or `[[ ]]`. relay commits the work before the check, so compare with
+  `git diff --name-only $RELAY_BASE -- <paths>` (`RELAY_BASE`: the run's base commit), not with HEAD or HEAD~1. A stage
+  that changed nothing adds no commit.
 - **Time limits.** `--accept-timeout` (default 600 s) limits each run of `--accept`; raise it for a long test suite.
   `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
   turns it off) stops an agent that prints events when no event arrives for that long and no command it started is
@@ -121,6 +124,8 @@ when the pass needs a look (below).
    as running, interrupted, unfinished, accepted, accepted (!), out of usage, or not accepted. A stage cut off by a
    trustworthy usage-limit signal says `out of usage`; a heuristic match on a failed stage says
    `looks like a usage limit`.
+`Not finished: <agent> <how>` with a passing check means the check also passed before any agent ran, so nothing
+   shows the task was done: read the diff, or resume with a stricter `--accept`.
 2. Act on every line of `Accepted, but check these first:`. The check already passed before any agent ran: verify
    by hand. The agent was cut off while still working: read the diff for missing parts and run a follow-up round.
    An accepted stage that exited non-zero without a usage limit or by a signal is listed too; a failed stage with
