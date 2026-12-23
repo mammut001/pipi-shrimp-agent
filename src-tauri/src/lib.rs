@@ -4,6 +4,7 @@
 
 mod commands;
 pub mod core_bridge;
+mod open_url;
 
 use std::sync::Arc;
 use tauri::Manager;
@@ -25,6 +26,7 @@ pub fn run() {
             commands::core_stop,
             commands::cli_run,
             commands::plugin_install,
+            open_url::open_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

@@ -16,6 +16,8 @@ of its own.
   PLAYWRIGHT_MCP_BROWSER=msedge` from the `web-browsing` skill) with the app's bundled copy.
 - On Windows the core and the CLI subcommands start without a console window (`CREATE_NO_WINDOW`); what the core
   starts shares that hidden console.
+- On quit (and `core_stop`) the shell closes the core's stdin and waits up to 2 s, so the core can cancel running
+  turns and kill their commands; only a core that is still there is killed.
 - Besides the protocol, the shell runs a short allowlist of CLI subcommands (`cli_run` in `src-tauri/src/commands.rs`):
 
   | Command | Used for |
@@ -44,13 +46,16 @@ of its own.
 | Concern | Owner | Desktop does |
 | --- | --- | --- |
 | Provider and API key | CLI (`pipishrimp login`) | reads it with `config export`; never shows or stores the key |
-| Default model | CLI config | `/model` writes it back with `config set model` |
-| Sessions and history | core (SQLite) | lists them, replays them with `session.messages` |
+| Default model | CLI config | `/model` writes it back with `config set model`; every turn names it, so a session's stored model is not used when a default is set |
+| Sessions and history | core (SQLite) | lists them, replays them with `session.messages`; reads an idle session again when it is opened and its `updatedAt` moved (the CLI wrote to it) or the last read failed |
 | Context files | CLI (`AGENTS.md`, `CLAUDE.md`) | sends `context --prompt` as the turn's system prompt |
 | Permissions | core | shows the question; destructive calls get no "allow for this session" |
 | Goal loop | same rules as `goal.rs` | `/goal` re-prompts until `GOAL MET`, `GOAL BLOCKED` or 20 turns |
-| Orchestrator | core | `/orchestrate on|off` flips the shared `orchestrator.enabled`; the agents panel shows workers |
-| Prices | engine price table | `pricing export`, used only for display |
+| Orchestrator | core | `/orchestrate on|off` flips the shared `orchestrator.enabled` (other arguments change nothing; models and profiles are set in the agents panel); the agents panel shows workers |
+| Prices | engine price table | `pricing export`, used only for display, with the same cache-price rules as the CLI's `/usage`; failed turns count too |
+
+A slash command that has to wait (CLI, dialog, core) reports to, and sends its turn to, the chat it was typed in.
+`/goal clear|off|stop|cancel` clears the goal. `/retry` (Settings > Reload from the CLI) keeps the open chat or draft.
 
 The only desktop-local settings are the permission mode for new turns and the last folder/session
 (`localStorage`).

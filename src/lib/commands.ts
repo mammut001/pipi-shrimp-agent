@@ -36,9 +36,10 @@ export interface ParsedCommand {
 /** `/model  gpt-x` -> {name: 'model', arg: 'gpt-x'}; unknown names keep their typed name; not a command -> null. */
 export function parseCommand(input: string): ParsedCommand | null {
   const t = input.trim();
-  if (!t.startsWith('/') || t.startsWith('//')) return null;
+  if (!t.startsWith('/')) return null;
   const [word, ...rest] = t.slice(1).split(/\s+/);
-  if (!word) return null;
+  // A first word with another `/` is a file path (or `//`), not a command.
+  if (!word || word.includes('/')) return null;
   const def = COMMANDS.find((c) => c.name === word || c.aliases?.includes(word));
   return { name: def?.name ?? word, arg: rest.join(' ').trim() };
 }

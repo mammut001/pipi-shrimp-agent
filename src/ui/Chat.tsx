@@ -1,7 +1,7 @@
 import { sessionGrantLabel, shortToolName, toolSummary, formatTokens, formatUsd, truncate } from '@/lib/format';
 import { estimateCost, priceOf } from '@/lib/pricing';
 import type { Chat as ChatState, PendingPermission } from '@/lib/transcript';
-import { cancel, currentChat, currentSession, respondPermission, submit, useApp } from '@/store/app';
+import { cancel, currentChat, currentSession, respondPermission, submit, takeBack, useApp } from '@/store/app';
 import { useOrchestratorStore } from '@/store/orchestrator';
 import { Composer } from './Composer';
 import { Transcript } from './Transcript';
@@ -103,8 +103,16 @@ export function Chat() {
           Agents
         </button>
       </header>
-      <Transcript blocks={chat?.blocks ?? []} empty={<Empty folder={folder} />} />
+      <Transcript key={currentId ?? 'draft'} blocks={chat?.blocks ?? []} empty={<Empty folder={folder} />} />
       {pending && <PermissionCard p={pending} />}
+      {chat?.queued.map((q, i) => (
+        <div key={i} className="mx-auto mb-1 flex w-full max-w-3xl items-center gap-2 px-6 text-xs text-stone-500" data-testid="queued-message">
+          <span className="truncate">queued: {q.text}</span>
+          <button type="button" onClick={() => takeBack(i)} className="ml-auto shrink-0 underline hover:text-stone-900">
+            take back
+          </button>
+        </div>
+      ))}
       <Composer busy={!!chat?.busy} disabled={loading} onSubmit={(t) => void submit(t)} onStop={() => void cancel()} />
       {chat && <StatusLine chat={chat} />}
     </main>

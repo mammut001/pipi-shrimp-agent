@@ -37,6 +37,12 @@ export interface Host {
 export const isTauri = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
+/** Inside Tauri only: open an http(s) or mailto link in the system browser. */
+export async function openExternal(url: string): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('open_url', { url });
+}
+
 let host: Host | null = null;
 
 export async function getHost(): Promise<Host> {

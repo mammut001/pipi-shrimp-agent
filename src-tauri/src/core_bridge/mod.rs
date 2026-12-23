@@ -14,9 +14,17 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::time::timeout;
+
+/// How long `stop()` waits for the core to leave on its own, and again after killing it.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// `None` once `stop()` has closed the pipe.
+type CoreStdin = Arc<AsyncMutex<Option<ChildStdin>>>;
 
 pub const EVENT_CORE: &str = "core-event";
 pub const EVENT_EXIT: &str = "core-exit";
@@ -37,7 +45,7 @@ struct Pending(Mutex<Option<PendingMap>>);
 
 struct Running {
     generation: u64,
-    stdin: Arc<AsyncMutex<ChildStdin>>,
+    stdin: CoreStdin,
     pending: Arc<Pending>,
     /// Set by `stop()` for this core only, so a later `start` cannot make an
     /// earlier core's death look wanted.
@@ -192,7 +200,7 @@ impl CoreBridge {
 
         *guard = Some(Running {
             generation,
-            stdin: Arc::new(AsyncMutex::new(stdin)),
+            stdin: Arc::new(AsyncMutex::new(Some(stdin))),
             pending,
             stopping,
             kill: Some(kill_tx),
@@ -217,14 +225,7 @@ impl CoreBridge {
             "id": id, "jsonrpc": "2.0", "method": method, "params": params,
         }))
         .map_err(|e| local_error(e.to_string()))?;
-        let write = async {
-            let mut w = stdin.lock().await;
-            w.write_all(line.as_bytes()).await?;
-            w.write_all(b"\n").await?;
-            w.flush().await
-        }
-        .await;
-        if let Err(e) = write {
+        if let Err(e) = write_line(&stdin, &line).await {
             pending.remove(id);
             return Err(local_error(format!("failed to write to core: {e}")));
         }
@@ -266,17 +267,15 @@ impl CoreBridge {
                 .clone()
         };
         let line = serde_json::to_string(&msg).map_err(|e| local_error(e.to_string()))?;
-        let mut w = stdin.lock().await;
-        async {
-            w.write_all(line.as_bytes()).await?;
-            w.write_all(b"\n").await?;
-            w.flush().await
-        }
-        .await
-        .map_err(|e| local_error(format!("failed to write to core: {e}")))
+        write_line(&stdin, &line)
+            .await
+            .map_err(|e| local_error(format!("failed to write to core: {e}")))
     }
 
-    /// Kill the child (if any) and wait for it to be reaped.
+    /// Stop the child (if any) and wait for it to be reaped. Closing its stdin
+    /// lets the core cancel running turns and kill their commands, which run in
+    /// their own sessions and would outlive a killed core. It is killed only if
+    /// it has not left after [`STOP_GRACE`].
     pub async fn stop(&self) -> Result<(), String> {
         // Mark this core as wanted before it can be reaped, so a new core
         // starting right after cannot make this death look unwanted.
@@ -288,12 +287,31 @@ impl CoreBridge {
             g.take()
         };
         let Some(mut r) = taken else { return Ok(()) };
-        if let Some(k) = r.kill.take() {
-            let _ = k.send(());
+        let left = timeout(STOP_GRACE, async {
+            // Requests in flight hold their own handle on the pipe, so dropping
+            // ours would not close it. A write stuck on a core that no longer
+            // reads keeps the lock: the timeout covers that too.
+            r.stdin.lock().await.take();
+            let _ = (&mut r.done).await;
+        })
+        .await;
+        if left.is_err() {
+            if let Some(k) = r.kill.take() {
+                let _ = k.send(());
+            }
+            // Bounded: quitting the app blocks on this.
+            let _ = timeout(STOP_GRACE, &mut r.done).await;
         }
-        let _ = r.done.await;
         Ok(())
     }
+}
+
+async fn write_line(stdin: &CoreStdin, line: &str) -> std::io::Result<()> {
+    let mut guard = stdin.lock().await;
+    let w = guard.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
+    w.write_all(line.as_bytes()).await?;
+    w.write_all(b"\n").await?;
+    w.flush().await
 }
 
 impl Pending {
