@@ -286,11 +286,28 @@ pub fn is_marker_message(m: &ChatMessage) -> bool {
     m.role == Role::System && m.content.starts_with(MARKER_PREFIX)
 }
 
-/// Stored messages without compaction markers (what a UI should show).
+/// How the note about an `/undo` starts (stored as a user-role message).
+pub const UNDO_NOTE_PREFIX: &str = "[pipishrimp note] The user undid the file changes";
+
+/// Stored after a turn the user cancelled, so that the next request does not take the stopped
+/// message for one still open.
+pub const STOPPED_NOTE: &str = "[pipishrimp note] The user stopped the turn above before it was \
+finished. Do not go on with it unless a later message asks for it.";
+
+/// Whether a user-role message with this text is a note of the application, not the user's words.
+pub fn is_note_text(content: &str) -> bool {
+    content == STOPPED_NOTE || content.starts_with(UNDO_NOTE_PREFIX)
+}
+
+fn is_note(m: &ChatMessage) -> bool {
+    m.role == Role::User && is_note_text(&m.content)
+}
+
+/// Stored messages without compaction markers and application notes (what a UI should show).
 pub fn visible_messages(stored: Vec<ChatMessage>) -> Vec<ChatMessage> {
     stored
         .into_iter()
-        .filter(|m| !is_marker_message(m))
+        .filter(|m| !is_marker_message(m) && !is_note(m))
         .collect()
 }
 
@@ -419,6 +436,23 @@ impl SessionContext {
 /// the tail more than twice the budget is summarised instead, if a later message can start
 /// the tail. `None` when there is nothing to summarise.
 pub fn choose_cut(live: &[ChatMessage], keep_budget: u64) -> Option<usize> {
+    let cut = choose_cut_anywhere(live, keep_budget)?;
+    if live[cut].content != STOPPED_NOTE {
+        return Some(cut);
+    }
+    // The note speaks of the turn above it, so the tail cannot start with it: summarise it with
+    // that turn, or, when nothing follows it, keep the turn's end too.
+    if cut + 1 < live.len() {
+        return Some(cut + 1);
+    }
+    let mut b = cut.checked_sub(1)?;
+    while b > 0 && live[b].role == Role::Tool {
+        b -= 1;
+    }
+    (b >= 1).then_some(b)
+}
+
+fn choose_cut_anywhere(live: &[ChatMessage], keep_budget: u64) -> Option<usize> {
     let len = live.len();
     if len < 2 {
         return None;
@@ -570,6 +604,7 @@ pub fn render_transcript(msgs: &[ChatMessage], user_cap: usize, per_msg_cap: usi
     let mut out = String::new();
     for (i, m) in msgs.iter().enumerate() {
         match m.role {
+            Role::User if is_note(m) => out.push_str(&format!("{}\n\n", m.content)),
             Role::User => {
                 let (reports, words) = split_results(&m.content);
                 if !reports.is_empty() {
@@ -1000,6 +1035,22 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert!(v[0].content.contains(SUMMARY_HEADER) && v[0].content.ends_with('S'));
         assert_eq!(v[1].content, "c");
+    }
+
+    #[test]
+    fn the_stop_note_never_starts_the_kept_tail() {
+        let stopped = [
+            ChatMessage::user("first"),
+            ChatMessage::assistant("done", vec![]),
+            ChatMessage::user("count"),
+            ChatMessage::user(STOPPED_NOTE),
+        ];
+        // Nothing follows the note: the message it speaks of stays with it.
+        assert_eq!(choose_cut(&stopped, 1), Some(2));
+        let mut next = stopped.to_vec();
+        next.push(ChatMessage::user("a table"));
+        let keep = estimate_messages_tokens(&next[3..]);
+        assert_eq!(choose_cut(&next, keep), Some(4));
     }
 
     #[test]

@@ -1078,6 +1078,21 @@ async fn cancelling_a_running_orchestrator_turn_cancels_its_workers() {
         None => finished(&mut rx, &r.session, 1).await[0].1,
     };
     assert_eq!(status, AgentStatus::Cancelled);
+    // The stop is noted for the orchestrator's next request, not in the worker's session.
+    wait_idle(&r.rt, &r.session).await;
+    let stopped = |stored: &[ChatMessage]| {
+        stored
+            .iter()
+            .filter(|m| m.content == pipishrimp_core::compaction::STOPPED_NOTE)
+            .count()
+    };
+    assert_eq!(
+        stopped(&r.store.load_messages(&r.session).await.unwrap()),
+        1
+    );
+    let worker = r.rt.agents(&r.session)[0].session_id.clone();
+    wait_idle(&r.rt, &worker).await;
+    assert_eq!(stopped(&r.store.load_messages(&worker).await.unwrap()), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

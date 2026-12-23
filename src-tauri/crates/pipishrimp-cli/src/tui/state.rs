@@ -1083,6 +1083,31 @@ impl ChatState {
         }
     }
 
+    /// The turn is over: take what was only about it out of the status line. A stopped turn is
+    /// said in the chat instead, unless the chat shows it already.
+    fn end_turn_status(&mut self) {
+        // Still true afterwards: a plugin in trouble, usage that was not saved.
+        let lasting = |m: &str| {
+            m.starts_with(pipishrimp_plugins::NOTICE_PREFIX)
+                || m.starts_with("token usage not saved")
+        };
+        if self.status.as_deref().is_some_and(lasting) {
+            return;
+        }
+        if self.status.take().as_deref() != Some(pipishrimp_core::runtime::TURN_CANCELLED_MESSAGE) {
+            return;
+        }
+        let shown = self
+            .blocks
+            .iter()
+            .rev()
+            .take_while(|b| !matches!(b, Block::User(_)))
+            .any(|b| matches!(b, Block::Notice(n) if n.starts_with("tools cancelled: ")));
+        if !shown {
+            self.notice(pipishrimp_core::runtime::TURN_CANCELLED_MESSAGE);
+        }
+    }
+
     pub fn elapsed_secs(&self) -> u64 {
         self.turn_started.map_or(0, |t| t.elapsed().as_secs())
     }
@@ -1318,6 +1343,7 @@ impl ChatState {
                 }
             }
             Event::TurnComplete { token_usage } => {
+                self.end_turn_status();
                 if !self.cancel_requested
                     && self.turn_started.is_some_and(|t| t.elapsed() >= BELL_AFTER)
                 {
@@ -1337,6 +1363,7 @@ impl ChatState {
                 }
             }
             Event::Error { error, token_usage } => {
+                self.end_turn_status();
                 // A failed turn was paid for too.
                 if let Some(u) = token_usage {
                     self.add_usage(u);
@@ -2370,6 +2397,39 @@ mod tests {
         assert!(s.input.is_empty());
         s.on_key(key(KeyCode::Up));
         assert_eq!(s.input.text(), "never mind");
+    }
+
+    #[test]
+    fn a_finished_turn_takes_its_status_along() {
+        let complete = || Event::TurnComplete { token_usage: None };
+        let status = |m: &str| Event::StatusUpdate { message: m.into() };
+        let cancelled = pipishrimp_core::runtime::TURN_CANCELLED_MESSAGE;
+        let said = |s: &ChatState| {
+            s.blocks
+                .iter()
+                .filter(|b| matches!(b, Block::Notice(n) if n == cancelled))
+                .count()
+        };
+        let mut s = ChatState::default();
+        let run = |s: &mut ChatState, events: Vec<Event>| {
+            s.begin_turn("go");
+            for event in events {
+                s.apply_event(env(event));
+            }
+        };
+        run(&mut s, vec![status(INJECTED_STATUS), complete()]);
+        assert_eq!((s.status.as_deref(), said(&s)), (None, 0));
+        run(&mut s, vec![status(cancelled), complete()]);
+        assert_eq!((s.status.as_deref(), said(&s)), (None, 1));
+        // The cancelled tools are listed: the chat shows the stop already.
+        let tools = Event::ToolsCancelled {
+            tools: vec![],
+            reason: pipishrimp_protocol::CancelReason::UserCancel,
+        };
+        run(&mut s, vec![tools, status(cancelled), complete()]);
+        assert_eq!((s.status.as_deref(), said(&s)), (None, 1));
+        run(&mut s, vec![status("plugin: x failed"), complete()]);
+        assert_eq!(s.status.as_deref(), Some("plugin: x failed"));
     }
 
     #[test]

@@ -187,6 +187,8 @@ struct ActiveTurn {
     closed: bool,
     /// A manual compaction holds the slot: cancelling it leaves the workers alone.
     compaction: bool,
+    /// The user asked to stop it (not a connection or the process ending).
+    user_cancelled: bool,
 }
 
 struct SessionState {
@@ -298,6 +300,7 @@ fn claim_slot(state: &Arc<SessionState>, session_id: &str) -> Result<ActiveGuard
         // Not a turn: nothing to inject into.
         closed: true,
         compaction: false,
+        user_cancelled: false,
     });
     drop(active);
     Ok(ActiveGuard(state.clone(), None))
@@ -590,7 +593,7 @@ impl SessionRuntime {
     /// plugin.
     pub fn detach_connection(&self, conn: u64) {
         for sid in self.inner.owners.detach_conn(conn) {
-            self.cancel_turn(&sid, None);
+            self.abort_turn(&sid, None);
             // Also when what was cancelled is a compaction, which spares the workers.
             self.inner.hub.cancel_session(&sid, true);
         }
@@ -843,7 +846,8 @@ impl SessionRuntime {
                 ));
             }
             let note = format!(
-                "[pipishrimp note] The user undid the file changes of an earlier turn: {}. Those edits no longer exist in the files.",
+                "{} of an earlier turn: {}. Those edits no longer exist in the files.",
+                compaction::UNDO_NOTE_PREFIX,
                 parts.join("; ")
             );
             self.inner
@@ -968,6 +972,7 @@ impl SessionRuntime {
                 cancel: cancel.clone(),
                 closed: false,
                 compaction: false,
+                user_cancelled: false,
             });
         }
         // One process at a time per session.
@@ -1060,6 +1065,7 @@ impl SessionRuntime {
                 // A compaction is not a turn: nothing to inject into.
                 closed: true,
                 compaction: true,
+                user_cancelled: false,
             });
         }
         let lock = match self.try_session_lock(session_id) {
@@ -1164,8 +1170,6 @@ impl SessionRuntime {
             .max(1)
     }
 
-    /// Cancel the running turn. With `turn_id`, only if it is the active one.
-    /// Returns whether a turn was signalled.
     /// Hand a message to the session's running turn (see `turn.inject`). `false` when no turn
     /// is running.
     pub fn inject(&self, session_id: &str, text: &str) -> bool {
@@ -1186,14 +1190,31 @@ impl SessionRuntime {
         }
     }
 
+    /// Cancel the running turn. With `turn_id`, only if it is the active one.
+    /// Returns whether a turn was signalled.
+    /// This is the user's stop: the model is told so in the next request
+    /// ([`compaction::STOPPED_NOTE`]).
     pub fn cancel_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
+        self.signal_cancel(session_id, turn_id, true)
+    }
+
+    /// [`cancel_turn`](Self::cancel_turn) when the client went away rather than asked to stop.
+    pub(crate) fn abort_turn(&self, session_id: &str, turn_id: Option<&str>) -> bool {
+        self.signal_cancel(session_id, turn_id, false)
+    }
+
+    fn signal_cancel(&self, session_id: &str, turn_id: Option<&str>, by_user: bool) -> bool {
         let Some(state) = self.inner.sessions.lock().unwrap().get(session_id).cloned() else {
             return false;
         };
         let (signalled, compaction) = {
-            let active = state.active.lock().unwrap();
-            match active.as_ref() {
+            let mut active = state.active.lock().unwrap();
+            match active.as_mut() {
                 Some(t) if turn_id.is_none_or(|id| id == t.turn_id) => {
+                    // Not for a turn the process or a connection already stopped.
+                    if by_user && !t.cancel.is_cancelled() {
+                        t.user_cancelled = true;
+                    }
                     t.cancel.cancel();
                     (true, t.compaction)
                 }
@@ -1358,12 +1379,15 @@ impl SessionRuntime {
         }
         // Messages sent to the turn that it never got to (it failed, was cancelled, or ended
         // right after they came in): say so, so the client can offer them again.
-        let left = {
+        let (left, user_cancelled) = {
             let mut active = ctx.state.active.lock().unwrap();
+            let mut user_cancelled = false;
             if let Some(t) = active.as_mut() {
                 t.closed = true;
+                user_cancelled = t.user_cancelled;
             }
-            std::mem::take(&mut *ctx.state.inbox.lock().unwrap())
+            let left = std::mem::take(&mut *ctx.state.inbox.lock().unwrap());
+            (left, user_cancelled)
         };
         if !left.is_empty() {
             emitter.emit(Event::StatusUpdate {
@@ -1386,6 +1410,15 @@ impl SessionRuntime {
                 });
             }
             Outcome::Cancelled => {
+                // Stored while the turn still holds the session, so the next request has it.
+                // A worker's session takes no further message of the user's.
+                let worker = ctx.state.meta.lock().unwrap().parent_session_id.is_some();
+                if user_cancelled && !worker {
+                    let note = ChatMessage::user(compaction::STOPPED_NOTE);
+                    if let Err(e) = ctx.persist(note).await {
+                        emitter.emit(Event::StatusUpdate { message: e });
+                    }
+                }
                 emitter.emit(Event::StatusUpdate {
                     message: TURN_CANCELLED_MESSAGE.into(),
                 });

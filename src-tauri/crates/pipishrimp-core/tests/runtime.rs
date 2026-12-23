@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use pipishrimp_core::compaction::STOPPED_NOTE;
 use pipishrimp_core::mock::{call, MockLlm, MockStep, MockTools};
 use pipishrimp_core::*;
 use pipishrimp_protocol::{
@@ -671,7 +672,9 @@ async fn cancel_during_model_stream_keeps_partial_text() {
     let ev = collect_turn(&mut rx, &r.session).await;
     assert_eq!(kinds(&ev), vec!["status", "turn_complete"]);
     let stored = r.store.load_messages(&r.session).await.unwrap();
-    assert_eq!(stored.last().unwrap().content, "partial");
+    let n = stored.len();
+    assert_eq!(stored[n - 2].content, "partial");
+    assert_eq!(stored[n - 1].content, STOPPED_NOTE);
     wait_idle(&r.rt, &r.session).await;
     assert!(
         !r.rt.cancel_turn(&r.session, None),
@@ -1524,7 +1527,7 @@ mod completion {
             .filter(|m| m.role == Role::User)
             .map(|m| m.content.clone())
             .collect();
-        assert_eq!(users, ["go", "next"]);
+        assert_eq!(users, ["go", STOPPED_NOTE, "next"]);
     }
 
     #[tokio::test]
@@ -3310,4 +3313,95 @@ async fn a_used_session_deleted_by_another_process_says_so() {
             .await
             .unwrap_err();
     assert!(matches!(err, RuntimeError::SessionNotFound(_)), "{err}");
+}
+
+/// The user messages of a request, oldest first.
+fn user_texts(request: &ChatRequest) -> Vec<&str> {
+    request
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .map(|m| m.content.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stop_before_any_output_is_told_to_the_next_request_and_not_shown() {
+    let r = rig(
+        vec![MockStep::HangAfter(vec![]), MockStep::text("a table")],
+        echo_tools(),
+    )
+    .await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "count to 300", TurnOptions::default())
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        if !r.llm.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(r.rt.cancel_turn(&r.session, None));
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.send_turn(&r.session, "a table", TurnOptions::default())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+
+    let reqs = r.llm.requests();
+    assert_eq!(
+        user_texts(&reqs[1]),
+        ["count to 300", STOPPED_NOTE, "a table"]
+    );
+    // None after the completed turn, and the user sees only their own words.
+    let stored = r.store.load_messages(&r.session).await.unwrap();
+    assert_eq!(
+        stored.iter().filter(|m| m.content == STOPPED_NOTE).count(),
+        1
+    );
+    let history = r.rt.history(&r.session).await.unwrap();
+    let shown: Vec<&str> = history.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(shown, ["count to 300", "a table", "a table"]);
+    let recent = r.rt.recent_messages(&r.session, 10, 200).await.unwrap();
+    assert!(recent.iter().all(|(_, text)| text != STOPPED_NOTE));
+    assert_eq!(r.rt.resume_session(&r.session).await.unwrap().1, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_note_follows_the_results_of_the_cancelled_tools() {
+    let tools = MockTools::new().hanging("slow", false, RiskLevel::Low);
+    let steps = vec![MockStep::tool("c1", "slow", "{}"), MockStep::text("ok")];
+    let r = rig(steps, tools).await;
+    let mut rx = r.rt.subscribe();
+    r.rt.send_turn(&r.session, "go", allow_all()).await.unwrap();
+    for _ in 0..200 {
+        if !r.tools.executed().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(r.rt.cancel_turn(&r.session, None));
+    collect_turn(&mut rx, &r.session).await;
+    wait_idle(&r.rt, &r.session).await;
+    r.rt.send_turn(&r.session, "continue", allow_all())
+        .await
+        .unwrap();
+    collect_turn(&mut rx, &r.session).await;
+
+    let next = &r.llm.requests()[1].messages;
+    let roles: Vec<_> = next.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [
+            Role::User,
+            Role::Assistant,
+            Role::Tool,
+            Role::User,
+            Role::User
+        ]
+    );
+    assert_eq!(next[3].content, STOPPED_NOTE);
 }

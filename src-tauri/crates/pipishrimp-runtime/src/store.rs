@@ -9,6 +9,7 @@
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use pipishrimp_core::compaction::is_note_text;
 use pipishrimp_core::{ChatMessage, Role, SessionMeta, SessionStore};
 use pipishrimp_engine::database::{self, DbMessage, DbSession};
 use pipishrimp_protocol::{TokenUsage, ToolCall};
@@ -298,7 +299,11 @@ impl SessionStore for SqliteSessionStore {
                 if s.title == DEFAULT_TITLE {
                     if let Some(t) = rows
                         .iter()
-                        .find(|r| r.role == "user" && !r.content.starts_with(TOOL_RESULT_PREFIX))
+                        .find(|r| {
+                            r.role == "user"
+                                && !r.content.starts_with(TOOL_RESULT_PREFIX)
+                                && !is_note_text(&r.content)
+                        })
                         .and_then(|r| auto_title(&r.content))
                     {
                         s.title = encode_title(&t, None);

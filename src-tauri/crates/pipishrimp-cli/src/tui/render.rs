@@ -461,15 +461,19 @@ fn status_spans_in(
             dim,
         ));
     }
+    let used: usize = out
+        .iter()
+        .map(|sp| super::cwd::width(sp.content.as_ref()))
+        .sum();
+    let status = s.status.as_ref().and_then(|m| {
+        fit_words(
+            m.lines().next().unwrap_or(""),
+            width.saturating_sub(used + 3),
+        )
+    });
     if let Some(cwd) = &s.cwd {
         let full = super::cwd::display_path(cwd, home);
-        let others: usize = out
-            .iter()
-            .map(|sp| super::cwd::width(sp.content.as_ref()))
-            .sum::<usize>()
-            + s.status
-                .as_ref()
-                .map_or(0, |m| 3 + super::cwd::width(m.lines().next().unwrap_or("")));
+        let others = used + status.as_ref().map_or(0, |m| 3 + super::cwd::width(m));
         let room = width.saturating_sub(others + 3);
         let text = super::cwd::shorten_left(&full, room);
         if room >= MIN_CWD_COLS.min(super::cwd::width(&full)) {
@@ -477,11 +481,25 @@ fn status_spans_in(
             out.push(Span::raw(text));
         }
     }
-    if let Some(m) = &s.status {
+    if let Some(m) = status {
         out.push(sep());
-        out.push(Span::raw(m.lines().next().unwrap_or("").to_string()));
+        out.push(Span::raw(m));
     }
     out
+}
+
+/// `text` in at most `room` columns: whole, or its first words and an ellipsis. `None` when
+/// not even the first word fits.
+fn fit_words(text: &str, room: usize) -> Option<String> {
+    if super::cwd::width(text) <= room {
+        return Some(text.to_string());
+    }
+    let end = text
+        .match_indices(' ')
+        .map(|(i, _)| i)
+        .take_while(|&i| super::cwd::width(&text[..i]) < room)
+        .last()?;
+    Some(format!("{}\u{2026}", text[..end].trim_end()))
 }
 
 const BAR_MAX: usize = 24;
@@ -926,6 +944,23 @@ mod tests {
         // Too narrow even for a few columns: the folder goes, the other fields stay.
         let t = spans_text(&status_spans_in(&s, base_w + 4, h));
         assert_eq!(t, base, "{t}");
+    }
+
+    #[test]
+    fn a_status_that_does_not_fit_is_cut_between_words_or_left_out() {
+        let s = ChatState {
+            status: Some("your message was passed".into()),
+            ..Default::default()
+        };
+        let base = spans_text(&status_spans_in(&ChatState::default(), 200, None));
+        let at = |room: usize| {
+            let w = super::super::cwd::width(&base) + 3 + room;
+            spans_text(&status_spans_in(&s, w, None))
+        };
+        assert_eq!(at(23), format!("{base} | your message was passed"));
+        assert_eq!(at(22), format!("{base} | your message was\u{2026}"));
+        assert_eq!(at(12), format!("{base} | your\u{2026}"));
+        assert_eq!(at(4), base);
     }
 
     #[test]
