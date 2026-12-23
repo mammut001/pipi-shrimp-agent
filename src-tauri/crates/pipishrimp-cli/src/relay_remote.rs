@@ -655,6 +655,9 @@ fi
 ) &
 wpid=$!
 exec 3<&-
+# With the client gone the last printf would kill this shell before its EXIT trap cleans up. Set
+# only now, so the command does not inherit it.
+trap '' PIPE
 
 wait "$cpid"
 rc=$?
