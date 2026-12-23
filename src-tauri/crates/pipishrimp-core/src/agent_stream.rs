@@ -262,7 +262,13 @@ impl StreamState {
                 self.on_tool_started(id, name, detail, subagent)
             }
             AgentEvent::ToolFinished { id } => self.on_tool_finished(&id),
-            AgentEvent::Text(text) => self.add_text(&text),
+            AgentEvent::Text(text) => {
+                // Main-agent text after a rejection means the agent went on.
+                if !subagent && self.result.is_none() && !text.is_empty() {
+                    self.clear_usage_limit();
+                }
+                self.add_text(&text)
+            }
             AgentEvent::Retry(message) => {
                 self.push_retry_text(&message);
                 if self.result.is_none() && !message.is_empty() {
@@ -397,9 +403,6 @@ impl StreamState {
         if self.result.is_some() || text.is_empty() {
             return;
         }
-        // Main-agent text after a rejection means the agent went on (subagent text is dropped
-        // in `content_events`).
-        self.clear_usage_limit();
         self.assistant.push_str(text);
         self.assistant_chars = self.assistant_chars.saturating_add(text.chars().count());
         // Trim only past twice the cap so small deltas do not shift the whole buffer each time.
