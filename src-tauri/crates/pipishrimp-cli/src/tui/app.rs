@@ -3175,6 +3175,8 @@ mod saved_settings_tests {
             try_resolve(&store),
             Err(ResolveError::Invalid(m)) if m.contains("cannot read") && m.contains("config.toml")
         ));
+        // The user replaces the file: saving never writes over one that cannot be read.
+        std::fs::remove_file(dir.path().join("config.toml")).unwrap();
         config::save(&openai_config(config::OrchestratorSettings {
             enabled: true,
             default_worker_model: Some("repaired-worker".into()),
