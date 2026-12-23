@@ -402,6 +402,20 @@ fi
 
 wt="${repo}-relay-check"
 
+# A repository closed to others: its check worktree is too, whatever the umask.
+closed=0
+case "$(ls -ld "$repo_real" 2>/dev/null)" in
+  ????--[-S]--[-T]*) closed=1 ;;
+esac
+
+# Git's first fatal or error line (it names the file) and the end of its text, on one line.
+last_lines() {
+  first=$(printf '%s\n' "$1" | grep -E '^(fatal|error):' | head -n 1)
+  end=$(printf '%s\n' "$1" | tail -n 3)
+  case "$end" in *"$first"*) first= ;; esac
+  printf '%s\n' "$first" "$end" | tr '\n' ' '
+}
+
 verify_worktree() {
   if [ -L "$wt" ] || [ ! -d "$wt" ]; then
     emit_infra "$wt exists and is not a worktree of $repo"
@@ -593,14 +607,25 @@ target_sha=$(git -C "$repo" rev-parse --verify "refs/heads/$ref_name" 2>/dev/nul
 
 if [ -e "$wt" ] || [ -L "$wt" ]; then
   verify_worktree
-  git -C "$wt" reset --hard HEAD >/dev/null 2>&1 || emit_infra "git reset --hard failed in $wt"
+  if [ "$closed" = 1 ]; then
+    chmod 700 "$wt" || emit_infra "cannot close $wt to others"
+  fi
+  git_err=$(git -C "$wt" reset --hard HEAD 2>&1) || emit_infra "git reset --hard failed in $wt: $(last_lines "$git_err")"
   clean_worktree
-  git -C "$wt" checkout --detach --force "$target_sha" >/dev/null 2>&1 || emit_infra "git checkout --detach failed in $wt"
-  git -C "$wt" reset --hard "$target_sha" >/dev/null 2>&1 || emit_infra "git reset --hard failed in $wt"
+  git_err=$(git -C "$wt" checkout --detach --force "$target_sha" 2>&1) || emit_infra "git checkout --detach failed in $wt: $(last_lines "$git_err")"
+  git_err=$(git -C "$wt" reset --hard "$target_sha" 2>&1) || emit_infra "git reset --hard failed in $wt: $(last_lines "$git_err")"
   clean_worktree
 else
+  made_dir=0
+  if [ "$closed" = 1 ] && [ ! -e "$wt" ]; then
+    mkdir -m 700 "$wt" || emit_infra "cannot create $wt"
+    made_dir=1
+  fi
   # --force re-registers cleanly if the directory was removed with rm -rf (without global prune).
-  add_err=$(git -C "$repo" worktree add --force --detach "$wt" "$target_sha" 2>&1) || emit_infra "git worktree add --force --detach failed for $wt: $(printf '%s' "$add_err" | tr '\n' ' ')"
+  if ! add_err=$(git -C "$repo" worktree add --force --detach "$wt" "$target_sha" 2>&1); then
+    [ "$made_dir" = 1 ] && rmdir "$wt" 2>/dev/null
+    emit_infra "git worktree add --force --detach failed for $wt: $(printf '%s' "$add_err" | tr '\n' ' ')"
+  fi
 fi
 
 run_dir="$wt"
@@ -2023,6 +2048,71 @@ mod tests {
             .is_ok_and(|s| s.success());
         if !has_flock {
             assert!(!lock_dir.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_check_worktree_of_a_closed_repository_is_closed_and_gits_errors_are_said() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        pipishrimp_core::external::git(&repo, &["init", "-q"]);
+        pipishrimp_core::external::git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        pipishrimp_core::external::git(&repo, &["update-ref", "refs/heads/relay-check/t1", "HEAD"]);
+        let wt = tmp.path().join("repo-relay-check");
+        let chmod = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let check = || {
+            let nonce = "closed1";
+            let payload = format!(
+                "{}\nrelay-check/t1\n\ntrue\n__PIPISHRIMP_END_{nonce}__\n",
+                repo.display()
+            );
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", REMOTE_BOOTSTRAP, "_", "run", nonce, "2"]);
+            let out = run_ssh_with_stdin(
+                cmd,
+                payload.as_bytes(),
+                nonce,
+                true,
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+                None,
+                &mut |_| {},
+            )
+            .unwrap();
+            parse_remote_output("run", nonce, out)
+        };
+        chmod(&repo, 0o700);
+        assert!(matches!(check(), RemoteCheck::Ran(_)));
+        assert_eq!(mode(&wt), 0o700);
+        // One made open before is closed.
+        chmod(&wt, 0o755);
+        assert!(matches!(check(), RemoteCheck::Ran(_)));
+        assert_eq!(mode(&wt), 0o700);
+        // The setgid bit does not open it.
+        chmod(&repo, 0o2700);
+        chmod(&wt, 0o755);
+        assert!(matches!(check(), RemoteCheck::Ran(_)));
+        assert_eq!(mode(&wt), 0o700);
+        // An open repository is left as it is.
+        chmod(&repo, 0o755);
+        chmod(&wt, 0o750);
+        assert!(matches!(check(), RemoteCheck::Ran(_)));
+        assert_eq!(mode(&wt), 0o750);
+
+        std::fs::write(repo.join(".git/worktrees/repo-relay-check/index.lock"), "").unwrap();
+        match check() {
+            RemoteCheck::Unavailable(why) => {
+                assert!(why.contains("git reset --hard failed"), "{why}");
+                assert!(why.contains("index.lock"), "{why}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
         }
     }
 

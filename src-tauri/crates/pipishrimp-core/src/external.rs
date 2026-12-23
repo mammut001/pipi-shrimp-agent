@@ -171,18 +171,45 @@ pub fn scan(path_var: &OsStr) -> Vec<Found> {
         .collect()
 }
 
+/// Git exports these to shell aliases and hooks. Left set, git run in another directory still
+/// acts on the repository, index and files they name: the user's, not a worktree of ours.
+pub const GIT_REPO_VARS: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_NAMESPACE",
+];
+
+/// `git` that finds its repository from its directory only.
+fn git_program() -> Command {
+    let mut command = Command::new("git");
+    for var in GIT_REPO_VARS {
+        command.env_remove(var);
+    }
+    command
+}
+
 /// A command for an external agent: no stdin, and without the credentials and routing variables of the
 /// session this process runs in (a child `claude` that inherited another agent's token answered 401).
 pub fn clean_command(path: &Path) -> Command {
     let mut command = Command::new(path);
     command.stdin(Stdio::null());
-    for (key, _) in std::env::vars() {
+    for var in GIT_REPO_VARS {
+        command.env_remove(var);
+    }
+    // `vars_os`: `vars` panics on a variable that is not Unicode.
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy();
         if key.starts_with("ANTHROPIC_")
             || key.starts_with("CLAUDE")
             || key.starts_with("AI_AGENT")
             || key.starts_with("OPENAI_")
         {
-            command.env_remove(key);
+            command.env_remove(&name);
         }
     }
     command
@@ -545,15 +572,34 @@ fn watch_child(
     ))
 }
 
+/// What [`on_next_spawn`] was given.
+type OnSpawn = Box<dyn FnOnce(u32)>;
+
+thread_local! {
+    static NEXT_SPAWN: Cell<Option<OnSpawn>> = const { Cell::new(None) };
+}
+
+/// Call `f` with the process id (also the process group id on Unix) of the next child that
+/// [`run_limited`] or [`run_watched`] starts on this thread, right after it started.
+pub fn on_next_spawn(f: impl FnOnce(u32) + 'static) {
+    NEXT_SPAWN.with(|next| next.set(Some(Box::new(f))));
+}
+
 fn spawn_grouped(mut command: Command) -> std::io::Result<Child> {
+    // Taken first: a child that cannot start must not leave it for a later one.
+    let then = NEXT_SPAWN.with(Cell::take);
     // Its own process group, so stopping it can stop whatever it started: a child left holding the
     // output pipe would make us wait for it long after the tool itself was killed.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    command
+    let child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn()?;
+    if let Some(then) = then {
+        then(child.id());
+    }
+    Ok(child)
 }
 
 /// Stdout or stderr bytes, written as they arrive so the caller can take them without waiting
@@ -1499,8 +1545,51 @@ fn remove_index_lock(dir: &Path) {
     }
 }
 
+/// Where `core.ignorecase` is on, mark every tracked path that has a twin differing only in
+/// case `--assume-unchanged` in the index of `dir`, and return those paths. One file stands for
+/// the twins there, so otherwise a reset changes which one git reports as modified, and a commit
+/// writes one's content over the other.
+fn assume_unchanged_case_twins(dir: &Path) -> Vec<String> {
+    let on = git(dir, &["config", "--type=bool", "core.ignorecase"]);
+    if on.trim() != "true" {
+        return Vec::new();
+    }
+    let tracked = git_checked(dir, &["ls-files", "-z"]).unwrap_or_default();
+    let mut groups = std::collections::BTreeMap::<String, Vec<&str>>::new();
+    for path in tracked.split('\0').filter(|p| !p.is_empty()) {
+        groups.entry(path.to_lowercase()).or_default().push(path);
+    }
+    let twins: Vec<&str> = groups
+        .into_values()
+        .filter(|g| g.len() > 1)
+        .flatten()
+        .collect();
+    if twins.is_empty() {
+        return Vec::new();
+    }
+    let mut c = git_program();
+    c.current_dir(dir)
+        .args(["update-index", "--assume-unchanged", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let marked = c.spawn().and_then(|mut child| {
+        let input: String = twins.iter().map(|p| format!("{p}\0")).collect();
+        let written = child
+            .stdin
+            .take()
+            .map(|mut pipe| std::io::Write::write_all(&mut pipe, input.as_bytes()));
+        let status = child.wait()?;
+        written.transpose().map(|_| status.success())
+    });
+    if !marked.unwrap_or(false) {
+        return Vec::new();
+    }
+    twins.into_iter().map(str::to_string).collect()
+}
+
 fn git_command(dir: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new("git");
+    let mut c = git_program();
     c.current_dir(dir)
         .stdin(Stdio::null())
         .args([
@@ -1593,6 +1682,11 @@ pub struct Worktree {
     pub start: String,
     /// Uncommitted changes in the user's checkout when it was made: the agent cannot see them.
     pub user_uncommitted: usize,
+    /// Made from a bare repository: there is no checkout there to merge into.
+    pub bare: bool,
+    /// Tracked paths that differ only in case, where `core.ignorecase` is on: this disk holds
+    /// only one of each group. git is told not to look at them (`--assume-unchanged`).
+    pub unseen_case: Vec<String>,
     /// When it was made (Unix seconds): commits older than this are not the agent's.
     pub created: u64,
     /// Refs made to keep commits that would otherwise be lost (see [`Worktree::keep`]).
@@ -1704,8 +1798,16 @@ impl Worktree {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let branch = format!("relay/{unique}");
-        let path = worktree_parent(&repo).join(format!("pipishrimp-relay-{unique}"));
-        let mut add = Command::new("git");
+        let parent = worktree_parent(&repo);
+        let path = parent.join(format!("pipishrimp-relay-{unique}"));
+        // The temp directory is shared: ours is closed to others before anything is in it.
+        #[cfg(unix)]
+        if parent == std::env::temp_dir() {
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+                .create(&path)
+                .map_err(|e| format!("could not create a worktree: {}: {e}", path.display()))?;
+        }
+        let mut add = git_program();
         add.current_dir(&repo).stdin(Stdio::null()).args([
             "worktree",
             "add",
@@ -1723,7 +1825,12 @@ impl Worktree {
         let ok = made
             .as_ref()
             .is_ok_and(|o| o.exit == Some(0) && !o.timed_out && !o.stalled && !cancelled);
-        if !ok || !path.exists() {
+        // Git commands run here must be on our branch: anything else would act on the user's.
+        let elsewhere = (ok && path.exists())
+            .then(|| git_checked(&path, &["rev-parse", "--abbrev-ref", "HEAD"]))
+            .map(|head| head.unwrap_or_default().trim().to_string())
+            .filter(|head| *head != branch);
+        if !ok || !path.exists() || elsewhere.is_some() {
             // A killed `worktree add` leaves its entry locked ("initializing"): unlock, and force
             // twice (removes locked ones), before the branch can go.
             git(&repo, &["worktree", "unlock", &path.to_string_lossy()]);
@@ -1751,7 +1858,9 @@ impl Worktree {
                 ],
             );
             git(&repo, &["branch", "-D", &branch]);
-            let why = if cancelled {
+            let why = if let Some(head) = elsewhere {
+                format!("the new worktree is on `{head}`, not on {branch} (a post-checkout hook?)")
+            } else if cancelled {
                 "cancelled".to_string()
             } else {
                 match made {
@@ -1762,18 +1871,19 @@ impl Worktree {
             };
             return Err(format!("could not create a worktree: {why}"));
         }
-        let user_uncommitted = if is_bare {
-            0
-        } else {
-            git(&repo, &["status", "--porcelain"]).lines().count()
-        };
-        let wt = Worktree {
+        // A bare repository has no files of its own to be uncommitted.
+        let user_uncommitted = git_checked(&repo, &["status", "--porcelain"])
+            .filter(|_| !is_bare)
+            .map_or(0, |status| status.lines().count());
+        let mut wt = Worktree {
             repo,
             path,
             branch,
             base: base.to_string(),
             start: start.to_string(),
             user_uncommitted,
+            bare: is_bare,
+            unseen_case: Vec::new(),
             created: stamp,
             kept: std::sync::Mutex::new(Vec::new()),
             checkpoints: std::sync::Mutex::new(Vec::new()),
@@ -1785,6 +1895,7 @@ impl Worktree {
         if wt.start != wt.base {
             wt.check_out_committed_outside_cone();
         }
+        wt.unseen_case = assume_unchanged_case_twins(&wt.path);
         Ok(wt)
     }
 
@@ -1860,7 +1971,7 @@ impl Worktree {
 
     /// Uncommitted entries, without what is only dirty inside a submodule or nested repository:
     /// no commit here can take that.
-    fn uncommitted(&self) -> String {
+    fn uncommitted_lines(&self) -> Vec<String> {
         git(
             &self.path,
             &[
@@ -1870,8 +1981,10 @@ impl Worktree {
                 "--ignore-submodules=dirty",
             ],
         )
-        .trim()
-        .to_string()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect()
     }
 
     /// `git status --porcelain` lines of the worktree (none when git fails).
@@ -2012,7 +2125,7 @@ impl Worktree {
         // on a branch of its own, and nothing changed there: back to our branch.
         if at != self.branch
             && self.is_ancestor("HEAD", &self.branch)
-            && self.uncommitted().is_empty()
+            && self.uncommitted_lines().is_empty()
         {
             git(&self.path, &["checkout", "-q", &self.branch]);
             at = self.branch.clone();
@@ -2023,7 +2136,8 @@ impl Worktree {
             return Settled::Unrelated;
         }
         let committed = self.checkpoint(label);
-        if !self.uncommitted().is_empty() {
+        let left = self.uncommitted_lines();
+        if !left.is_empty() {
             return Settled::CommitFailed(committed.err().unwrap_or_default());
         }
         if at != self.branch {
@@ -2255,7 +2369,7 @@ impl Worktree {
     }
 
     fn is_ancestor(&self, a: &str, b: &str) -> bool {
-        let mut c = Command::new("git");
+        let mut c = git_program();
         c.current_dir(&self.path)
             .stdin(Stdio::null())
             .args(["merge-base", "--is-ancestor", a, b]);
@@ -2274,7 +2388,7 @@ impl Worktree {
     }
 
     fn descends_from_base(&self, rev: &str) -> bool {
-        let mut c = Command::new("git");
+        let mut c = git_program();
         c.current_dir(&self.path).stdin(Stdio::null()).args([
             "merge-base",
             "--is-ancestor",
@@ -2387,7 +2501,7 @@ impl Worktree {
 
 /// `git` whose exit status counts: `None` when it fails or times out.
 pub fn git_checked(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut c = Command::new("git");
+    let mut c = git_program();
     c.current_dir(dir).stdin(Stdio::null()).args(args);
     let o = run_limited(c, Duration::from_secs(60), None).ok()?;
     (o.exit == Some(0) && !o.timed_out && !o.stalled).then_some(o.stdout)
@@ -2790,6 +2904,90 @@ pub fn limit_notice(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variables_that_name_a_repository_are_removed_from_git_and_agents() {
+        for command in [
+            git_program(),
+            clean_command(Path::new("agy")),
+            git_command(Path::new("."), &["status"]),
+        ] {
+            for var in GIT_REPO_VARS {
+                assert!(
+                    command.get_envs().any(|(k, v)| k == var && v.is_none()),
+                    "{var}: {command:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paths_that_differ_only_in_case_are_not_looked_at_where_case_is_ignored() {
+        let repo = plain_repo();
+        // Through the index: the disk may hold only one of the two.
+        for (name, text) in [("A.md", "upper\n"), ("a.md", "lower\n")] {
+            std::fs::write(repo.path().join("blob"), text).unwrap();
+            let sha = git(repo.path(), &["hash-object", "-w", "blob"]);
+            let entry = format!("100644,{},{name}", sha.trim());
+            git(
+                repo.path(),
+                &["update-index", "--add", "--cacheinfo", &entry],
+            );
+        }
+        std::fs::remove_file(repo.path().join("blob")).unwrap();
+        git(repo.path(), &["commit", "-q", "-m", "twins"]);
+        git(repo.path(), &["config", "core.ignorecase", "true"]);
+        let wt = Worktree::create(repo.path()).unwrap();
+        assert_eq!(wt.unseen_case, ["A.md", "a.md"]);
+        std::fs::write(wt.path.join("a.md"), "changed\n").unwrap();
+        wt.restore();
+        std::fs::write(wt.path.join("a.md"), "changed\n").unwrap();
+        assert!(wt.uncommitted_lines().is_empty());
+        std::fs::write(wt.path.join("new.txt"), "n\n").unwrap();
+        wt.checkpoint("stage").unwrap();
+        let changed = git(&wt.path, &["diff", "--name-only", "HEAD~1", "HEAD"]);
+        assert_eq!(changed.trim(), "new.txt");
+        wt.discard();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_that_is_not_on_relays_branch_is_refused_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        git(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        );
+        let hook = repo.path().join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/other\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let why = Worktree::create(repo.path()).err().expect("refused");
+        assert!(why.contains("is on `"), "{why}");
+        assert_eq!(
+            git(repo.path(), &["branch", "--list", "relay/*"]).trim(),
+            ""
+        );
+        assert_eq!(git(repo.path(), &["worktree", "list"]).lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_in_the_temp_directory_is_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        git(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        );
+        let wt = Worktree::create(repo.path()).unwrap();
+        let mode = std::fs::metadata(&wt.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        wt.discard();
+    }
 
     #[test]
     fn agent_models_and_model_lists_parse() {
@@ -4792,7 +4990,7 @@ mod tests {
             assert_eq!(settled, Settled::LeftAside("other".to_string()));
             assert!(!wt.path.join(".env").exists());
             assert_eq!(wt.cleaned_ignored.load(Ordering::SeqCst), ignored);
-            assert!(wt.uncommitted().is_empty());
+            assert!(wt.uncommitted_lines().is_empty());
             wt.discard();
         }
     }
@@ -4930,7 +5128,7 @@ mod tests {
         git(repo.path(), &["config", "status.showUntrackedFiles", "no"]);
         let wt = Worktree::create(repo.path()).unwrap();
         std::fs::write(wt.path.join("new.txt"), "n\n").unwrap();
-        assert!(wt.uncommitted().contains("new.txt"));
+        assert_eq!(wt.uncommitted_lines(), ["?? new.txt"]);
         wt.discard();
     }
 

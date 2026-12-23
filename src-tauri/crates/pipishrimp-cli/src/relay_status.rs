@@ -13,8 +13,8 @@ use pipishrimp_core::external::git as git_in_repo;
 use serde_json::{json, Value};
 
 use crate::relay_log::{
-    ago, alive, compact_duration, is_interrupted, now, one_line, pick_run, repo_name, try_runs,
-    Here, RunPick,
+    ago, alive, compact_duration, is_interrupted, now, one_line, pick_run, repo_name,
+    still_running, try_runs, Here, RunPick,
 };
 
 /// With more runs than this to print, other repositories get one line each.
@@ -58,8 +58,10 @@ pub fn show<W: Write>(
             .iter()
             .filter(|r| {
                 r["finished"].as_bool() != Some(true)
-                    && !is_interrupted(r)
-                    && alive(r) == Some(true)
+                    && (!is_interrupted(r) && alive(r) == Some(true)
+                        // Its relay is gone and what it started is not.
+                        || state_word(r) == "interrupted"
+                            && still_running(&root.join(r["id"].as_str().unwrap_or(""))).is_some())
             })
             .collect(),
         Some(id) => match pick_run(&all, id) {
@@ -164,6 +166,8 @@ struct View {
     out_of_usage_msg: Option<String>,
     /// The check host and for how long, while the check waits for another relay's.
     lock_wait: Option<(String, u64)>,
+    /// The process group that outlived its relay, and whether it is the agent or the check.
+    orphan: Option<(u32, &'static str)>,
 }
 
 fn view(root: &Path, run: &Value) -> View {
@@ -172,7 +176,9 @@ fn view(root: &Path, run: &Value) -> View {
     // Written when the agent stops, removed when the stage result is recorded. Present while
     // relay commits and runs acceptance, and left behind if relay is killed there.
     let checking_note = if live.is_none() {
+        // One with only a process group is the check before the first stage.
         read_object(&dir.join("checking.json"))
+            .filter(|c| c.get("stage").is_some() || c.get("pgid").is_none())
     } else {
         None
     };
@@ -391,6 +397,10 @@ fn view(root: &Path, run: &Value) -> View {
         .filter(|_| !past && !is_finished && waiting_note.is_none())
         .and_then(|_| file_mtime(&dir.join("checking.json")))
         .map(|t| clock.saturating_sub(t));
+    let checking = live.is_none() && waiting_note.is_none() && !is_finished;
+    let orphan = (state == "interrupted")
+        .then(|| still_running(&dir))
+        .flatten();
     let mut json = json!({
         "id": run["id"].as_str().unwrap_or(""),
         "state": state,
@@ -412,6 +422,15 @@ fn view(root: &Path, run: &Value) -> View {
         "waiting_until": waiting_until,
         "out_of_usage": run.get("out_of_usage").cloned().unwrap_or(Value::Null),
         "unproven": run.get("unproven").cloned().unwrap_or(Value::Null),
+        "accepted": run.get("accepted").cloned().unwrap_or(Value::Null),
+        "cautions": run.get("cautions").cloned().unwrap_or_else(|| json!([])),
+        "starting": starting,
+        // As the text says "checking the result": not before the first stage, not of a dead run.
+        "checking": checking && !past && !starting,
+        "checking_secs": checking_secs,
+        "lock_host": lock_wait.as_ref().map(|(host, _)| host),
+        "lock_wait_secs": lock_wait.as_ref().map(|(_, secs)| secs),
+        "still_running_pgid": orphan.map(|(pgid, _)| pgid),
     });
     if let (Some((round, max)), Some(obj)) = (repair, json.as_object_mut()) {
         obj.insert("repair".to_string(), json!(round));
@@ -422,7 +441,7 @@ fn view(root: &Path, run: &Value) -> View {
         bare_stage,
         stage_started,
         action_since,
-        checking: live.is_none() && waiting_note.is_none() && !is_finished,
+        checking,
         checking_secs,
         repo: repo_name(run),
         starting,
@@ -434,6 +453,7 @@ fn view(root: &Path, run: &Value) -> View {
         waiting_until,
         out_of_usage_msg,
         lock_wait,
+        orphan,
     }
 }
 
@@ -638,9 +658,13 @@ fn write_line<W: Write>(w: &mut W, v: &View) {
             Some(format!("  {}", lock_phrase(host, *secs)))
         })
         .unwrap_or_default();
+    let orphan = v
+        .orphan
+        .map(|(pgid, what)| format!("  {what} still running: kill -- -{pgid}"))
+        .unwrap_or_default();
     let _ = writeln!(
         w,
-        "{id}  {elapsed}  {stage}{repo}  files changed {files}{quiet}{waiting}"
+        "{id}  {elapsed}  {stage}{repo}  files changed {files}{quiet}{waiting}{orphan}"
     );
 }
 
@@ -670,6 +694,12 @@ fn write_text<W: Write>(w: &mut W, v: &View) {
         one_line(v.json["task"].as_str().unwrap_or(""), 100)
     );
     write_doing(w, v);
+    if let Some((pgid, what)) = v.orphan {
+        let _ = writeln!(
+            w,
+            "  note     relay is gone but the {what} is still running; stop it with: kill -- -{pgid}"
+        );
+    }
     let quiet = match v.json["quiet_secs"].as_u64() {
         Some(q) => compact_duration(q),
         None => "--".to_string(),
@@ -2130,6 +2160,96 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_group_whose_leader_is_gone_is_still_running() {
+        use std::os::unix::process::CommandExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "sleep 60 >/dev/null 2>&1 &"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = leader.id();
+        leader.wait().unwrap();
+        let body = json!({"pgid": pgid, "pgid_start": "gone"});
+        std::fs::write(root.path().join("live.json"), body.to_string()).unwrap();
+        let found = still_running(root.path());
+        let _ = std::process::Command::new("kill")
+            .args(["-9", "--", &format!("-{pgid}")])
+            .status();
+        assert_eq!(found, Some((pgid, "agent")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_outlived_a_killed_relay_is_named_and_not_resumed_over() {
+        use crate::relay_log::process_start;
+        use std::os::unix::process::CommandExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("relay-1");
+        let mut log = RunLog::create(root.path(), "relay/1", meta("t", "")).unwrap();
+        let live = log.start_stage(1, "agy", None);
+        live.watch_next_spawn();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("600");
+        // Stopped at once: only what was recorded as it started is looked at.
+        pipishrimp_core::external::run_limited(command, std::time::Duration::ZERO, None).unwrap();
+        let recorded = read_live(&dir).unwrap();
+        assert!(recorded["pgid_start"].is_string(), "{recorded}");
+
+        // One that is still there stands in for the agent of a relay that was killed.
+        let mut agent = std::process::Command::new("sleep")
+            .arg("600")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = agent.id();
+        let (_, start) = process_start(pgid).unwrap();
+        let write = |start: &str| {
+            let body = json!({"stage": 1, "agent": "agy", "pgid": pgid, "pgid_start": start});
+            std::fs::write(dir.join("live.json"), body.to_string()).unwrap();
+        };
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let dead_relay = gone.id();
+        gone.wait().unwrap();
+        log.set("pid", json!(dead_relay));
+
+        write(&start);
+        let kill = format!("kill -- -{pgid}");
+        let (_, text) = status(root.path(), Path::new(""), None, false);
+        assert!(text.contains("agent is still running"), "{text}");
+        assert!(text.contains(&kill), "{text}");
+        let request = crate::relay::ResumeOptions {
+            run: "relay-1".into(),
+            cwd: root.path().to_path_buf(),
+            log_root: Some(root.path().to_path_buf()),
+            chain: None,
+            accept: None,
+            accept_host: None,
+            accept_timeout: None,
+            stage_timeout: None,
+            repair: None,
+            idle_timeout: None,
+            link: None,
+            wait_for_limit: None,
+        };
+        let mut out = Vec::new();
+        let code = crate::relay::run_resume(&mut out, std::ffi::OsStr::new(""), &request);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert!(text.contains(&kill), "{text}");
+
+        // The same process id with another start time is someone else.
+        write("Thu Jan 1 00:00:00 1970");
+        assert_eq!(still_running(&dir), None);
+        write(&start);
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        assert_eq!(still_running(&dir), None);
+        drop(live);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn waiting_for_usage_and_finished_out_of_usage_are_shown() {
         let root = tempfile::tempdir().unwrap();
         let clock = now();
@@ -2184,6 +2304,13 @@ mod tests {
         assert_eq!(rows[0]["stage"], 1);
         assert_eq!(rows[0]["agent"], "cursor-agent");
         assert_eq!(rows[0]["model"], "gpt-5");
+        assert_eq!(rows[0]["accepted"], Value::Null);
+        assert_eq!(rows[0]["cautions"], json!([]));
+        assert_eq!(rows[0]["starting"], false);
+        assert_eq!(rows[0]["checking"], false);
+        assert_eq!(rows[0]["checking_secs"], Value::Null);
+        assert_eq!(rows[0]["lock_host"], Value::Null);
+        assert_eq!(rows[0]["lock_wait_secs"], Value::Null);
         assert_eq!(rows[0]["waiting_agent"], "claude");
         assert_eq!(rows[0]["waiting_until"], expected_until);
 

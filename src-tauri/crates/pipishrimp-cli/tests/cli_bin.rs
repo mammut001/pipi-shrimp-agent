@@ -1450,3 +1450,87 @@ async fn a_hangup_stops_relay_and_its_agent_unless_hangups_are_ignored() {
         assert_eq!(record["exit_code"], expect, "{record}");
     }
 }
+
+/// Started from a git alias or hook (`GIT_DIR` and others set), with a variable that is not
+/// Unicode: relay works in its own worktree and leaves the user's branch and index alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_started_by_git_keeps_to_its_worktree_and_a_task_must_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let repo = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let agent = bin.path().join("agy");
+    std::fs::write(&agent, "#!/bin/sh\necho done > made.txt\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let relay = |task: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pipishrimp"));
+        command
+            .args([
+                "relay",
+                task,
+                "--chain",
+                "agy",
+                "--accept",
+                "test -f made.txt",
+            ])
+            .current_dir(repo.path())
+            .env("PATH", &path)
+            .env("HOME", data.path())
+            .env("PIPISHRIMP_CONFIG_DIR", data.path())
+            .env("PIPI_SHRIMP_DATA_DIR", data.path())
+            .env("GIT_DIR", repo.path().join(".git"))
+            .env("GIT_WORK_TREE", repo.path())
+            .env("GIT_INDEX_FILE", repo.path().join(".git/index"))
+            .env("CLAUDE_NOT_UNICODE", std::ffi::OsStr::from_bytes(b"\xff"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    };
+
+    let out = relay("make a file").output().await.unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&["status", "--porcelain"]), "");
+    let branch = git(&["branch", "--list", "--format=%(refname:short)", "relay/*"]);
+    assert_eq!(
+        git(&["show", &format!("{}:made.txt", branch.trim())]),
+        "done\n"
+    );
+
+    let mut child = relay("-").spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, b"\xff")
+        .await
+        .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().await.unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("relay: could not read the task from stdin:"),
+        "{said}"
+    );
+}

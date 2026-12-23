@@ -503,6 +503,21 @@ fn as_shown(text: &str) -> String {
         .join("\n")
 }
 
+/// Output of an agent or a check, safe to print on a terminal: as [`as_shown`], and other control
+/// characters as spaces. Line breaks and indentation stay; the log files stay raw.
+pub(crate) fn printable(text: &str) -> String {
+    as_shown(text)
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// What a line that shows a failure contains.
 const FAILURE_MARKS: [&str; 10] = [
     "error[",
@@ -1454,6 +1469,7 @@ fn finish_remote_unavailable<W: Write>(
         log.set("accept_error", json!(reason));
         log.finish(false);
     }
+    let reason = printable(reason);
     let (base, branch, work) = (&wt.base, &wt.branch, wt.path.display());
     let next = if log.as_ref().and_then(|l| l.id()).is_some() {
         "Once the host is usable again, use the Continue command below or check the branch directly."
@@ -1776,8 +1792,9 @@ fn run_inner_with_resume<W: Write>(
             RemoteCheck::Unavailable(reason) => {
                 let _ = writeln!(
                     w,
-                    "relay: acceptance host {} is not usable: {reason}",
-                    host.raw
+                    "relay: acceptance host {} is not usable: {}",
+                    host.raw,
+                    printable(&reason)
                 );
                 return 1;
             }
@@ -1819,7 +1836,7 @@ fn run_inner_with_resume<W: Write>(
         let _ = writeln!(w, "\nInterrupted.");
         return code;
     }
-    if resume.is_none() && !git(&wt.repo, &["status", "--porcelain"]).trim().is_empty() {
+    if resume.is_none() && wt.user_uncommitted > 0 {
         let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
     }
     // Tab completion leaves a trailing slash.
@@ -1910,6 +1927,13 @@ fn run_inner_with_resume<W: Write>(
             "note: {prefix} does not exist in the worktree; running at the top of the worktree instead"
         );
     }
+    if !wt.unseen_case.is_empty() {
+        let _ = writeln!(
+            w,
+            "note: paths that differ only in case ({}): this disk holds only one of them, and changes to them are not seen",
+            printable(&some_of(&wt.unseen_case))
+        );
+    }
     // Before any check or agent: what differs already is nobody's work (CRLF in a commit under
     // `text` attributes, for one).
     let mut normalized: Option<String> = None;
@@ -1975,6 +1999,7 @@ fn run_inner_with_resume<W: Write>(
         }
         _ => Vec::new(),
     };
+    let mut unrecorded = "no data directory available (set PIPI_SHRIMP_DATA_DIR)".to_string();
     let mut log = opts.log_root.as_deref().and_then(|root| {
         let mut meta = json!({
             "task": opts.task,
@@ -2018,10 +2043,18 @@ fn run_inner_with_resume<W: Write>(
                 }
             }
         }
-        RunLog::create(root, &wt.branch, meta)
+        RunLog::try_create(root, &wt.branch, meta)
+            .map_err(|e| unrecorded = e.to_string())
+            .ok()
     });
-    if let Some(log) = &log {
-        note_unwritten(w, log);
+    match &log {
+        Some(log) => note_unwritten(w, log),
+        None => {
+            let _ = writeln!(
+                w,
+                "note: this run is not recorded ({unrecorded}); relay-status, relay-log and --resume will not know it"
+            );
+        }
     }
 
     let mut previous: Option<PreviousRun> = None;
@@ -2121,7 +2154,14 @@ fn run_inner_with_resume<W: Write>(
             }
         } else {
             let pre = acceptance_command(&work_dir, &opts.accept, &wt.base);
-            run_limited(pre, opts.accept_timeout, Some(stop.as_cancel()))
+            if let Some(log) = &log {
+                log.watch_check_spawn();
+            }
+            let outcome = run_limited(pre, opts.accept_timeout, Some(stop.as_cancel()));
+            if let Some(log) = &log {
+                log.end_preflight();
+            }
+            outcome
         };
         let state_label = if resume.is_some() {
             "the carried-over work"
@@ -2203,7 +2243,7 @@ fn run_inner_with_resume<W: Write>(
                     w,
                     "note: the acceptance command could not run (exit {}): {}",
                     o.exit.unwrap_or(0),
-                    tail(o.output().trim(), 200).trim()
+                    tail(printable(&o.output()).trim(), 200).trim()
                 );
                 if resume.is_some() {
                     acceptance_output = o.output();
@@ -2520,6 +2560,9 @@ fn run_inner_with_resume<W: Write>(
             let mut live = log.as_mut().map(|l| {
                 l.start_repair_stage(stage, f.agent.binary, model.as_deref(), current_repair)
             });
+            if let Some(live) = &live {
+                live.watch_next_spawn();
+            }
             run_watched_until_result(
                 command,
                 opts.stage_timeout,
@@ -2650,8 +2693,9 @@ fn run_inner_with_resume<W: Write>(
             };
             let _ = writeln!(
                 w,
-                "stage {stage}  {:<13}{repair_note} {how}, {times}, acceptance: skipped",
+                "stage {stage}  {:<13}{repair_note} {}, {times}, acceptance: skipped",
                 f.agent.binary,
+                printable(&how),
             );
             if let Some(log) = log.as_mut() {
                 // Nothing was committed for this stage: count its commits and its edits alike.
@@ -2861,6 +2905,9 @@ fn run_inner_with_resume<W: Write>(
                 }
             } else {
                 let accept = acceptance_command(&work_dir, &opts.accept, &wt.base);
+                if let Some(log) = &log {
+                    log.watch_check_spawn();
+                }
                 let check_started = Instant::now();
                 let verdict = run_limited(accept, opts.accept_timeout, Some(stop.as_cancel()));
                 let check_secs = Some(check_started.elapsed().as_secs());
@@ -2989,7 +3036,7 @@ fn run_inner_with_resume<W: Write>(
         let reason_note = reason.as_ref().map(|reason| {
             let id = log.as_ref().and_then(|l| l.id());
             let hint = reason_hint(reason, f.agent.binary, files, id);
-            format!("note: {} said: {reason}{hint}", f.agent.binary)
+            printable(&format!("note: {} said: {reason}{hint}", f.agent.binary))
         });
         let third_party = f.agent.binary == "agy"
             && out_of_usage
@@ -3011,8 +3058,10 @@ fn run_inner_with_resume<W: Write>(
             };
             let _ = writeln!(
                 w,
-                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: UNAVAILABLE ({unreachable})",
+                "stage {stage}  {:<13}{repair_note} {}, {times}, {files} file(s) changed, acceptance: UNAVAILABLE ({})",
                 f.agent.binary,
+                printable(&how),
+                printable(&unreachable),
             );
             if let Some(note) = &reason_note {
                 let _ = writeln!(w, "{note}");
@@ -3082,8 +3131,9 @@ fn run_inner_with_resume<W: Write>(
             };
             let _ = writeln!(
                 w,
-                "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: {label}",
+                "stage {stage}  {:<13}{repair_note} {}, {times}, {files} file(s) changed, acceptance: {label}",
                 f.agent.binary,
+                printable(&how),
             );
             if let Some(log) = log.as_mut() {
                 let mut info = json!({
@@ -3219,9 +3269,9 @@ fn run_inner_with_resume<W: Write>(
             "FAILED".to_string()
         };
         let limit_note = if let Some(l) = out_of_usage.as_deref() {
-            format!("  (out of usage: \"{l}\")")
+            format!("  (out of usage: \"{}\")", printable(l))
         } else if let Some(l) = limit.as_deref() {
-            format!("  (looks like a usage limit: \"{l}\")")
+            format!("  (looks like a usage limit: \"{}\")", printable(l))
         } else {
             String::new()
         };
@@ -3232,8 +3282,9 @@ fn run_inner_with_resume<W: Write>(
         let times = relay_log::format_stage_times(agent_secs, check_secs);
         let _ = writeln!(
             w,
-            "stage {stage}  {:<13}{repair_note} {how}, {times}, {files} file(s) changed, acceptance: {verdict}{limit_note}",
+            "stage {stage}  {:<13}{repair_note} {}, {times}, {files} file(s) changed, acceptance: {verdict}{limit_note}",
             f.agent.binary,
+            printable(&how),
         );
         let name = f.agent.binary;
         if let Some(note) = &reason_note {
@@ -3536,11 +3587,16 @@ fn run_inner_with_resume<W: Write>(
         log.finish(accepted);
     }
     let (base, branch, work) = (&wt.base, &wt.branch, wt.path.display());
+    let keep = if wt.bare {
+        "Keep it (in the worktree of your branch):"
+    } else {
+        "Keep it: "
+    };
     if accepted {
         if cautions.is_empty() {
             let _ = writeln!(
                 w,
-                "\nAccepted. Review:  git diff {base}..{branch}\nKeep it:  git merge {branch}   (worktree: {work})"
+                "\nAccepted. Review:  git diff {base}..{branch}\n{keep} git merge {branch}   (worktree: {work})"
             );
         } else {
             let _ = writeln!(w, "\nAccepted, but check these first:");
@@ -3549,7 +3605,7 @@ fn run_inner_with_resume<W: Write>(
             }
             let _ = writeln!(
                 w,
-                "Review:  git diff {base}..{branch}\nKeep it:  git merge {branch}   (worktree: {work})"
+                "Review:  git diff {base}..{branch}\n{keep} git merge {branch}   (worktree: {work})"
             );
         }
         note_log(w, &log);
@@ -3557,9 +3613,10 @@ fn run_inner_with_resume<W: Write>(
     } else if let (true, Some((agent, message, _))) = (last_accept_passed, &ended_out_of_usage) {
         let _ = writeln!(
             w,
-            "\nNot finished: {agent} ran out of usage ({message}). The acceptance command passes, but the task may be incomplete.\n\
+            "\nNot finished: {agent} ran out of usage ({}). The acceptance command passes, but the task may be incomplete.\n\
              Review:  git diff {base}..{branch}\n\
-             Keep it:  git merge {branch}   (worktree: {work})"
+             {keep} git merge {branch}   (worktree: {work})",
+            printable(message)
         );
         note_log(w, &log);
         note_continue(w, &log);
@@ -3581,9 +3638,10 @@ fn run_inner_with_resume<W: Write>(
     } else if let Some((agent, how)) = &unproven {
         let _ = writeln!(
             w,
-            "\nNot finished: {agent} {how}. The acceptance command passes, but it also passed before any agent ran.\n\
+            "\nNot finished: {agent} {}. The acceptance command passes, but it also passed before any agent ran.\n\
              Review:  git diff {base}..{branch}\n\
-             Keep it:  git merge {branch}   (worktree: {work})"
+             {keep} git merge {branch}   (worktree: {work})",
+            printable(how)
         );
         note_log(w, &log);
         note_continue(w, &log);
@@ -3594,12 +3652,12 @@ fn run_inner_with_resume<W: Write>(
             "\nNo stage passed `{}`. The work so far is on {branch} ({work}) for you to inspect.",
             opts.accept
         );
-        let last = tail(acceptance_output.trim(), 600);
+        let last = tail(printable(&acceptance_output).trim(), 600);
         if !some_stage_worked && !could_not_work.is_empty() {
             // The check's output says nothing new when no agent got to work.
             let _ = writeln!(w, "No agent could work:");
             for (agent, why) in &could_not_work {
-                let _ = writeln!(w, "  {agent}: {why}");
+                let _ = writeln!(w, "  {agent}: {}", printable(why));
             }
             let _ = writeln!(w, "The acceptance command still fails.");
         } else if !last.trim().is_empty() {
@@ -3961,6 +4019,51 @@ mod tests {
         );
         assert!(
             text.contains("edits inside sub (a submodule or nested repository) are not on"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn what_is_printed_has_no_escapes_or_control_characters_and_keeps_indentation() {
+        assert_eq!(
+            printable("\u{1b}[31m  red\u{1b}[0m\r\n\told\r\tnew\u{7}\u{8}"),
+            "  red\n\tnew  "
+        );
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_created_is_said_so() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        // A file where the directory of the records should be.
+        o.log_root = Some(r.path().join("state.txt"));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("note: this run is not recorded ("), "{text}");
+    }
+
+    #[test]
+    fn a_bare_repository_gets_no_note_about_uncommitted_changes() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let bare = tempfile::tempdir().unwrap();
+        git(
+            r.path(),
+            &["clone", "-q", "--bare", ".", &bare.path().to_string_lossy()],
+        );
+        let o = opts(bare.path(), &["agy"], Duration::from_secs(60));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("uncommitted changes"), "{text}");
+        assert!(
+            text.contains("Keep it (in the worktree of your branch): git merge relay/"),
             "{text}"
         );
     }
@@ -11587,11 +11690,14 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let logs = tempfile::tempdir().unwrap();
         let mut log = RunLog::create(logs.path(), &wt.branch, json!({ "task": "t" }));
         let mut out = Vec::new();
+        let reason = "\u{1b}[31mssh down\u{1b}[0m";
         assert_eq!(
-            finish_remote_unavailable(&mut out, &wt, &host, "ssh down", &mut log),
+            finish_remote_unavailable(&mut out, &wt, &host, reason, &mut log),
             1
         );
         let with_log = String::from_utf8(out).unwrap();
+        assert!(with_log.contains(": ssh down\n"), "{with_log}");
+        assert!(!with_log.contains('\u{1b}'), "{with_log}");
         assert!(with_log.contains("Continue:"), "{with_log}");
         assert!(
             !with_log.contains("re-run `pipishrimp relay`"),

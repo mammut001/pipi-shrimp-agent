@@ -703,6 +703,20 @@ fn main() -> ExitCode {
         std::env::set_var("PIPISHRIMP_QUIET", "1");
     }
     own_dir_on_path();
+    // Before any thread, and for relay only: it works in worktrees of its own.
+    if matches!(
+        cli.command,
+        Some(
+            Command::Relay { .. }
+                | Command::RelayLog { .. }
+                | Command::RelayStatus { .. }
+                | Command::RelayClean { .. }
+        )
+    ) {
+        for var in pipishrimp_core::external::GIT_REPO_VARS {
+            std::env::remove_var(var);
+        }
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -904,7 +918,11 @@ async fn real_main(cli: Cli) -> i32 {
                 let prompt = prompt.unwrap_or_default();
                 if prompt == "-" {
                     let mut text = String::new();
-                    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text);
+                    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    {
+                        eprintln!("relay: could not read the task from stdin: {e}");
+                        std::process::exit(EXIT_USAGE);
+                    }
                     text
                 } else {
                     prompt

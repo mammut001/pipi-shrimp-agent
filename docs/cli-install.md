@@ -511,7 +511,7 @@ be written (a full disk), relay says so.
   acceptance command exiting 255 from an ssh
   255. `run.json` (`accept_host`) and `relay-log` (`check on ...`) record where the check ran. After the run,
   `refs/heads/relay-check/<run id>` is deleted (best effort); the reusable worktree stays so build caches remain
-  warm. To remove it: `ssh <HOST> 'git -C <PATH> worktree remove --force <PATH>-relay-check'`.
+  warm. To remove it: `ssh <HOST> 'git -C <PATH> worktree remove --force <PATH>-relay-check'`. Git LFS objects are not sent to the check host.
 - `--repair <N>`: default `0`, at most `5`. When an agent ended normally, changed at least one file, and `--accept`
   failed, the same agent receives the hand-off packet with the check's output again as a new stage (up to `N`
   times) before moving to the next agent in `--chain`. `--stage-timeout` applies to each round. `relay`,
@@ -563,7 +563,8 @@ this repository).
 - The task comes from the old record; giving a `PROMPT` is an error. Every other option keeps the old run's
   value unless you give it again. The run works in the same repository and subdirectory, wherever you start it.
 - It refuses (exit 2) a run that is unknown, ambiguous, still running, already accepted (it prints the
-  `git merge` command), or whose branch or repository is gone.
+  `git merge` command), or whose branch or repository is gone. It also refuses while the agent or check of a killed
+  relay is still running (macOS and Linux) and prints the `kill -- -<pgid>` that stops it; relay never does that itself.
 - The new branch starts at the tip of the old one. Uncommitted changes in the old worktree (new files too, not
   ignored ones) are added as one commit. Relay prints a note about whatever it cannot carry: commits on another
   branch or a detached commit (with the `git merge` command), contents of nested repositories and submodules,

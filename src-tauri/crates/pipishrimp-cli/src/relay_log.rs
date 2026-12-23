@@ -18,12 +18,15 @@
 //! remove `checking.json`. A killed relay does not run that drop, so its `live.json` stays. Nothing
 //! here ever makes a relay fail: a log that cannot be written is skipped.
 
-use pipishrimp_core::external::{git, tail};
+use crate::relay::printable;
+use pipishrimp_core::external::{git, on_next_spawn, tail};
 use serde_json::{json, Value};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How many runs are kept in full. Older ones are trimmed when a new run starts.
@@ -97,7 +100,12 @@ impl RunLog {
     /// `None` when the directory cannot be made. Runs beyond [`KEEP_RUNS`] are trimmed first
     /// (this run takes the last full slot).
     pub fn create(root: &Path, id: &str, meta: Value) -> Option<RunLog> {
-        make_private_dir(root).ok()?;
+        Self::try_create(root, id, meta).ok()
+    }
+
+    /// [`RunLog::create`], saying why the directory could not be made.
+    pub fn try_create(root: &Path, id: &str, meta: Value) -> std::io::Result<RunLog> {
+        make_private_dir(root)?;
         let protect = meta["resumed_from"].as_str().filter(|s| !s.is_empty());
         // The new record is not in the list yet. Reserving its slot keeps a finished backlog
         // within [`MAX_RUN_RECORDS`] after this call. A run that may still be going is kept anyway.
@@ -108,7 +116,7 @@ impl RunLog {
             protect,
         );
         let dir = root.join(id.replace('/', "-"));
-        make_private_dir(&dir).ok()?;
+        make_private_dir(&dir)?;
         let mut run = json!({
             "id": id.replace('/', "-"),
             "started": now(),
@@ -131,7 +139,7 @@ impl RunLog {
             save_error: None,
         };
         log.save();
-        Some(log)
+        Ok(log)
     }
 
     pub fn dir(&self) -> &Path {
@@ -226,6 +234,23 @@ impl RunLog {
         let _ = std::fs::remove_file(self.dir.join("waiting.json"));
     }
 
+    /// Record the next child started on this thread, the check command, in `checking.json`.
+    pub(crate) fn watch_check_spawn(&self) {
+        let path = self.dir.join("checking.json");
+        on_next_spawn(move |pid| {
+            if let Some((_, start)) = process_start(pid) {
+                record_child(&path, pid, &start);
+            }
+        });
+    }
+
+    /// The check before the first stage is over: a `checking.json` it made says nothing now.
+    pub(crate) fn end_preflight(&self) {
+        if self.run["stages"].as_array().is_none_or(Vec::is_empty) {
+            let _ = std::fs::remove_file(self.dir.join("checking.json"));
+        }
+    }
+
     fn clear_live(&self) {
         let _ = std::fs::remove_file(self.dir.join("live.json"));
         // The stage handle's drop wrote this for the commit and the acceptance command.
@@ -264,6 +289,7 @@ impl RunLog {
             tool_calls: 0,
             event_bytes: 0,
             last_write: Instant::now(),
+            child: Rc::default(),
         };
         let _ = write_private(&stage.events_path, "");
         stage.write_live();
@@ -287,9 +313,23 @@ pub struct LiveStage {
     tool_calls: usize,
     event_bytes: u64,
     last_write: Instant,
+    /// The agent's process group and its leader's start time, once it has started.
+    child: Rc<OnceCell<(u32, String)>>,
 }
 
 impl LiveStage {
+    /// Record the next child started on this thread, the agent, in `live.json`.
+    pub(crate) fn watch_next_spawn(&self) {
+        let child = Rc::clone(&self.child);
+        let path = self.live_path.clone();
+        on_next_spawn(move |pid| {
+            if let Some((_, start)) = process_start(pid) {
+                record_child(&path, pid, &start);
+                let _ = child.set((pid, start));
+            }
+        });
+    }
+
     /// One raw stdout line of the agent, plus what it is doing now.
     ///
     /// `live.json` is rewritten at once when `last_action` changes, and otherwise at most once a
@@ -338,6 +378,10 @@ impl LiveStage {
         if let (Some((round, max)), Some(obj)) = (self.repair, body.as_object_mut()) {
             obj.insert("repair".to_string(), json!(round));
             obj.insert("repair_max".to_string(), json!(max));
+        }
+        if let (Some((pgid, start)), Some(obj)) = (self.child.get(), body.as_object_mut()) {
+            obj.insert("pgid".to_string(), json!(pgid));
+            obj.insert("pgid_start".to_string(), json!(start));
         }
         let Ok(text) = serde_json::to_string_pretty(&body) else {
             return;
@@ -690,6 +734,93 @@ pub(crate) fn alive(run: &Value) -> Option<bool> {
     }
 }
 
+/// Whether process `pid` is a zombie, and when it started, as `ps` says it (in one time zone and
+/// language, so two looks can be compared). `None` when it cannot be read.
+#[cfg(unix)]
+pub(crate) fn process_start(pid: u32) -> Option<(bool, String)> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut words = text.split_whitespace();
+    let zombie = words.next()?.starts_with('Z');
+    let start = words.collect::<Vec<_>>().join(" ");
+    (out.status.success() && !start.is_empty()).then_some((zombie, start))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn process_start(_pid: u32) -> Option<(bool, String)> {
+    None
+}
+
+/// Whether the process group has a member that is not a zombie.
+#[cfg(unix)]
+fn group_alive(pgid: u32) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pgid=,stat="])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    out.is_ok_and(|out| {
+        String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+            let mut words = line.split_whitespace();
+            words.next().and_then(|w| w.parse().ok()) == Some(pgid)
+                && words.next().is_some_and(|stat| !stat.starts_with('Z'))
+        })
+    })
+}
+
+#[cfg(not(unix))]
+fn group_alive(_pgid: u32) -> bool {
+    false
+}
+
+/// Add a child's process group to `live.json` or `checking.json`, keeping the file's time:
+/// `relay-status` counts the check from it.
+fn record_child(path: &Path, pgid: u32, start: &str) {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut body = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    body["pgid"] = json!(pgid);
+    body["pgid_start"] = json!(start);
+    if write_private(path, &body.to_string()).is_ok() {
+        if let Some(time) = modified {
+            let file = std::fs::OpenOptions::new().write(true).open(path);
+            let _ = file.and_then(|f| f.set_modified(time));
+        }
+    }
+}
+
+/// The process group of an agent or check of the run in `dir` that is still there, and which of
+/// the two it is. Only meaningful once the run's relay is gone. A process id can be reused, so
+/// the start time must be the recorded one.
+pub(crate) fn still_running(dir: &Path) -> Option<(u32, &'static str)> {
+    [("live.json", "agent"), ("checking.json", "check command")]
+        .into_iter()
+        .find_map(|(name, what)| {
+            let text = std::fs::read_to_string(dir.join(name)).ok()?;
+            let v: Value = serde_json::from_str(&text).ok()?;
+            // `kill -- -1` would signal everything.
+            let pgid = u32::try_from(v["pgid"].as_u64()?).ok().filter(|p| *p > 1)?;
+            let recorded = v["pgid_start"].as_str();
+            let running = match process_start(pgid) {
+                Some((false, start)) => recorded == Some(start.as_str()),
+                // What it started can outlive it, in its group.
+                Some((true, start)) => recorded == Some(start.as_str()) && group_alive(pgid),
+                None => group_alive(pgid),
+            };
+            running.then_some((pgid, what))
+        })
+}
+
 /// A short age: `40s`, `12m`, `3h`, `2d`. Same steps as [`ago`].
 pub(crate) fn compact_duration(secs: u64) -> String {
     match secs {
@@ -966,7 +1097,11 @@ pub fn show<W: Write>(
         let _ = writeln!(w, "check on {}", one_line(host, 200));
     }
     if let Some(err) = r["accept_error"].as_str().filter(|s| !s.is_empty()) {
-        let _ = writeln!(w, "error    check could not run: {}", one_line(err, 200));
+        let _ = writeln!(
+            w,
+            "error    check could not run: {}",
+            one_line(&printable(err), 200)
+        );
     }
     let _ = writeln!(
         w,
@@ -981,7 +1116,7 @@ pub fn show<W: Write>(
             usize::MAX,
         );
         let msg = one_line(
-            info.get("message").and_then(Value::as_str).unwrap_or(""),
+            &printable(info.get("message").and_then(Value::as_str).unwrap_or("")),
             200,
         );
         let reset = info
@@ -1028,7 +1163,7 @@ pub fn show<W: Write>(
         } else if s["passed_not_taken"].as_bool() == Some(true) {
             "PASSED, but the work is not on the relay branch".to_string()
         } else if let Some(why) = s["accept_unavailable"].as_str().filter(|s| !s.is_empty()) {
-            format!("UNAVAILABLE ({})", one_line(why, 120))
+            format!("UNAVAILABLE ({})", one_line(&printable(why), 120))
         } else if s["accept_timed_out"].as_bool() == Some(true) {
             "FAILED (stopped at the time limit; see --accept-timeout)".to_string()
         } else {
@@ -1043,15 +1178,15 @@ pub fn show<W: Write>(
             "stage {}  {:<13}{repair_note} {}, {times}, {} file(s) changed, acceptance: {verdict}{}",
             s["n"],
             one_line(s["agent"].as_str().unwrap_or("?"), usize::MAX),
-            s["how"].as_str().unwrap_or("?"),
+            printable(s["how"].as_str().unwrap_or("?")),
             s["files"],
             s["usage_limit"]
                 .as_str()
                 .map(|l| {
                     if s["out_of_usage"].as_bool() == Some(true) {
-                        format!("  (out of usage: \"{l}\")")
+                        format!("  (out of usage: \"{}\")", printable(l))
                     } else {
-                        format!("  (looks like a usage limit: \"{l}\")")
+                        format!("  (looks like a usage limit: \"{}\")", printable(l))
                     }
                 })
                 .unwrap_or_default()
@@ -1061,11 +1196,11 @@ pub fn show<W: Write>(
                 w,
                 "  note: {} said: {}",
                 one_line(s["agent"].as_str().unwrap_or("?"), usize::MAX),
-                one_line(reason, 200)
+                one_line(&printable(reason), 200)
             );
         }
         if let Some(note) = s["settle_note"].as_str() {
-            let _ = writeln!(w, "  {}", one_line(note, 400));
+            let _ = writeln!(w, "  {}", one_line(&printable(note), 400));
         }
         if s["accepted"].as_bool() != Some(true) {
             for key in ["agent_log", "accept_log"] {
@@ -1075,6 +1210,7 @@ pub fn show<W: Write>(
                 let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
                     continue;
                 };
+                let text = printable(&text);
                 let lines: Vec<&str> = text.lines().collect();
                 let from = lines.len().saturating_sub(12);
                 if !lines.is_empty() {
@@ -2503,12 +2639,12 @@ mod tests {
                 "secs": 3,
                 "files": 1,
                 "accepted": false,
-                "accept_unavailable": "ssh exited 255",
+                "accept_unavailable": "\u{1b}[31mssh exited 255\u{1b}[0m",
                 "repair": 1,
                 "repair_max": 2,
             }),
         );
-        log.set("accept_error", json!("ssh exited 255"));
+        log.set("accept_error", json!("\u{1b}[31mssh exited 255\u{1b}[0m"));
         log.finish(false);
         let mut out = Vec::new();
         assert_eq!(
