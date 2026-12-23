@@ -7,7 +7,8 @@
 //!
 //! The logs hold the user's task text and whatever the agents printed, so they stay on this machine
 //! (owner-only permissions), each log keeps at most its last 1 MiB, and the newest [`KEEP_RUNS`]
-//! runs are kept in full. An older run whose worktree is still on disk keeps only `run.json`
+//! runs are kept in full, as is a run that was not accepted and ended less than 2 days ago (it can
+//! still be resumed). An older run whose worktree is still on disk keeps only `run.json`
 //! (`logs_pruned`) so `relay-clean` can still find it; once that directory is gone the record goes.
 //! At most [`MAX_RUN_RECORDS`] records are kept. While a stage is running, `stageN.events.jsonl`
 //! collects that agent's stdout as it arrives (thinking lines left out, the first 8 MiB) and
@@ -480,6 +481,18 @@ fn run_json_fresh(dir: &Path) -> bool {
     }
 }
 
+/// Not accepted, ended less than [`UNKNOWN_ALIVE_KEEP_SECS`] ago and not stripped yet: it can
+/// still be resumed. Without `ended`, the age of `run.json` counts.
+fn recently_failed(run: &Value, dir: &Path) -> bool {
+    if run["accepted"].as_bool() == Some(true) || run["logs_pruned"].as_bool() == Some(true) {
+        return false;
+    }
+    match run["ended"].as_u64() {
+        Some(ended) => now().saturating_sub(ended) < UNKNOWN_ALIVE_KEEP_SECS,
+        None => run_json_fresh(dir),
+    }
+}
+
 /// Trim runs past the newest `keep`, up to [`MAX_RUN_RECORDS`]. Relay itself goes through `create`.
 #[cfg(test)]
 fn prune(root: &Path, keep: usize) {
@@ -488,6 +501,8 @@ fn prune(root: &Path, keep: usize) {
 
 /// Trim runs past the newest `keep`, and drop finished records at index `cap` and beyond. `create` passes one less
 /// than [`MAX_RUN_RECORDS`] because it is about to add a record. `protect` is never stripped or deleted.
+///
+/// Below `cap`, a run that was not accepted stays whole for two days after it ended.
 ///
 /// A run whose worktree directory is still there keeps `run.json` (with `logs_pruned`) and loses
 /// its logs, so `relay-clean` can still remove the worktree. That record is not deleted while the
@@ -529,6 +544,9 @@ fn prune_capped(root: &Path, keep: usize, cap: usize, protect: Option<&str>) {
         if i >= cap {
             // Hard cap, worktree or not. A run kept above is still going.
             let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        if recently_failed(old, &dir) {
             continue;
         }
         // Below the cap, never delete a record whose worktree directory still exists.
@@ -986,7 +1004,15 @@ pub fn show<W: Write>(
             (Some(round), Some(max)) => format!(" (repair {round}/{max})"),
             _ => String::new(),
         };
-        let verdict = if s["accepted"].as_bool() == Some(true) {
+        let verdict = if s["interrupted"].as_bool() == Some(true) {
+            // The words relay printed: was the check itself cut off, or never started?
+            let how = s["how"].as_str().unwrap_or("");
+            if how.ends_with("(acceptance interrupted)") {
+                "interrupted".to_string()
+            } else {
+                "skipped".to_string()
+            }
+        } else if s["accepted"].as_bool() == Some(true) {
             "PASSED".to_string()
         } else if s["passed_not_taken"].as_bool() == Some(true) {
             "PASSED, but the work is not on the relay branch".to_string()
@@ -1049,7 +1075,11 @@ pub fn show<W: Write>(
             }
         }
     }
-    let _ = writeln!(w, "logs     {}", dir.display());
+    if r["logs_pruned"].as_bool() == Some(true) {
+        let _ = writeln!(w, "logs     removed (older runs keep only run.json)");
+    } else {
+        let _ = writeln!(w, "logs     {}", dir.display());
+    }
     0
 }
 
@@ -1125,6 +1155,8 @@ mod tests {
             // "still running" exception does not keep every one of these.
             log.run["started"] = json!(1_000 + i as u64);
             log.run["pid"] = json!(0x7fff_fff0_u32);
+            // A failed run this recent would be kept too.
+            log.run["accepted"] = json!(true);
             log.save();
         }
         let ids: Vec<String> = runs(root.path())
@@ -1463,6 +1495,8 @@ mod tests {
                 RunLog::create(root.path(), &format!("relay/{i}-9-9"), meta("t")).unwrap();
             log.run["started"] = json!(clock + 100 + i as u64);
             log.run["pid"] = json!(0x7fff_fff0_u32);
+            // A failed run this recent would be kept too.
+            log.run["accepted"] = json!(true);
             log.save();
         }
         let ids: Vec<String> = runs(root.path())
@@ -1703,6 +1737,7 @@ mod tests {
         std::fs::write(old.join("stage1.agent.log"), "secret").unwrap();
         std::fs::write(old.join("stage1.events.jsonl"), "{}\n").unwrap();
         std::fs::write(old.join("live.json"), "{}").unwrap();
+        age_file(&old.join("run.json"), 3 * 86_400);
         for i in 0..KEEP_RUNS {
             write_run(
                 root.path(),
@@ -1812,6 +1847,74 @@ mod tests {
         assert!(read_json(&fresh.join("run.json"))["logs_pruned"].is_null());
     }
 
+    #[test]
+    fn prune_keeps_a_failed_run_for_two_days_and_relay_log_says_when_logs_are_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let ended = [
+            ("failed-new", false, clock - 3_600),
+            ("failed-old", false, clock - 3 * 86_400),
+            ("passed-new", true, clock - 3_600),
+        ];
+        let wt = tempfile::tempdir().unwrap();
+        for (id, accepted, at) in ended {
+            write_run(
+                root.path(),
+                id,
+                1,
+                &wt.path().to_string_lossy(),
+                true,
+                None,
+                false,
+            );
+            let p = root.path().join(id).join("run.json");
+            let mut v = read_json(&p);
+            v["accepted"] = json!(accepted);
+            v["ended"] = json!(at);
+            std::fs::write(&p, v.to_string()).unwrap();
+            std::fs::write(root.path().join(id).join("stage1.agent.log"), "x").unwrap();
+        }
+        prune(root.path(), 0);
+        let kept = |id: &str| root.path().join(id).join("stage1.agent.log").is_file();
+        assert!(kept("failed-new"));
+        assert!(!kept("failed-old"));
+        assert!(!kept("passed-new"));
+        let text = |id: &str| {
+            let mut out = Vec::new();
+            show(&mut out, root.path(), Path::new(""), Some(id), false, false);
+            String::from_utf8(out).unwrap()
+        };
+        assert!(text("failed-old").contains("logs     removed"));
+        assert!(!text("failed-new").contains("logs     removed"));
+    }
+
+    #[test]
+    fn relay_log_names_the_check_of_an_interrupted_stage_as_relay_did() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/8-0-0", meta("t")).unwrap();
+        for (n, how) in [
+            (1, "interrupted (SIGINT)"),
+            (2, "SIGINT (acceptance interrupted)"),
+        ] {
+            let info =
+                json!({"agent":"agy","how":how,"files":1,"interrupted":true,"accepted":false});
+            log.stage(n, "", "", "", info);
+        }
+        let mut out = Vec::new();
+        show(
+            &mut out,
+            root.path(),
+            Path::new(""),
+            Some("last"),
+            false,
+            false,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("acceptance: skipped"), "{text}");
+        assert!(text.contains("acceptance: interrupted"), "{text}");
+        assert!(!text.contains("FAILED"), "{text}");
+    }
+
     fn age_file(path: &Path, secs: u64) {
         let t = SystemTime::now()
             .checked_sub(Duration::from_secs(secs))
@@ -1822,7 +1925,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn prune_strips_a_dead_unfinished_run_even_when_it_is_recent() {
+    fn prune_strips_a_dead_unfinished_run_two_days_after_it_ended() {
         let root = tempfile::tempdir().unwrap();
         let wt = tempfile::tempdir().unwrap();
         let clock = now();
@@ -1836,6 +1939,7 @@ mod tests {
             false,
         );
         std::fs::write(root.path().join("dead-recent/stage1.agent.log"), "gone").unwrap();
+        age_file(&root.path().join("dead-recent/run.json"), 3 * 86_400);
         for i in 0..KEEP_RUNS {
             write_run(
                 root.path(),

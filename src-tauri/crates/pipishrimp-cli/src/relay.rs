@@ -16,8 +16,9 @@ use pipishrimp_core::agent_stream::{
     format_local_time, next_local_time_unix, parse_line, AgentEvent, StreamState,
 };
 use pipishrimp_core::external::{
-    capped_stat, clean_command, commit_failure, git, run_limited, run_watched_until_result, scan,
-    tail, unattended_argv_with_model, Found, Outcome, Settled, Worktree,
+    capped_stat, clean_command, commit_failure, git, git_checked, run_limited,
+    run_watched_until_result, scan, tail, unattended_argv_with_model, Found, Outcome, Settled,
+    Worktree,
 };
 use pipishrimp_engine::models::ToolExecutionStatus;
 use pipishrimp_engine::tools::output_sanitizer::sanitize_execute_code_output;
@@ -1484,6 +1485,104 @@ fn some_of(paths: &[String]) -> String {
 /// The longest task relay passes on (the prompt is one argument of the agent's command line).
 const MAX_TASK_BYTES: usize = 100_000;
 
+/// Ends every agent prompt: linked worktrees have one stash list between them.
+const STASH_NOTE: &str = "This worktree shares `git stash` with other worktrees, so do not use it; to compare with older code use `git show <commit>:<path>`.";
+
+/// `(sha, subject)` of the repository's stash entries.
+fn stash_entries(dir: &std::path::Path) -> Vec<(String, String)> {
+    git(dir, &["stash", "list", "--format=%H %gs"])
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(sha, subject)| (sha.to_string(), subject.to_string()))
+        .collect()
+}
+
+/// Entries made since `before` while on `branch`: what the agent stashed. Never touched.
+/// Git 2.34 and older name only the last part of the branch (`WIP on <n>:` for `relay/<n>`).
+fn stashed_since(dir: &std::path::Path, before: &[(String, String)], branch: &str) -> Vec<String> {
+    let short = branch.rsplit('/').next().unwrap_or(branch);
+    let made_on = |subject: &str| {
+        subject
+            .strip_prefix("WIP on ")
+            .or_else(|| subject.strip_prefix("On "))
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(name, _)| name == branch || name == short)
+    };
+    stash_entries(dir)
+        .into_iter()
+        .filter(|(sha, subject)| made_on(subject) && !before.iter().any(|(old, _)| old == sha))
+        .map(|(sha, _)| sha)
+        .collect()
+}
+
+/// Submodules (gitlinks) whose directory has no checkout: git sees nothing written there.
+fn absent_submodules(dir: &std::path::Path) -> Vec<String> {
+    git(dir, &["ls-files", "-s", "-z"])
+        .split('\0')
+        .filter(|entry| entry.starts_with("160000 "))
+        .filter_map(|entry| entry.split_once('\t'))
+        .map(|(_, path)| path.to_string())
+        .filter(|path| !dir.join(path).join(".git").exists())
+        .collect()
+}
+
+fn has_entries(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// The run directory's note that the check waits for another relay's: `relay-status` shows it.
+/// Removed when the check starts, and on drop however the call ends.
+struct LockWait {
+    dir: Option<std::path::PathBuf>,
+    since: Option<Instant>,
+    waited: Duration,
+}
+
+impl LockWait {
+    fn new(log: &Option<RunLog>) -> Self {
+        Self {
+            dir: log.as_ref().map(|l| l.dir().to_path_buf()),
+            since: None,
+            waited: Duration::ZERO,
+        }
+    }
+
+    fn begin(&mut self, host: &str) {
+        // Again after a dropped connection: the wait goes on.
+        if self.since.is_some() {
+            return;
+        }
+        self.since = Some(Instant::now());
+        if let Some(dir) = &self.dir {
+            let note = json!({ "host": host, "since": default_now_secs() });
+            let _ = std::fs::write(dir.join("lockwait.json"), note.to_string());
+        }
+    }
+
+    fn end(&mut self) {
+        let Some(since) = self.since.take() else {
+            return;
+        };
+        self.waited += since.elapsed();
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_file(dir.join("lockwait.json"));
+            // `relay-status` counts "checking ... for" from this file's time.
+            if let Ok(file) = std::fs::File::options()
+                .write(true)
+                .open(dir.join("checking.json"))
+            {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        }
+    }
+}
+
+impl Drop for LockWait {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 /// `pipishrimp relay`. Returns 0 when some stage passed the acceptance command, 1 when none did,
 /// 2 when it could not start.
 pub fn run<W: Write>(w: &mut W, path_var: &OsStr, opts: &RelayOptions) -> i32 {
@@ -1603,6 +1702,13 @@ fn run_inner_with_resume<W: Write>(
         let _ = writeln!(
             w,
             "relay: the task is empty (give a prompt, or `-` with the task on stdin)"
+        );
+        return 2;
+    }
+    if opts.accept.trim().is_empty() {
+        let _ = writeln!(
+            w,
+            "relay: the acceptance command is empty (it would pass for any work)"
         );
         return 2;
     }
@@ -1764,6 +1870,12 @@ fn run_inner_with_resume<W: Write>(
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
     if let (Some(plan), Some(c)) = (&resume, &carry) {
         let _ = writeln!(w, "resuming {}", plan.old_id);
+        if plan.report_gone {
+            let _ = writeln!(
+                w,
+                "note: the earlier run's logs were removed; the previous agent's report is gone"
+            );
+        }
         for note in &c.notes {
             let _ = writeln!(w, "{note}");
         }
@@ -1787,6 +1899,65 @@ fn run_inner_with_resume<W: Write>(
             w,
             "note: {prefix} does not exist in the worktree; running at the top of the worktree instead"
         );
+    }
+    // Before any check or agent: what differs already is nobody's work (CRLF in a commit under
+    // `text` attributes, for one).
+    let mut normalized: Option<String> = None;
+    // Untracked files are not among them: they are removed before the first agent.
+    let dirty: Vec<String> = wt
+        .status_lines()
+        .into_iter()
+        .filter(|l| !l.starts_with("??"))
+        .collect();
+    if !dirty.is_empty() {
+        let paths: Vec<String> = dirty.iter().map(|l| status_path(l).to_string()).collect();
+        match wt
+            .commit_checkout_changes("relay: files git reports as modified right after checkout")
+        {
+            Ok(()) => {
+                normalized = Some(git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string());
+                let _ = writeln!(
+                    w,
+                    "note: git reports files as modified right after checkout ({}); relay committed them itself, no agent's work",
+                    some_of(&paths)
+                );
+            }
+            Err(why) => {
+                let _ = writeln!(
+                    w,
+                    "note: git reports files as modified right after checkout ({}); they could not be committed ({})",
+                    some_of(&paths),
+                    commit_failure(&why)
+                );
+            }
+        }
+    }
+    let absent = absent_submodules(&wt.path);
+    if !absent.is_empty() {
+        let shown = absent[..absent.len().min(5)].join(", ");
+        let more = match absent.len().saturating_sub(5) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let _ = writeln!(
+            w,
+            "note: submodules are not checked out in the relay worktree ({shown}{more}), and files written there are not on the relay branch; start --accept with `git submodule update --init` to fetch them"
+        );
+    }
+    // A run killed while its agent worked never said this, and carrying over does not take it.
+    // Asked again after each stage: the old agent can outlive its killed relay and stash later.
+    let old_run = resume
+        .as_ref()
+        .map(|plan| (plan.old_id.clone(), plan.old_branch.clone()));
+    let mut old_stashes: Vec<(String, String)> = Vec::new();
+    if let Some((id, branch)) = &old_run {
+        for sha in stashed_since(&wt.repo, &old_stashes, branch) {
+            let _ = writeln!(
+                w,
+                "note: the earlier run {id} left work in git stash: git stash show -p {sha}"
+            );
+            old_stashes.push((sha, String::new()));
+        }
     }
     let initial_adopted = match (&resume, &carry) {
         (Some(plan), Some(c)) => {
@@ -1893,7 +2064,13 @@ fn run_inner_with_resume<W: Write>(
                 .unwrap_or_else(|| relay_remote::check_ref_name(&wt.branch));
             let res = {
                 let mut noted_wait = false;
-                let mut notify_wait = || {
+                let mut lock_wait = LockWait::new(&log);
+                let mut notify_wait = |waiting: bool| {
+                    if !waiting {
+                        lock_wait.end();
+                        return;
+                    }
+                    lock_wait.begin(&host.raw);
                     if !noted_wait {
                         noted_wait = true;
                         let _ =
@@ -2264,6 +2441,7 @@ fn run_inner_with_resume<W: Write>(
                 }
             }
         };
+        let prompt = format!("{prompt}\n\n{STASH_NOTE}");
         let mut command = clean_command(&f.path);
         command
             .current_dir(&work_dir)
@@ -2290,6 +2468,7 @@ fn run_inner_with_resume<W: Write>(
             })
             .collect();
         let ignored_before = ignored_entries(&wt.path);
+        let stash_before = stash_entries(&wt.repo);
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
         let mut state = StreamState::default();
@@ -2374,6 +2553,22 @@ fn run_inner_with_resume<W: Write>(
                 }
             }
         };
+        for sha in stashed_since(&wt.repo, &stash_before, &wt.branch) {
+            let _ = writeln!(
+                w,
+                "note: {} left work in git stash: git stash show -p {sha}",
+                f.agent.binary
+            );
+        }
+        if let Some((id, branch)) = &old_run {
+            for sha in stashed_since(&wt.repo, &old_stashes, branch) {
+                let _ = writeln!(
+                    w,
+                    "note: the earlier run {id} left work in git stash: git stash show -p {sha}"
+                );
+                old_stashes.push((sha, String::new()));
+            }
+        }
         // "resets 9pm" is relative to when the agent said it, not to when the check has run.
         let agent_stopped_at = (clock.now_secs)();
         let agent_secs = started.elapsed().as_secs();
@@ -2428,6 +2623,18 @@ fn run_inner_with_resume<W: Write>(
                 f.agent.binary,
             );
             if let Some(log) = log.as_mut() {
+                // Nothing was committed for this stage: count its commits and its edits alike.
+                let mut changed = std::collections::BTreeSet::new();
+                if wt.path.join(".git").exists() {
+                    for args in [
+                        &["diff", "--name-only", tip_before.as_str()][..],
+                        &["ls-files", "--others", "--exclude-standard"][..],
+                    ] {
+                        // stdout only: git's CRLF warnings are not files.
+                        let out = git_checked(&wt.path, args).unwrap_or_default();
+                        changed.extend(out.lines().map(str::to_string));
+                    }
+                }
                 let mut info = json!({
                     "agent": f.agent.binary,
                     "model": model,
@@ -2442,7 +2649,7 @@ fn run_inner_with_resume<W: Write>(
                     "secs": secs,
                     "agent_secs": agent_secs,
                     "check_secs": json!(null),
-                    "files": 0,
+                    "files": changed.len(),
                     "accepted": false,
                     "accept_timed_out": false,
                     "usage_limit": json!(null),
@@ -2519,6 +2726,16 @@ fn run_inner_with_resume<W: Write>(
             Vec::new()
         };
         let status_before = if taken { wt.status_lines() } else { Vec::new() };
+        // git status shows nothing of what was written into an absent submodule. Looked at before
+        // the check, which may fetch them.
+        let written_unseen: Vec<String> = if taken {
+            absent_submodules(&wt.path)
+                .into_iter()
+                .filter(|path| has_entries(&wt.path.join(path)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let paths: Vec<String> = if taken {
             // Unquoted, so that a name like `docs/安装.md` is shown as such.
             let args = [
@@ -2565,9 +2782,15 @@ fn run_inner_with_resume<W: Write>(
                     )
                 } else {
                     let check_started = Instant::now();
+                    let mut lock_wait = LockWait::new(&log);
                     let res = {
                         let mut noted_wait = false;
-                        let mut notify_wait = || {
+                        let mut notify_wait = |waiting: bool| {
+                            if !waiting {
+                                lock_wait.end();
+                                return;
+                            }
+                            lock_wait.begin(&host.raw);
                             if !noted_wait {
                                 noted_wait = true;
                                 let _ = writeln!(
@@ -2592,7 +2815,9 @@ fn run_inner_with_resume<W: Write>(
                             &mut notify_wait,
                         )
                     };
-                    let check_secs = Some(check_started.elapsed().as_secs());
+                    lock_wait.end();
+                    let checked = check_started.elapsed().saturating_sub(lock_wait.waited);
+                    let check_secs = Some(checked.as_secs());
                     match res {
                         RemoteCheck::Ran(o) => {
                             let cancelled = o.cancelled || stop.is_requested();
@@ -2879,10 +3104,11 @@ fn run_inner_with_resume<W: Write>(
         } else {
             Vec::new()
         };
-        let nested: Vec<String> = status_before
+        let mut nested: Vec<String> = status_before
             .iter()
             .map(|l| status_path(l).to_string())
             .collect();
+        nested.extend(written_unseen);
         // Passing on files that are not on the relay branch is not a result the user can keep.
         let stage_accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
         accept_timed_out = !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
@@ -3220,7 +3446,16 @@ fn run_inner_with_resume<W: Write>(
             cautions.push(caution);
         }
         cautions.append(&mut accepted_off_branch);
-        if wt.changed_files().is_empty() {
+        // Relay's own commit of what checkout left modified is not the agent changing something.
+        let unchanged = match &normalized {
+            Some(own) if wt.start == wt.base => {
+                git(&wt.path, &["diff", "--name-only", own, "HEAD"])
+                    .trim()
+                    .is_empty()
+            }
+            _ => wt.changed_files().is_empty(),
+        };
+        if unchanged {
             cautions.push(format!(
                 "the acceptance command passed but no file differs from {}: the agent changed nothing, so `--accept` may not test this task",
                 wt.base
@@ -3510,6 +3745,310 @@ mod tests {
             link: Vec::new(),
             wait_for_limit: None,
         }
+    }
+
+    #[test]
+    fn a_stash_entry_is_ours_under_the_label_of_old_and_new_git() {
+        let r = repo();
+        std::fs::write(r.path().join("state.txt"), "wip").unwrap();
+        let sha = |label: &str| {
+            let id = ["-c", "user.name=a", "-c", "user.email=a@b"];
+            let made = git(r.path(), &[&id[..], &["stash", "create", label]].concat());
+            let sha = made.trim().to_string();
+            git(
+                r.path(),
+                &[&id[..], &["stash", "store", "-m", label, sha.as_str()]].concat(),
+            );
+            sha
+        };
+        let short = sha("WIP on 12-3-0: abc start");
+        let full = sha("On relay/12-3-0: mine");
+        sha("WIP on 12-3-01: abc start");
+        sha("WIP on main: relay/12-3-0: no");
+        let mut found = stashed_since(r.path(), &[], "relay/12-3-0");
+        found.sort();
+        let mut want = vec![short, full];
+        want.sort();
+        assert_eq!(found, want);
+    }
+
+    #[test]
+    fn work_an_agent_leaves_in_git_stash_is_named_and_kept() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "echo \"$2\" > {}/prompt.txt; echo wip > state.txt; git -c user.name=a -c user.email=a@b stash -q; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let sha = git(r.path(), &["rev-parse", "refs/stash"]);
+        let note = format!(
+            "note: agy left work in git stash: git stash show -p {}",
+            sha.trim()
+        );
+        assert!(text.contains(&note), "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt.txt")).unwrap();
+        assert!(prompt.contains(STASH_NOTE), "{prompt}");
+    }
+
+    #[test]
+    fn a_resume_names_the_work_the_old_run_left_in_git_stash() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo wip > state.txt; git -c user.name=a -c user.email=a@b stash -q",
+        );
+        script(bin.path(), "cursor-agent", "echo fixed > state.txt");
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let sha = git(r.path(), &["rev-parse", "refs/stash"]);
+        let mut req = resume_req(&id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        let code = run_resume(&mut out, bin.path().as_os_str(), &req);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let note = format!(
+            "note: the earlier run {id} left work in git stash: git stash show -p {}",
+            sha.trim()
+        );
+        assert!(text.contains(&note), "{text}");
+    }
+
+    #[test]
+    fn a_resume_names_what_the_old_agent_stashes_after_the_resume_started() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!("pwd > {}/old; echo x > kept.txt", rec.path().display()),
+        );
+        // Stands in for the old agent, still working in the old worktree.
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "old=$(cat {}/old); echo wip > \"$old/state.txt\"; git -C \"$old\" -c user.name=a -c user.email=a@b stash -q; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut req = resume_req(&id, r.path(), logs.path());
+        req.chain = Some(vec!["cursor-agent".to_string()]);
+        let mut out = Vec::new();
+        let code = run_resume(&mut out, bin.path().as_os_str(), &req);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let sha = git(r.path(), &["rev-parse", "refs/stash"]);
+        let note = format!("left work in git stash: git stash show -p {}", sha.trim());
+        assert_eq!(text.matches(&note).count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_submodule_that_is_not_checked_out_is_named_and_files_written_there_are_cautioned() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "echo x > sub/file.txt; echo fixed > state.txt",
+        );
+        let r = repo();
+        let head = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let link = format!("160000,{head},sub");
+        git(r.path(), &["update-index", "--add", "--cacheinfo", &link]);
+        git(r.path(), &["commit", "-q", "-m", "submodule"]);
+        let o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("submodules are not checked out in the relay worktree (sub)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("edits inside sub (a submodule or nested repository) are not on"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_empty_acceptance_command_is_refused_before_any_agent_starts() {
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.accept = " \n".into();
+        let mut out = Vec::new();
+        let code = run(&mut out, std::ffi::OsStr::new(""), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        assert!(text.contains("the acceptance command is empty"), "{text}");
+    }
+
+    #[test]
+    fn files_modified_right_after_checkout_are_not_an_agents_work() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        std::fs::write(r.path().join("notes.txt"), "a\r\n").unwrap();
+        git(r.path(), &["-c", "core.autocrlf=false", "add", "notes.txt"]);
+        std::fs::write(r.path().join(".gitattributes"), "*.txt text\n").unwrap();
+        git(r.path(), &["add", ".gitattributes"]);
+        git(r.path(), &["commit", "-q", "-m", "crlf"]);
+        // An old mtime makes git read the file again, whatever the clock says.
+        script(
+            &r.path().join(".git/hooks"),
+            "post-checkout",
+            "[ ! -f notes.txt ] || touch -t 200001010000 notes.txt",
+        );
+        let o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("modified right after checkout (notes.txt)"),
+            "{text}"
+        );
+        assert!(text.contains("1 file(s) changed"), "{text}");
+        assert!(!text.contains("acceptance command changed files"), "{text}");
+    }
+
+    #[test]
+    fn an_untracked_file_a_checkout_hook_made_is_not_committed() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        // One tracked file git reports as modified, beside the hook's untracked one.
+        std::fs::write(r.path().join("notes.txt"), "a\r\n").unwrap();
+        git(r.path(), &["-c", "core.autocrlf=false", "add", "notes.txt"]);
+        std::fs::write(r.path().join(".gitattributes"), "*.txt text\n").unwrap();
+        git(r.path(), &["add", ".gitattributes"]);
+        git(r.path(), &["commit", "-q", "-m", "crlf"]);
+        script(
+            &r.path().join(".git/hooks"),
+            "post-checkout",
+            "echo secret > .envrc; [ ! -f notes.txt ] || touch -t 200001010000 notes.txt",
+        );
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        let branch = run_rec["branch"].as_str().unwrap();
+        let files = git(r.path(), &["log", "--name-only", "--format=", branch]);
+        assert!(!files.contains(".envrc"), "{files}");
+    }
+
+    #[test]
+    fn an_agent_that_branches_from_the_base_past_relays_own_commit_is_adopted() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "git checkout -q -b mine HEAD~1 && echo fixed > state.txt && git -c user.name=a -c user.email=a@b commit -q -m x state.txt",
+        );
+        let r = repo();
+        std::fs::write(r.path().join("notes.txt"), "a\r\n").unwrap();
+        git(r.path(), &["-c", "core.autocrlf=false", "add", "notes.txt"]);
+        std::fs::write(r.path().join(".gitattributes"), "*.txt text\n").unwrap();
+        git(r.path(), &["add", ".gitattributes"]);
+        git(r.path(), &["commit", "-q", "-m", "crlf"]);
+        script(
+            &r.path().join(".git/hooks"),
+            "post-checkout",
+            "[ ! -f notes.txt ] || touch -t 200001010000 notes.txt",
+        );
+        let o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("modified right after checkout"), "{text}");
+        assert_eq!(code, 0, "{text}");
+        assert!(!text.contains("are kept, in case"), "{text}");
+    }
+
+    #[test]
+    fn an_interrupted_stage_counts_files_and_not_gits_warnings() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let pid_file = rec.path().join("agent.pid");
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "printf 'wip\\n' > state.txt; echo $$ > {}; exec sleep 30",
+                pid_file.display()
+            ),
+        );
+        let r = repo();
+        // git now warns about line endings on stderr when it diffs state.txt.
+        git(r.path(), &["config", "core.autocrlf", "true"]);
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let stop = StopFlag::new();
+        let mut out = Vec::new();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                wait_pid(&pid_file, Duration::from_secs(5));
+                stop.request(130);
+            });
+            run_with_stop(&mut out, bin.path().as_os_str(), &o, &stop);
+        });
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run_rec["stages"][0]["files"], 1, "{run_rec}");
+    }
+
+    #[test]
+    fn a_lock_wait_begun_again_keeps_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wait = LockWait {
+            dir: Some(dir.path().to_path_buf()),
+            since: None,
+            waited: Duration::ZERO,
+        };
+        wait.begin("host");
+        let note = dir.path().join("lockwait.json");
+        std::fs::write(&note, "first").unwrap();
+        wait.begin("host");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "first");
+    }
+
+    #[test]
+    fn the_skill_says_how_to_remove_a_worktree_with_submodules() {
+        let skill = crate::skill_cmd::RELAY_SKILL;
+        assert!(skill.contains("`git -C <worktree> status --short` prints nothing, add `--force`"));
     }
 
     #[test]
@@ -5596,6 +6135,7 @@ exit 0\n",
         assert_eq!(run_rec["stages"].as_array().unwrap().len(), 1);
         assert_eq!(run_rec["stages"][0]["interrupted"], true);
         assert_eq!(run_rec["stages"][0]["accepted"], false);
+        assert_eq!(run_rec["stages"][0]["files"], 1);
         assert!(!dir.join("live.json").exists());
         assert!(!dir.join("checking.json").exists());
         let branch = run_rec["branch"].as_str().unwrap();
@@ -9356,7 +9896,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             std::fs::read_to_string(rec.path().join("prompt.txt"))
                 .unwrap()
                 .trim(),
-            "make state.txt say fixed"
+            format!("make state.txt say fixed\n\n{STASH_NOTE}")
         );
 
         // Exhausted agent with future reset time is skipped; next agent gets hand-off packet.
