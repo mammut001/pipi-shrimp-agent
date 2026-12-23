@@ -198,7 +198,10 @@ fn parse_reset_time_with(
         let start = from + pos;
         let rest = low[start..].trim_start();
         from = start;
-        if let Some(after_in) = rest.strip_prefix("in ") {
+        if let Some(after_in) = rest
+            .strip_prefix("in ")
+            .or_else(|| rest.strip_prefix("after "))
+        {
             if let Some(secs) = parse_relative_secs(after_in) {
                 return now_secs.checked_add(secs);
             }
@@ -1146,7 +1149,6 @@ fn run_inner<W: Write>(
         match relay_remote::probe_with_retry(
             host,
             path_var,
-            opts.accept_timeout,
             clock.remote_retry_pause,
             Some(stop.as_cancel()),
         ) {
@@ -1568,6 +1570,11 @@ fn run_inner<W: Write>(
         // Only the tail is kept: an agent that prints for the whole stage must not fill memory.
         let mut spoken = TailText::default();
         let mut plain_lines = TailText::default();
+        let mut prev_progress = 0u64;
+        let mut prev_retry_seq = 0u64;
+        let mut retry_at: Option<i64> = None;
+        let mut error_result_at: Option<i64> = None;
+        let mut plain_limit: Option<(String, i64, usize)> = None;
         let streams = f.agent.stream_args.is_some();
         let result_seen = Cell::new(false);
         // `live` must not outlive this block: the stage record below borrows `log` again.
@@ -1583,6 +1590,33 @@ fn run_inner<W: Write>(
                 (&result_seen, opts.result_grace),
                 &mut |line| {
                     state.push_line(line);
+                    let cur_progress = state.main_progress();
+                    if cur_progress != prev_progress {
+                        prev_progress = cur_progress;
+                        plain_limit = None;
+                        if state.last_retry().is_none() {
+                            retry_at = None;
+                        }
+                    }
+                    let cur_retry_seq = state.retry_seq();
+                    if cur_retry_seq != prev_retry_seq {
+                        prev_retry_seq = cur_retry_seq;
+                        retry_at = state.last_retry().map(|_| (clock.now_secs)());
+                    }
+                    if state.finished() == Some(false) {
+                        if error_result_at.is_none() {
+                            error_result_at = Some((clock.now_secs)());
+                        }
+                    } else {
+                        error_result_at = None;
+                    }
+                    if !line.is_empty() && !json_object_line(line) {
+                        if let Some(msg) = relay_log::usage_limit_line(line) {
+                            plain_limit = Some((msg, (clock.now_secs)(), 0));
+                        } else if let Some((_, _, lines_after)) = plain_limit.as_mut() {
+                            *lines_after = lines_after.saturating_add(1);
+                        }
+                    }
                     let waiting = state.background_running();
                     result_seen.set(streams && state.finished().is_some() && !waiting);
                     if let Some(live) = live.as_mut() {
@@ -1928,63 +1962,95 @@ fn run_inner<W: Write>(
             && !result_error
             && !outcome.stalled
             && !outcome.timed_out;
+        let stopped_by_relay = outcome.timed_out || outcome.stalled;
+        let allow_stderr = !stopped_by_relay || state.main_progress() == 0;
+        let plain_limit = plain_limit
+            .filter(|(_, _, lines_after)| *lines_after < 8)
+            .map(|(msg, at, _)| (msg, at));
+        // Track (message, arrival_time) together so "resets 9pm" is read against when the limit
+        // arrived, falling back to `agent_stopped_at` when arrival is unknown (stderr).
         let out_of_usage = state
             .usage_limit()
             .filter(|_| !clean_finish)
-            .map(str::to_string)
+            .map(|m| (m.to_string(), agent_stopped_at))
             .or_else(|| {
                 state
                     .error_result_text()
                     .and_then(|t| relay_log::usage_limit_line(&last_lines(t)))
-            })
-            .or_else(|| {
-                (!clean_finish)
-                    .then(|| state.last_retry().and_then(relay_log::usage_limit_line))
-                    .flatten()
+                    .map(|m| (m, error_result_at.unwrap_or(agent_stopped_at)))
             })
             .or_else(|| {
                 (!clean_finish)
                     .then(|| {
-                        relay_log::usage_limit_line(&last_lines(&outcome.stderr))
-                            .or_else(|| relay_log::usage_limit_line(&last_lines(&plain)))
+                        state
+                            .last_retry()
+                            .and_then(relay_log::usage_limit_line)
+                            .map(|m| (m, retry_at.unwrap_or(agent_stopped_at)))
                     })
                     .flatten()
-            });
-        let resets_at = out_of_usage.as_deref().and_then(|msg| {
-            let now = agent_stopped_at;
+            })
+            .or_else(|| {
+                (!clean_finish && allow_stderr)
+                    .then(|| {
+                        relay_log::usage_limit_line(&last_lines(&outcome.stderr))
+                            .map(|m| (m, agent_stopped_at))
+                    })
+                    .flatten()
+            })
+            .or_else(|| (!clean_finish).then_some(plain_limit.clone()).flatten());
+        let resets_at = out_of_usage.as_ref().and_then(|(msg, seen_at)| {
             state
                 .usage_limit_resets_at()
-                .or_else(|| parse_reset_time(msg, now))
+                .or_else(|| parse_reset_time(msg, *seen_at))
                 .or_else(|| {
-                    state
-                        .error_result_text()
-                        .and_then(|t| parse_reset_time(&last_lines(t), now))
+                    state.error_result_text().and_then(|t| {
+                        parse_reset_time(
+                            &last_lines(t),
+                            error_result_at.unwrap_or(agent_stopped_at),
+                        )
+                    })
                 })
                 .or_else(|| {
                     (!clean_finish)
-                        .then(|| state.last_retry().and_then(|t| parse_reset_time(t, now)))
+                        .then(|| {
+                            state.last_retry().and_then(|t| {
+                                parse_reset_time(t, retry_at.unwrap_or(agent_stopped_at))
+                            })
+                        })
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!clean_finish && allow_stderr)
+                        .then(|| parse_reset_time(&last_lines(&outcome.stderr), agent_stopped_at))
                         .flatten()
                 })
                 .or_else(|| {
                     (!clean_finish)
                         .then(|| {
-                            parse_reset_time(&last_lines(&outcome.stderr), now)
-                                .or_else(|| parse_reset_time(&last_lines(&plain), now))
+                            plain_limit
+                                .as_ref()
+                                .and_then(|(_, at)| parse_reset_time(&last_lines(&plain), *at))
                         })
                         .flatten()
                 })
         });
+        let out_of_usage = out_of_usage.map(|(m, _)| m);
         // For a failed stage without a trustworthy limit signal, keep checking earlier words
         // (when nothing changed) or stderr so a retry is still suppressed.
         let spoken = spoken.into_string();
         let limit = if out_of_usage.is_some() {
             out_of_usage.clone()
         } else if !stage_accepted && (outcome.exit != Some(0) || ended_early || result_error) {
+            let stderr = if allow_stderr {
+                outcome.stderr.as_str()
+            } else {
+                ""
+            };
             if files == 0 {
-                let text = words_for_limit(&spoken, &outcome.stderr);
+                let text = words_for_limit(&spoken, stderr);
                 relay_log::usage_limit_line(&text)
             } else {
-                relay_log::usage_limit_line(&outcome.stderr)
+                relay_log::usage_limit_line(stderr)
             }
         } else {
             None
@@ -5046,6 +5112,10 @@ exit 0\n",
             parse_reset_time_with("resets in 45 minutes", 1000, resolve),
             Some(1000 + 45 * 60)
         );
+        assert_eq!(
+            parse_reset_time_with("Your quota will reset after 2h10m5s", 1000, resolve),
+            Some(1000 + 2 * 3600 + 10 * 60 + 5)
+        );
         assert_eq!(parse_reset_time_with("resets 12am", 1000, resolve), Some(0));
         assert_eq!(
             parse_reset_time_with("resets 12pm", 1000, resolve),
@@ -6077,7 +6147,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             "if grep -q slow state.txt; then echo $$ > '{}'; sleep 30; fi; grep -q fixed state.txt",
             pidfile.display()
         );
-        o.accept_timeout = Duration::from_secs(1);
+        o.accept_timeout = Duration::from_secs(3);
         o.accept_host = Some(format!("fakehost:{}", remote.display()));
         let mut out = Vec::new();
         let code = run_inner(
@@ -6549,6 +6619,138 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         )
         .unwrap();
         assert!(accept_log.contains("partial-remote"), "{accept_log}");
+        assert!(!accept_log.contains("__PIPISHRIMP_"), "{accept_log}");
+    }
+
+    #[test]
+    fn plain_and_stderr_limits_do_not_count_after_main_progress_on_timeout() {
+        let bin = tempfile::tempdir().unwrap();
+        let cont =
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"continuing"}]}}"#;
+        // Plain limit followed by main-agent progress, then timeout: not out of usage.
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "echo \"You've hit your 5-hour limit\"\n{}\nsleep 10",
+                echo_json(cont)
+            ),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["claude"], Duration::from_secs(1)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(!text.contains("out of usage"), "{text}");
+
+        // Stderr limit with main-agent progress, then timeout: not out of usage.
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "echo \"You've hit your 5-hour limit\" >&2\n{}\nsleep 10",
+                echo_json(cont)
+            ),
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["claude"], Duration::from_secs(1)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(!text.contains("out of usage"), "{text}");
+
+        // Stderr limit with no main-agent progress at all, then timeout: counts as out of usage.
+        script(
+            bin.path(),
+            "claude",
+            "echo \"You've hit your 5-hour limit\" >&2\nsleep 10",
+        );
+        let r = repo();
+        let mut out = Vec::new();
+        let code = run(
+            &mut out,
+            bin.path().as_os_str(),
+            &opts(r.path(), &["claude"], Duration::from_secs(1)),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("out of usage"), "{text}");
+    }
+
+    #[test]
+    fn reset_time_uses_stream_arrival_time_not_stop_time() {
+        use std::sync::atomic::AtomicI64;
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let target = next_local_time_unix(default_now_secs(), 21, 0).unwrap();
+        let t_before = target - 5 * 60;
+        let bump_done = rec.path().join("bump_done");
+        let retry = r#"{"type":"retry","message":"Individual quota reached. Resets 21:00"}"#;
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "{}\nwhile [ ! -f '{}' ]; do sleep 0.02; done\nexit 1",
+                echo_json(retry),
+                bump_done.display()
+            ),
+        );
+        let clock_now = AtomicI64::new(t_before);
+        let get_now = || clock_now.load(Ordering::SeqCst);
+        let clock = WaitClock {
+            now_secs: &get_now,
+            margin: Duration::ZERO,
+            poll_step: Duration::from_millis(20),
+            remote_retry_pause: Duration::from_millis(50),
+        };
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(10));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    let seen = crate::relay_log::runs(logs.path())
+                        .first()
+                        .is_some_and(|run| {
+                            run["id"].as_str().is_some_and(|id| {
+                                std::fs::read_to_string(
+                                    logs.path().join(id).join("stage1.events.jsonl"),
+                                )
+                                .is_ok_and(|t| t.contains("Resets 21:00"))
+                            })
+                        });
+                    if seen {
+                        clock_now.store(t_before + 25 * 60, Ordering::SeqCst);
+                        let _ = std::fs::write(&bump_done, "ok");
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = std::fs::write(&bump_done, "timeout");
+            });
+            run_inner(
+                &mut out,
+                bin.path().as_os_str(),
+                &o,
+                &StopFlag::new(),
+                &clock,
+            )
+        });
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run_rec["stages"][0]["resets_at"].as_i64(), Some(target));
     }
 
     #[test]

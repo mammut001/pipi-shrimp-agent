@@ -478,10 +478,11 @@ The logs contain your task text and whatever the agents printed, so they stay on
   first agent starts, relay probes the host and runs the `--accept` preflight there instead of locally. The script
   and paths travel over stdin (never pasted unquoted), and closing stdin on `--accept-timeout`, Ctrl-C, or SIGTERM
   tells the remote watchdog to kill the command's process group. Waiting for the lock (up to 10 minutes) and checkout
-  does not count against `--accept-timeout`; timing out before the command starts is reported as unavailable. A
-  remote infrastructure failure (ssh exit 255, refused push, missing `PATH`, busy lock) is retried once after a
-  short pause, then ends the run with that reason and exit code 1 without handing it to an agent or using up the
-  chain; the branch and worktree are kept. A private marker separates an acceptance command exiting 255 from an ssh
+  does not count against `--accept-timeout`; a busy lock or timing out before the command starts is not retried and
+  ends the run with that reason and exit code 1. Another remote infrastructure failure (ssh exit 255, refused push,
+  missing `PATH`) is retried once after a short pause, then ends the run with that reason and exit code 1 without
+  handing it to an agent or using up the chain; the branch and worktree are kept. A private marker separates an
+  acceptance command exiting 255 from an ssh
   255. `run.json` (`accept_host`) and `relay-log` (`check on ...`) record where the check ran. After the run,
   `refs/heads/relay-check/<run id>` is deleted (best effort); the reusable worktree stays so build caches remain
   warm. To remove it: `ssh <HOST> 'git -C <PATH> worktree remove --force <PATH>-relay-check'`.

@@ -83,9 +83,10 @@ or `Accepted, but check these first:` when the pass needs a look (below).
   `--accept`. Before the first agent starts, relay probes the host and runs the `--accept` preflight there. Each
   check holds a lock (`flock`, or a `mkdir` lock directory with owner pid when `flock` is absent), sends the script
   over stdin, and kills the remote process group when stdin closes on timeout or Ctrl-C/SIGTERM. Waiting for the lock
-  (up to 10 minutes) and checkout does not count against `--accept-timeout`; timing out before the command starts is
-  reported as unavailable. An unavailable check (ssh 255, failed push, missing `PATH`, busy lock) is retried once
-  after a short pause, then ends the run with exit code 1 without blaming an agent or using up the chain. A private
+  (up to 10 minutes) and checkout does not count against `--accept-timeout`; a busy lock or timing out before the
+  command starts is not retried and ends the run with that reason and exit code 1. Another unavailable check (ssh 255,
+  failed push, missing `PATH`) is retried once after a short pause, then ends the run with exit code 1 without
+  blaming an agent or using up the chain. A private
   exit-code marker separates a command exiting 255 from an ssh failure. After the run,
   `refs/heads/relay-check/<run id>` is deleted (best effort); the worktree stays on the host. Remove it with:
   `ssh <HOST> 'git -C <PATH> worktree remove --force <PATH>-relay-check'`.

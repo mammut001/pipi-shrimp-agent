@@ -110,6 +110,10 @@ pub struct StreamState {
     retries: String,
     /// Last retry/error message from the agent's own stream, kept apart from assistant text.
     last_retry: Option<String>,
+    /// Bumped whenever `last_retry` is replaced (not when cleared or kept over a generic error).
+    retry_seq: u64,
+    /// Bumped on main-agent progress or allowed rate-limit recovery.
+    progress_seq: u64,
     usage_limit: Option<String>,
     /// Unix seconds when the stream reported the rejected limit resets.
     usage_limit_resets_at: Option<i64>,
@@ -209,6 +213,16 @@ impl StreamState {
         self.last_retry.as_deref()
     }
 
+    /// Bumped whenever `last_retry` is replaced.
+    pub fn retry_seq(&self) -> u64 {
+        self.retry_seq
+    }
+
+    /// Bumped whenever the main agent makes progress or a rate-limit event allows continuing.
+    pub fn main_progress(&self) -> u64 {
+        self.progress_seq
+    }
+
     /// Set when the stream itself said the usage limit was hit, not merely quoted such words.
     pub fn usage_limit(&self) -> Option<&str> {
         self.usage_limit.as_deref()
@@ -272,7 +286,16 @@ impl StreamState {
             AgentEvent::Retry(message) => {
                 self.push_retry_text(&message);
                 if self.result.is_none() && !message.is_empty() {
-                    self.last_retry = Some(cut_start(&message, DETAIL_CAP));
+                    let next = cut_start(&message, DETAIL_CAP);
+                    let keep_existing = self
+                        .last_retry
+                        .as_deref()
+                        .is_some_and(|prev| usage_limit_line(prev).is_some())
+                        && usage_limit_line(&next).is_none();
+                    if !keep_existing {
+                        self.last_retry = Some(next);
+                        self.retry_seq = self.retry_seq.wrapping_add(1);
+                    }
                 }
             }
             AgentEvent::UsageLimit(message) => {
@@ -287,6 +310,7 @@ impl StreamState {
         self.last_retry = None;
         self.usage_limit = None;
         self.usage_limit_resets_at = None;
+        self.progress_seq = self.progress_seq.wrapping_add(1);
     }
 
     fn record_seen(&mut self, id: String) -> bool {
@@ -1076,6 +1100,215 @@ fn trim_tail(text: &mut String, max_chars: usize) {
     if byte > 0 {
         text.drain(..byte);
     }
+}
+
+/// Phrases agents print when their plan or quota is used up.
+const LIMIT_PHRASES: [&str; 11] = [
+    "usage limit",
+    "rate limit",
+    "limit reached",
+    "too many requests",
+    "out of credits",
+    "out of usage",
+    "out of extra usage",
+    "credit balance is too low",
+    "resets at",
+    "resets in",
+    "upgrade your plan",
+];
+
+/// Words too ordinary on their own: the first counts only with one of the others on the line.
+const LIMIT_PAIRS: [(&str, &[&str]); 3] = [
+    ("quota", &["exceed", "reached", "exhausted"]),
+    ("insufficient", &["credit", "quota", "balance", "funds"]),
+    ("reached your", &["limit", "quota", "usage"]),
+];
+
+/// The first line of `text` that reads like a usage-limit message, cut to 160 characters.
+pub fn usage_limit_line(text: &str) -> Option<String> {
+    text.lines()
+        .find(|l| {
+            let low = l.to_lowercase();
+            if low.contains("not your usage limit") {
+                return false;
+            }
+            LIMIT_PHRASES.iter().any(|p| low.contains(p))
+                || LIMIT_PAIRS
+                    .iter()
+                    .any(|(a, with)| low.contains(a) && with.iter().any(|b| low.contains(b)))
+                || says_hit_limit(&low)
+                || says_exhausted(&low)
+                || says_429(&low)
+        })
+        .map(|l| l.trim().chars().take(160).collect())
+}
+
+/// Match phrases such as "You've hit your 5-hour limit · resets 9pm", "hit your org's monthly
+/// spend limit", "hit the credit limit", or "hit your spending cap.", while ignoring ordinary
+/// phrases like "hit your limit switch" or "hit the size limit of the buffer".
+fn says_hit_limit(low: &str) -> bool {
+    for prefix in ["hit your ", "hit the "] {
+        let is_the = prefix == "hit the ";
+        let mut from = 0;
+        while let Some(rel) = low[from..].find(prefix) {
+            let start = from + rel;
+            from = start + prefix.len();
+            if low[..start].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let mut rest = &low[from..];
+            let mut tokens = 0;
+            while tokens < 4 {
+                let rest_trimmed = rest.trim_start();
+                let tok_end = rest_trimmed
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '\'' && c != '’')
+                    .unwrap_or(rest_trimmed.len());
+                let tok = &rest_trimmed[..tok_end];
+                if tok.is_empty() {
+                    break;
+                }
+                let tail = &rest_trimmed[tok_end..];
+                if matches!(tok, "limit" | "quota" | "cap")
+                    && (tok == "quota"
+                        || tokens > 0
+                        || (!is_the && tok == "limit" && ok_after_bare_limit(tail)))
+                {
+                    return true;
+                }
+                let tok_base = tok
+                    .strip_suffix("'s")
+                    .or_else(|| tok.strip_suffix("’s"))
+                    .unwrap_or(tok);
+                if !is_limit_qualifier(tok_base) {
+                    break;
+                }
+                tokens += 1;
+                rest = tail;
+            }
+        }
+    }
+    false
+}
+
+fn ok_after_bare_limit(tail: &str) -> bool {
+    let tail_trimmed = tail.trim_start();
+    let next_word = tail_trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    tail_trimmed.is_empty()
+        || tail_trimmed.starts_with(|c: char| !c.is_ascii_alphanumeric())
+        || matches!(
+            next_word,
+            "for"
+                | "on"
+                | "in"
+                | "until"
+                | "reset"
+                | "resets"
+                | "please"
+                | "try"
+                | "today"
+                | "now"
+                | "again"
+        )
+}
+
+fn is_limit_qualifier(tok: &str) -> bool {
+    if matches!(
+        tok,
+        "usage"
+            | "rate"
+            | "plan"
+            | "session"
+            | "daily"
+            | "weekly"
+            | "monthly"
+            | "hourly"
+            | "hour"
+            | "hours"
+            | "day"
+            | "days"
+            | "minute"
+            | "minutes"
+            | "spend"
+            | "spending"
+            | "token"
+            | "tokens"
+            | "request"
+            | "requests"
+            | "api"
+            | "credit"
+            | "credits"
+            | "message"
+            | "messages"
+            | "prompt"
+            | "prompts"
+            | "free"
+            | "opus"
+            | "sonnet"
+            | "org"
+            | "organization"
+            | "team"
+            | "workspace"
+            | "account"
+            | "channel"
+            | "extra"
+    ) {
+        return true;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    for suffix in [
+        "-hour", "-hours", "-hr", "-day", "-days", "-minute", "-min", "-week",
+    ] {
+        if let Some(num) = tok.strip_suffix(suffix) {
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn says_exhausted(low: &str) -> bool {
+    const WHAT: [&str; 7] = [
+        "usage", "quota", "balance", "credit", "credits", "resource", "limit",
+    ];
+    let mut words = low.split(|c: char| !c.is_ascii_alphanumeric());
+    low.contains("resourceexhausted")
+        || (words.any(|w| w == "exhausted")
+            && low
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|w| WHAT.contains(&w)))
+}
+
+/// 429 as an HTTP status, not a line number.
+fn says_429(low: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric();
+    low.match_indices("429").any(|(at, _)| {
+        let (before, after) = (&low[..at], &low[at + 3..]);
+        // `app.rs:429` is a place in a file; `"code":429` is JSON.
+        if before.ends_with(is_word)
+            || after.starts_with(is_word)
+            || (before.ends_with(':') && !before.ends_with("\":"))
+        {
+            return false;
+        }
+        let mut earlier = before.rsplit(|c| !is_word(c)).filter(|w| !w.is_empty());
+        let previous = earlier.next().unwrap_or("");
+        // `HTTP/1.1 429`
+        let http_version = previous.bytes().all(|b| b.is_ascii_digit())
+            && earlier.find(|w| !w.bytes().all(|b| b.is_ascii_digit())) == Some("http");
+        let next = after.split(|c| !is_word(c)).find(|w| !w.is_empty());
+        http_version
+            || matches!(
+                previous,
+                "http" | "status" | "statuscode" | "error" | "code"
+            )
+            || matches!(next, Some("error" | "status"))
+    })
 }
 
 /// A clock time up to this far in the past still counts as reached.
@@ -2425,6 +2658,8 @@ mod tests {
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"rate limit mentioned"}]}}"#,
         );
         assert_eq!(state.last_retry(), None);
+        assert_eq!(state.retry_seq(), 0);
+        let progress_before = state.main_progress();
         state.push_line(
             r#"{"event":"step_update","step_update":{"step_index":1,"state":"ERROR","step_type":"error","message":"Individual quota reached. Resets in 2h10m"}}"#,
         );
@@ -2432,11 +2667,32 @@ mod tests {
             state.last_retry(),
             Some("Individual quota reached. Resets in 2h10m")
         );
+        let seq_at_limit = state.retry_seq();
+        assert_eq!(seq_at_limit, 1);
+        // A generic error must not replace a message that named a limit (or bump its seq).
+        state.push_line(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"error","message":"Agent execution terminated due to error."}}"#,
+        );
+        assert_eq!(
+            state.last_retry(),
+            Some("Individual quota reached. Resets in 2h10m")
+        );
+        assert_eq!(state.retry_seq(), seq_at_limit);
+        // A non-limit note ("not your usage limit") must not replace it either.
+        state.push_line(
+            r#"{"type":"retry","message":"Server is temporarily limiting requests (not your usage limit)"}"#,
+        );
+        assert_eq!(
+            state.last_retry(),
+            Some("Individual quota reached. Resets in 2h10m")
+        );
+        assert_eq!(state.retry_seq(), seq_at_limit);
         // A later message of the main agent means it went on past that error.
         state.push_line(
             r#"{"type":"assistant","message":{"content":[{"type":"text","text":"still going"}]}}"#,
         );
         assert_eq!(state.last_retry(), None);
+        assert!(state.main_progress() > progress_before);
         // A rejected rate_limit_event sets `usage_limit`, not `last_retry`.
         let mut rl_state = StreamState::default();
         rl_state.push_line(

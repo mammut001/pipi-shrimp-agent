@@ -614,34 +614,50 @@ $script"
 exec 3<&0
 rm -f "$gatefile" "$catpidfile"
 
+# Probe launchers from the run directory before START so a shadowed module (e.g. signal.py) or
+# broken interpreter falls through without eating acceptance time.
+launcher=sh
+if command -v python3 >/dev/null 2>&1 && python3 -I -c 'import os,signal,sys' </dev/null >/dev/null 2>&1 3<&- 9>&-; then
+  launcher=python3
+elif command -v perl >/dev/null 2>&1 && perl -MPOSIX -e '1' </dev/null >/dev/null 2>&1 3<&- 9>&-; then
+  launcher=perl
+elif command -v setsid >/dev/null 2>&1 && setsid sh -c ':' </dev/null >/dev/null 2>&1 3<&- 9>&-; then
+  launcher=setsid
+fi
+
 # Tell the client the acceptance command is about to start so its timeout begins here.
 printf '\n%s\n' "$start_mark"
 
 # Prefer python3/perl because backgrounded POSIX commands ignore SIGINT/SIGQUIT (and python3 ignores SIGPIPE).
 has_pgrp=1
-if command -v python3 >/dev/null 2>&1; then
-  python3 -c 'import os,signal,sys
+case "$launcher" in
+  python3)
+    python3 -I -c 'import os,signal,sys
 for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE):
     signal.signal(s, signal.SIG_DFL)
 try: os.setsid()
 except OSError: pass
 os.execvp(sys.argv[1], sys.argv[1:])' sh -c "$child_script" </dev/null 3<&- 9>&- &
-  cpid=$!
-elif command -v perl >/dev/null 2>&1; then
-  perl -MPOSIX -e 'for (qw(INT QUIT PIPE)) { $SIG{$_} = "DEFAULT"; } eval { POSIX::setsid() }; exec @ARGV or die $!' sh -c "$child_script" </dev/null 3<&- 9>&- &
-  cpid=$!
-elif command -v setsid >/dev/null 2>&1; then
-  setsid sh -c "$child_script" </dev/null 3<&- 9>&- &
-  cpid=$!
-else
-  set -m 2>/dev/null || true
-  case "$-" in
-    *m*) has_pgrp=1 ;;
-    *) has_pgrp=0 ;;
-  esac
-  sh -c "$child_script" </dev/null 3<&- 9>&- &
-  cpid=$!
-fi
+    cpid=$!
+    ;;
+  perl)
+    perl -MPOSIX -e 'for (qw(INT QUIT PIPE)) { $SIG{$_} = "DEFAULT"; } eval { POSIX::setsid() }; exec @ARGV or die $!' sh -c "$child_script" </dev/null 3<&- 9>&- &
+    cpid=$!
+    ;;
+  setsid)
+    setsid sh -c "$child_script" </dev/null 3<&- 9>&- &
+    cpid=$!
+    ;;
+  *)
+    set -m 2>/dev/null || true
+    case "$-" in
+      *m*) has_pgrp=1 ;;
+      *) has_pgrp=0 ;;
+    esac
+    sh -c "$child_script" </dev/null 3<&- 9>&- &
+    cpid=$!
+    ;;
+esac
 
 (
   cat <&3 >/dev/null 2>&1 &
@@ -683,11 +699,9 @@ exit 0
 pub fn probe_with_retry(
     host: &AcceptHost,
     path_var: &OsStr,
-    limit: Duration,
     retry_pause: Duration,
     cancel: Option<&AtomicBool>,
 ) -> RemoteCheck {
-    let probe_limit = limit.clamp(Duration::from_secs(1), PROBE_TIMEOUT);
     with_retry(retry_pause, cancel, || {
         run_remote_mode_with_limits(
             host,
@@ -696,9 +710,9 @@ pub fn probe_with_retry(
             "",
             "",
             "",
-            probe_limit,
-            probe_limit,
-            probe_limit.as_secs().max(1),
+            PROBE_TIMEOUT,
+            PROBE_TIMEOUT,
+            PROBE_TIMEOUT.as_secs().max(1),
             cancel,
             &mut || {},
         )
@@ -972,7 +986,7 @@ fn parse_remote_output(mode: &str, nonce: &str, o: SshOutcome) -> RemoteCheck {
         if mode == "run" && o.started {
             return RemoteCheck::Ran(Outcome {
                 exit: None,
-                stdout: strip_internal_markers(&o.stdout, nonce),
+                stdout: strip_internal_markers(cut_at_private_end(&o.stdout, nonce), nonce),
                 stderr: o.stderr,
                 timed_out: false,
                 cancelled: true,
@@ -992,31 +1006,26 @@ fn parse_remote_output(mode: &str, nonce: &str, o: SshOutcome) -> RemoteCheck {
         });
     }
     if mode == "run" {
-        let rc_prefix = format!("\n__PIPISHRIMP_RC_{nonce}__:");
-        let rc_start = format!("__PIPISHRIMP_RC_{nonce}__:");
-        if let Some((at, val)) = find_marker_pos_and_value(&o.stdout, &rc_prefix, &rc_start) {
-            let code_str = val.lines().next().unwrap_or("").trim();
-            if let Ok(code) = code_str.parse::<i32>() {
-                let stdout = strip_internal_markers(&o.stdout[..at], nonce);
-                if o.timed_out && !o.rc_done {
-                    return RemoteCheck::Ran(Outcome {
-                        exit: None,
-                        stdout,
-                        stderr: o.stderr,
-                        timed_out: true,
-                        cancelled: false,
-                        stalled: false,
-                    });
-                }
+        if let Some((at, code)) = find_rc_marker(&o.stdout, nonce) {
+            let stdout = strip_internal_markers(&o.stdout[..at], nonce);
+            if o.timed_out && !o.rc_done {
                 return RemoteCheck::Ran(Outcome {
-                    exit: Some(code),
+                    exit: None,
                     stdout,
                     stderr: o.stderr,
-                    timed_out: false,
+                    timed_out: true,
                     cancelled: false,
                     stalled: false,
                 });
             }
+            return RemoteCheck::Ran(Outcome {
+                exit: Some(code),
+                stdout,
+                stderr: o.stderr,
+                timed_out: false,
+                cancelled: false,
+                stalled: false,
+            });
         }
         if o.setup_timed_out {
             return RemoteCheck::Unavailable(format!(
@@ -1080,6 +1089,59 @@ fn strip_marker_line(mut s: String, name: &str, nonce: &str) -> String {
 fn strip_internal_markers(s: &str, nonce: &str) -> String {
     let s = strip_marker_line(s.to_string(), "WAITLOCK", nonce);
     strip_marker_line(s, "START", nonce)
+}
+
+fn cut_at_private_end<'a>(text: &'a str, nonce: &str) -> &'a str {
+    let mut end = text.len();
+    for prefix in [
+        format!("__PIPISHRIMP_RC_{nonce}__:"),
+        format!("__PIPISHRIMP_INFRA_{nonce}__:"),
+    ] {
+        if let Some(pos) = text.find(&prefix) {
+            let at = if pos > 0 && text.as_bytes()[pos - 1] == b'\n' {
+                pos - 1
+            } else {
+                pos
+            };
+            end = end.min(at);
+        }
+    }
+    &text[..end]
+}
+
+fn find_rc_marker(text: &str, nonce: &str) -> Option<(usize, i32)> {
+    let prefix = format!("__PIPISHRIMP_RC_{nonce}__:");
+    for (pos, _) in text.rmatch_indices(&prefix) {
+        let after = &text[pos + prefix.len()..];
+        let Some(nl) = after.find('\n') else {
+            continue;
+        };
+        let code_raw = &after[..nl];
+        if !is_rc_digits(code_raw.as_bytes()) {
+            continue;
+        }
+        let code_str = code_raw.strip_suffix('\r').unwrap_or(code_raw);
+        if let Ok(code) = code_str.parse::<i32>() {
+            let at = if pos > 0 && text.as_bytes()[pos - 1] == b'\n' {
+                pos - 1
+            } else {
+                pos
+            };
+            return Some((at, code));
+        }
+    }
+    None
+}
+
+fn is_rc_digits(raw: &[u8]) -> bool {
+    let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+    !trimmed.is_empty()
+        && trimmed != b"-"
+        && trimmed
+            .strip_prefix(b"-")
+            .unwrap_or(trimmed)
+            .iter()
+            .all(|b| b.is_ascii_digit())
 }
 
 fn find_marker_value<'a>(text: &'a str, prefixed: &str, at_start: &str) -> Option<&'a str> {
@@ -1431,7 +1493,7 @@ impl MarkerWatch {
                 self.flags.start_seen.store(true, Ordering::Release);
             }
             if !self.flags.rc_seen.load(Ordering::Relaxed)
-                && has_rc_line(&self.tail, &self.rc_prefix, self.at_stream_start)
+                && has_rc_line(&self.tail, &self.rc_prefix)
             {
                 self.flags.rc_seen.store(true, Ordering::Release);
             }
@@ -1463,25 +1525,14 @@ fn has_marker_line(buf: &[u8], token: &[u8], at_stream_start: bool) -> bool {
     false
 }
 
-fn has_rc_line(buf: &[u8], prefix: &[u8], at_stream_start: bool) -> bool {
+fn has_rc_line(buf: &[u8], prefix: &[u8]) -> bool {
     let mut from = 0;
     while let Some(rel) = find_bytes(&buf[from..], prefix) {
         let pos = from + rel;
-        if (pos == 0 && at_stream_start) || (pos > 0 && buf[pos - 1] == b'\n') {
-            let after = &buf[pos + prefix.len()..];
-            if let Some(nl) = after.iter().position(|&b| b == b'\n') {
-                let code = &after[..nl];
-                let trimmed = code.strip_suffix(b"\r").unwrap_or(code);
-                if !trimmed.is_empty()
-                    && trimmed != b"-"
-                    && trimmed
-                        .strip_prefix(b"-")
-                        .unwrap_or(trimmed)
-                        .iter()
-                        .all(|b| b.is_ascii_digit())
-                {
-                    return true;
-                }
+        let after = &buf[pos + prefix.len()..];
+        if let Some(nl) = after.iter().position(|&b| b == b'\n') {
+            if is_rc_digits(&after[..nl]) {
+                return true;
             }
         }
         from = pos + 1;
@@ -2106,6 +2157,111 @@ mod tests {
         match parse_remote_output("run", nonce, out) {
             RemoteCheck::Unavailable(msg) => assert!(msg.contains("setup limit"), "{msg}"),
             other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rc_marker_matches_at_any_position_and_cancel_strips_private_markers() {
+        let flags = Arc::new(MarkerFlags::new());
+        let mut watch = MarkerWatch::new("xyz", Arc::clone(&flags));
+        watch.feed(b"out\nbg-noise__PIPISHRIMP_RC_xyz__:7\n");
+        assert!(flags.rc_seen.load(Ordering::Acquire));
+
+        let glued = SshOutcome {
+            exit: Some(0),
+            stdout: "\n__PIPISHRIMP_START_xyz__\nhello\nbg__PIPISHRIMP_RC_xyz__:7\n".into(),
+            stderr: String::new(),
+            started: true,
+            rc_done: true,
+            setup_timed_out: false,
+            setup_limit_secs: 780,
+            timed_out: false,
+            cancelled: false,
+        };
+        match parse_remote_output("run", "xyz", glued) {
+            RemoteCheck::Ran(o) => {
+                assert_eq!(o.exit, Some(7));
+                assert_eq!(o.stdout, "hello\nbg");
+            }
+            other => panic!("expected Ran(7), got {other:?}"),
+        }
+
+        for tail_marker in [
+            "\n__PIPISHRIMP_RC_xyz__:0\n",
+            "bg__PIPISHRIMP_RC_xyz__:0\n",
+            "\n__PIPISHRIMP_INFRA_xyz__:remote check was interrupted\n",
+            "\n__PIPISHRIMP_RC_xyz__:0",
+        ] {
+            let cancelled = SshOutcome {
+                exit: None,
+                stdout: format!("\n__PIPISHRIMP_START_xyz__\nhalfway{tail_marker}"),
+                stderr: String::new(),
+                started: true,
+                rc_done: false,
+                setup_timed_out: false,
+                setup_limit_secs: 780,
+                timed_out: false,
+                cancelled: true,
+            };
+            match parse_remote_output("run", "xyz", cancelled) {
+                RemoteCheck::Ran(o) => {
+                    assert!(o.cancelled);
+                    assert!(!o.stdout.contains("__PIPISHRIMP_"), "{}", o.stdout);
+                    assert!(o.stdout.starts_with("halfway"), "{}", o.stdout);
+                }
+                other => panic!("expected Ran(cancelled), got {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_bootstrap_ignores_shadowing_python_modules_in_run_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("signal.py"),
+            "raise RuntimeError('shadow signal')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("types.py"),
+            "raise RuntimeError('shadow types')\n",
+        )
+        .unwrap();
+        pipishrimp_core::external::git(&repo, &["init", "-q"]);
+        pipishrimp_core::external::git(&repo, &["add", "-A"]);
+        pipishrimp_core::external::git(&repo, &["commit", "-q", "-m", "init"]);
+        let sha = pipishrimp_core::external::git(&repo, &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        pipishrimp_core::external::git(&repo, &["update-ref", "refs/heads/relay-check/py1", &sha]);
+
+        let nonce = "shadowpy1";
+        let payload = format!(
+            "{}\nrelay-check/py1\n\necho ran-clean\n__PIPISHRIMP_END_{nonce}__\n",
+            repo.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", REMOTE_BOOTSTRAP, "_", "run", nonce, "2"]);
+        let out = run_ssh_with_stdin(
+            cmd,
+            payload.as_bytes(),
+            nonce,
+            true,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+        match parse_remote_output("run", nonce, out) {
+            RemoteCheck::Ran(o) => {
+                assert_eq!(o.exit, Some(0), "{}", o.output());
+                assert_eq!(o.stdout, "ran-clean\n");
+            }
+            other => panic!("expected Ran(0), got {other:?}"),
         }
     }
 }
