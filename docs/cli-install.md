@@ -384,7 +384,9 @@ Grok, opencode, Cursor Agent, Qwen Code, GitHub Copilot CLI) and, for each, how 
 prompt non-interactively, whether it can run as an ACP server and how it lists its models. The commands come
 from each tool's own `--help`. By default nothing is run, only PATH is searched. `--probe` also runs
 `<tool> --version` (without the credentials of the session you are in; some tools update themselves when
-started), and `--json` prints the list for scripts. This does not start any of them.
+started), and `--json` prints the list for scripts. This does not start any of them. Each entry also says
+whether `pipishrimp relay --chain` can start it (`"relay"` in `--json`). Being listed does not mean the tool
+is signed in; relay uses each tool's own login.
 
 ### Handing a task to those tools: `pipishrimp relay`
 
