@@ -1439,12 +1439,34 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         .unwrap_or_default()
 }
 
-/// Like [`git`], but a failure is an error carrying what git said, on one line.
-fn git_or_why(dir: &Path, args: &[&str]) -> Result<(), String> {
-    match run_limited(git_command(dir, args), Duration::from_secs(60), None) {
+/// How long `git add` and `git commit` of a checkpoint may take each.
+const COMMIT_LIMIT: Duration = Duration::from_secs(300);
+
+/// Like [`git`], but a failure is an error carrying what git said, on one line. `sub` names the
+/// subcommand when it did not finish within `limit`; its index lock is then removed.
+fn git_or_why(dir: &Path, sub: &str, args: &[&str], limit: Duration) -> Result<(), String> {
+    match run_limited(git_command(dir, args), limit, None) {
+        Ok(o) if o.timed_out => {
+            remove_index_lock(dir);
+            Err(format!(
+                "git {sub} did not finish within {} s",
+                limit.as_secs()
+            ))
+        }
         Ok(o) if o.exit == Some(0) => Ok(()),
         Ok(o) => Err(tail(o.output().trim(), 300).replace('\n', "; ")),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Remove the index lock a killed git left in the linked worktree `dir`. Never the lock of a main
+/// checkout (there `.git` is a directory).
+fn remove_index_lock(dir: &Path) {
+    if !dir.join(".git").is_file() {
+        return;
+    }
+    if let Some(path) = git_checked(dir, &["rev-parse", "--git-path", "index.lock"]) {
+        let _ = std::fs::remove_file(dir.join(path.trim()));
     }
 }
 
@@ -1481,6 +1503,8 @@ pub struct Worktree {
     /// Our own bookkeeping commits (see [`Worktree::checkpoint`]), by sha: the user's git
     /// config may give them any author, so they are known by what we made, not by who.
     pub checkpoints: std::sync::Mutex<Vec<String>>,
+    /// The last [`Worktree::settle`] removed files that only a left-aside branch ignored.
+    pub cleaned_ignored: AtomicBool,
 }
 
 /// Where the agent's work ended up, as checked after it stopped.
@@ -1497,8 +1521,8 @@ pub enum Settled {
     /// Our commit of what it left failed: its edits are uncommitted. Holds what git said,
     /// which may be nothing (see [`commit_failure`]).
     CommitFailed(String),
-    /// It committed on this branch of its own, which does not build on the work our branch already
-    /// holds: ours is left as it was.
+    /// It committed on this branch of its own (or, detached, on what is kept as this ref), which
+    /// does not build on the work our branch already holds: ours is left as it was.
     LeftAside(String),
 }
 
@@ -1506,6 +1530,8 @@ pub enum Settled {
 pub fn commit_failure(why: &str) -> String {
     if why.is_empty() {
         "a hook or setting refused the commit".to_string()
+    } else if why.starts_with("git ") && why.contains(" did not finish within ") {
+        why.to_string()
     } else {
         format!("git said: {why}")
     }
@@ -1613,7 +1639,18 @@ impl Worktree {
                 ],
             );
             let _ = std::fs::remove_dir_all(&path);
-            git(&repo, &["worktree", "prune"]);
+            // Only this registration: a prune would also drop the user's own worktrees whose
+            // disk is not mounted.
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    "--force",
+                    &path.to_string_lossy(),
+                ],
+            );
             git(&repo, &["branch", "-D", &branch]);
             let why = if cancelled {
                 "cancelled".to_string()
@@ -1641,6 +1678,7 @@ impl Worktree {
             created: stamp,
             kept: std::sync::Mutex::new(Vec::new()),
             checkpoints: std::sync::Mutex::new(Vec::new()),
+            cleaned_ignored: AtomicBool::new(false),
         })
     }
 
@@ -1662,9 +1700,10 @@ impl Worktree {
     /// `--no-verify` alone still runs `prepare-commit-msg`, hence the hooks path with no hooks.
     pub fn checkpoint(&self, label: &str) -> Result<(), String> {
         let before = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
-        git_or_why(&self.path, &["add", "-A"])?;
+        git_or_why(&self.path, "add", &["add", "-A"], COMMIT_LIMIT)?;
         let committed = git_or_why(
             &self.path,
+            "commit",
             &[
                 "-c",
                 "commit.gpgsign=false",
@@ -1677,6 +1716,7 @@ impl Worktree {
                 "-m",
                 label,
             ],
+            COMMIT_LIMIT,
         );
         let after = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
         if !after.is_empty() && after != before {
@@ -1690,7 +1730,12 @@ impl Worktree {
     fn uncommitted(&self) -> String {
         git(
             &self.path,
-            &["status", "--porcelain", "--ignore-submodules=dirty"],
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=dirty",
+            ],
         )
         .trim()
         .to_string()
@@ -1724,6 +1769,48 @@ impl Worktree {
         git(&self.path, &["clean", "-fdq"]);
     }
 
+    /// Like [`Worktree::restore`], nested git repositories included: for a tree where everything
+    /// untracked is known to be what a command made.
+    pub fn restore_all(&self) {
+        self.restore();
+        git(&self.path, &["clean", "-ffdq"]);
+    }
+
+    /// Untracked paths git does not ignore, unquoted; a directory or nested repository is one.
+    pub fn untracked_paths(&self) -> Vec<String> {
+        git_checked(
+            &self.path,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ],
+        )
+        .map(|o| {
+            o.split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// [`Worktree::restore`] after a check, also removing the nested repositories it made:
+    /// those not among `before`, the [`Worktree::untracked_paths`] from before it ran.
+    pub fn restore_after_check(&self, before: &[String]) {
+        self.restore();
+        for path in self.untracked_paths() {
+            if !before.contains(&path) {
+                git(
+                    &self.path,
+                    &["--literal-pathspecs", "clean", "-ffdq", "--", &path],
+                );
+            }
+        }
+    }
+
     /// Bring a branch that is behind ours up to it, unless some worktree has it checked out.
     pub fn fast_forward(&self, name: &str) {
         if self.is_ancestor(name, &self.branch) {
@@ -1742,6 +1829,9 @@ impl Worktree {
         tip: &str,
         label: &str,
     ) -> Settled {
+        // The agent is gone; one killed during a commit leaves the lock behind.
+        remove_index_lock(&self.path);
+        self.cleaned_ignored.store(false, Ordering::SeqCst);
         let mut at = git(&self.path, &["rev-parse", "--abbrev-ref", "HEAD"])
             .trim()
             .to_string();
@@ -1754,9 +1844,12 @@ impl Worktree {
             // the user's own branch: never commit on it or report its history as the agent's
             return Settled::UserBranch(at);
         }
-        // Detached on a commit our branch already holds (it went back to look at older code) and
-        // nothing changed there: back to our branch, which keeps its work.
-        if at == "HEAD" && self.is_ancestor("HEAD", &self.branch) && self.uncommitted().is_empty() {
+        // On a commit our branch already holds (it went back to look at older code), detached or
+        // on a branch of its own, and nothing changed there: back to our branch.
+        if at != self.branch
+            && self.is_ancestor("HEAD", &self.branch)
+            && self.uncommitted().is_empty()
+        {
             git(&self.path, &["checkout", "-q", &self.branch]);
             at = self.branch.clone();
         }
@@ -1771,6 +1864,29 @@ impl Worktree {
         }
         if at != self.branch {
             let sha = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
+            // Our branch has work its HEAD does not build on: moving there would drop it. Unless
+            // its branch once held our tip: then it rewrote that work (amend, squash, rebase).
+            if !(self.is_ancestor(&self.branch, "HEAD")
+                || self.same_files(&self.base, &self.branch)
+                || at != "HEAD" && self.has_held_our_tip(&at))
+            {
+                let left = if at == "HEAD" { self.keep(&sha) } else { at };
+                if let Err(why) = git_or_why(
+                    &self.path,
+                    "checkout",
+                    &["checkout", "-q", &self.branch],
+                    COMMIT_LIMIT,
+                ) {
+                    return Settled::CommitFailed(why);
+                }
+                // The tree was clean on the branch left: what is untracked now is only what
+                // its .gitignore hid, which the next stage must not commit.
+                let hidden = self.untracked_paths().len();
+                git(&self.path, &["clean", "-fdq"]);
+                let removed = self.untracked_paths().len() < hidden;
+                self.cleaned_ignored.store(removed, Ordering::SeqCst);
+                return Settled::LeftAside(left);
+            }
             self.move_branch_to(&sha);
             return Settled::Adopted(if at == "HEAD" {
                 "(a detached commit)".to_string()
@@ -1797,6 +1913,21 @@ impl Worktree {
             }
         }
         Settled::Ours
+    }
+
+    /// The reflog of `branch` has the commit our branch is on now.
+    fn has_held_our_tip(&self, branch: &str) -> bool {
+        let tip = git(&self.path, &["rev-parse", &self.branch]);
+        let log = git_checked(
+            &self.path,
+            &[
+                "reflog",
+                "show",
+                "--format=%H",
+                &format!("refs/heads/{branch}"),
+            ],
+        );
+        log.is_some_and(|l| l.lines().any(|sha| sha == tip.trim()))
     }
 
     /// Both commits hold the same files (`false` when git cannot say).
@@ -2384,6 +2515,9 @@ pub fn run_task(
                 Settled::Adopted(b) => format!(
                     " ({name} committed on its own branch {b}; the same commits are on {} too)",
                     wt.branch
+                ),
+                Settled::LeftAside(b) => format!(
+                    " ({name} also committed on {b}, which does not build on that work and was not taken)"
                 ),
                 _ => String::new(),
             };
@@ -4361,6 +4495,173 @@ mod tests {
             r.summary
         );
         assert!(!r.summary.contains("a hook or setting"), "{}", r.summary);
+    }
+
+    fn plain_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("a.txt"), "x\n").unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "-A"],
+            &["commit", "-q", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        repo
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agents_own_branch_does_not_replace_work_already_on_ours() {
+        for switch in ["-b other HEAD~1", "--detach HEAD~1"] {
+            let repo = plain_repo();
+            let wt = Worktree::create(repo.path()).unwrap();
+            std::fs::write(wt.path.join("first.txt"), "1\n").unwrap();
+            wt.checkpoint("stage 1").unwrap();
+            let tip = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+            let before = wt.branch_names();
+            let mut args = vec!["checkout", "-q"];
+            args.extend(switch.split(' '));
+            git(&wt.path, &args);
+            std::fs::write(wt.path.join("second.txt"), "2\n").unwrap();
+            let settled = wt.settle(&before, &[], &tip, "stage 2");
+            let left = match settled {
+                Settled::LeftAside(left) => left,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(git(&wt.path, &["rev-parse", &wt.branch]).trim(), tip);
+            assert_eq!(
+                git(&wt.path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+                wt.branch
+            );
+            assert_eq!(
+                git(&wt.path, &["show", &format!("{left}:second.txt")]).trim(),
+                "2"
+            );
+            wt.discard();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_that_amends_on_its_adopted_branch_is_adopted_again() {
+        let repo = plain_repo();
+        let wt = Worktree::create(repo.path()).unwrap();
+        let before = wt.branch_names();
+        git(&wt.path, &["checkout", "-q", "-b", "mine"]);
+        std::fs::write(wt.path.join("work.txt"), "1\n").unwrap();
+        let first = wt.settle(&before, &[], &wt.base, "stage 1");
+        assert_eq!(first, Settled::Adopted("mine".to_string()));
+        let tip = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
+        let before = wt.branch_names();
+        let earlier = [("mine".to_string(), tip.clone())];
+        git(&wt.path, &["checkout", "-q", "mine"]);
+        std::fs::write(wt.path.join("work.txt"), "2\n").unwrap();
+        git(&wt.path, &["add", "-A"]);
+        git(&wt.path, &["commit", "-q", "--amend", "-m", "amended"]);
+        let settled = wt.settle(&before, &earlier, &tip, "stage 2");
+        assert_eq!(settled, Settled::Adopted("mine".to_string()));
+        assert_eq!(
+            git(&wt.path, &["show", &format!("{}:work.txt", wt.branch)]).trim(),
+            "2"
+        );
+        wt.discard();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_branch_on_older_code_with_no_change_is_not_taken_as_its_work() {
+        let repo = plain_repo();
+        let wt = Worktree::create(repo.path()).unwrap();
+        std::fs::write(wt.path.join("first.txt"), "1\n").unwrap();
+        wt.checkpoint("stage 1").unwrap();
+        let tip = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+        let before = wt.branch_names();
+        git(&wt.path, &["checkout", "-q", "-b", "look", &wt.base]);
+        let settled = wt.settle(&before, &[], &tip, "stage 2");
+        assert_eq!(settled, Settled::Ours);
+        assert_eq!(
+            git(&wt.path, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+            wt.branch
+        );
+        assert!(wt.path.join("first.txt").is_file());
+        wt.discard();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_ignored_only_on_a_left_aside_branch_are_removed() {
+        for ignored in [true, false] {
+            let repo = plain_repo();
+            let wt = Worktree::create(repo.path()).unwrap();
+            std::fs::write(wt.path.join("first.txt"), "1\n").unwrap();
+            wt.checkpoint("stage 1").unwrap();
+            let tip = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+            let before = wt.branch_names();
+            git(&wt.path, &["checkout", "-q", "-b", "other", &wt.base]);
+            std::fs::write(wt.path.join("second.txt"), "2\n").unwrap();
+            if ignored {
+                std::fs::write(wt.path.join(".gitignore"), ".env\n").unwrap();
+                std::fs::write(wt.path.join(".env"), "secret\n").unwrap();
+            }
+            let settled = wt.settle(&before, &[], &tip, "stage 2");
+            assert_eq!(settled, Settled::LeftAside("other".to_string()));
+            assert!(!wt.path.join(".env").exists());
+            assert_eq!(wt.cleaned_ignored.load(Ordering::SeqCst), ignored);
+            assert!(wt.uncommitted().is_empty());
+            wt.discard();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_index_lock_left_by_a_killed_commit_does_not_stop_the_checkpoint() {
+        let (r, _repo) = run_fake_in(
+            |_| {},
+            "echo y > a.txt && : > \"$(git rev-parse --git-path index.lock)\" && echo edited",
+        );
+        assert_eq!(r.status, TaskStatus::Done, "{}", r.summary);
+        assert!(r.summary.contains("a.txt | 2 +-"), "{}", r.summary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_git_step_that_does_not_finish_says_so_and_blames_no_hook() {
+        let repo = plain_repo();
+        let why = git_or_why(
+            repo.path(),
+            "commit",
+            &["-c", "alias.wait=!sleep 30", "wait"],
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(why, "git commit did not finish within 1 s");
+        assert_eq!(commit_failure(&why), why);
+    }
+
+    #[test]
+    fn new_files_are_seen_when_the_config_hides_untracked_ones() {
+        let repo = plain_repo();
+        git(repo.path(), &["config", "status.showUntrackedFiles", "no"]);
+        let wt = Worktree::create(repo.path()).unwrap();
+        std::fs::write(wt.path.join("new.txt"), "n\n").unwrap();
+        assert!(wt.uncommitted().contains("new.txt"));
+        wt.discard();
+    }
+
+    #[test]
+    fn a_nested_repository_a_check_made_is_removed_and_the_agents_stays() {
+        let repo = plain_repo();
+        let wt = Worktree::create(repo.path()).unwrap();
+        git(&wt.path, &["init", "-q", "agents"]);
+        let before = wt.untracked_paths();
+        git(&wt.path, &["init", "-q", "checks"]);
+        wt.restore_after_check(&before);
+        assert!(wt.path.join("agents").exists());
+        assert!(!wt.path.join("checks").exists());
+        wt.restore_all();
+        assert!(!wt.path.join("agents").exists());
+        wt.discard();
     }
 
     #[test]

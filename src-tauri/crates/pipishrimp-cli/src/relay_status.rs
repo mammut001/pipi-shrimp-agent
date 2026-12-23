@@ -964,6 +964,7 @@ mod tests {
             ),
             1
         );
+        // the branch name picks its run too
         let mut out = Vec::new();
         assert_eq!(
             show(
@@ -974,8 +975,10 @@ mod tests {
                 false,
                 true
             ),
-            1
+            0
         );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["id"], "relay-1");
         // ids are stored with `/` turned into `-`, so this exact id is `relay-1`
         let mut out = Vec::new();
         assert_eq!(

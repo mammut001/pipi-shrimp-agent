@@ -690,6 +690,16 @@ else
   wait "$wpid" 2>/dev/null || true
 fi
 wpid=""
+# What the command left in the background could answer the next check. Its group only: the pid
+# itself is reaped and may be someone else's by now.
+if [ "$has_pgrp" = 1 ] && kill -TERM "-$cpid" 2>/dev/null; then
+  i=0
+  while kill -0 "-$cpid" 2>/dev/null && [ "$i" -lt 5 ]; do
+    sleep 0.2 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  kill -KILL "-$cpid" 2>/dev/null || true
+fi
 printf '\n%s:%d\n' "$rc_mark" "$rc"
 exit 0
 "#;

@@ -1224,7 +1224,12 @@ fn remove_fresh_worktree(wt: &Worktree) {
         &["worktree", "remove", "--force", "--force", &path],
     );
     let _ = std::fs::remove_dir_all(&wt.path);
-    git(&wt.repo, &["worktree", "prune"]);
+    // Again, for a registration whose directory only went just now. Never a prune: it would also
+    // drop the user's own worktrees whose disk is not mounted.
+    git(
+        &wt.repo,
+        &["worktree", "remove", "--force", "--force", &path],
+    );
     git(&wt.repo, &["branch", "-D", &wt.branch]);
 }
 
@@ -1232,8 +1237,19 @@ fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
     if let Some(log) = log {
         let _ = writeln!(
             w,
-            "Log:  {}   (pipishrimp relay-log last)",
-            log.dir().display()
+            "Log:  {}   (pipishrimp relay-log {})",
+            log.dir().display(),
+            log.id().unwrap_or("last")
+        );
+        note_unwritten(w, log);
+    }
+}
+
+fn note_unwritten<W: Write>(w: &mut W, log: &RunLog) {
+    if let Some(e) = log.save_error() {
+        let _ = writeln!(
+            w,
+            "note: the run record could not be written ({e}); relay-log and relay-status may show this run wrongly"
         );
     }
 }
@@ -1575,14 +1591,16 @@ fn run_inner_with_resume<W: Write>(
     if resume.is_none() && !git(&wt.repo, &["status", "--porcelain"]).trim().is_empty() {
         let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
     }
-    for name in &opts.link {
+    // Tab completion leaves a trailing slash.
+    let links: Vec<&str> = opts.link.iter().map(|n| n.trim_end_matches('/')).collect();
+    for &name in &links {
         if let Err(e) = check_link(&wt, name) {
             let _ = writeln!(w, "relay: --link {name}: {e}");
             remove_fresh_worktree(&wt);
             return 2;
         }
     }
-    for name in &opts.link {
+    for &name in &links {
         match link_into(&wt, name) {
             Ok(true) => {
                 let _ = writeln!(
@@ -1670,7 +1688,7 @@ fn run_inner_with_resume<W: Write>(
             "stage_timeout": opts.stage_timeout.as_secs(),
             "idle_timeout": opts.idle_timeout.map_or(0, |d| d.as_secs()),
             "repair": opts.repair,
-            "link": opts.link,
+            "link": links,
             "wait_for_limit": opts.wait_for_limit.map(|d| d.as_secs()),
             "repo": opts.repo.display().to_string(),
             "subdir": prefix.trim_end_matches('/'),
@@ -1703,11 +1721,16 @@ fn run_inner_with_resume<W: Write>(
         }
         RunLog::create(root, &wt.branch, meta)
     });
+    if let Some(log) = &log {
+        note_unwritten(w, log);
+    }
 
     let mut previous: Option<PreviousRun> = None;
     let mut accepted = false;
     let mut last_accept_passed = false;
     let mut last_taken = true;
+    // The last check passed on work that was not taken: why, and whether the commit failed.
+    let mut passed_not_taken: Option<(String, bool)> = None;
     let mut acceptance_output = String::new();
     let mut accept_timed_out = false;
     let mut accept_ended: Option<String> = None;
@@ -1736,7 +1759,7 @@ fn run_inner_with_resume<W: Write>(
     // 126/127) no agent can satisfy it.
     if let Some(code) = stop.exit_code() {
         if !wt.status_lines().is_empty() {
-            wt.restore();
+            wt.restore_all();
         }
         return finish_interrupted(w, &wt, &mut log, code);
     }
@@ -1805,7 +1828,7 @@ fn run_inner_with_resume<W: Write>(
         match pre_outcome {
             Ok(o) if o.cancelled => {
                 if !wt.status_lines().is_empty() {
-                    wt.restore();
+                    wt.restore_all();
                 }
                 return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
             }
@@ -1874,7 +1897,7 @@ fn run_inner_with_resume<W: Write>(
     }
     if let Some(code) = stop.exit_code() {
         if !wt.status_lines().is_empty() {
-            wt.restore();
+            wt.restore_all();
         }
         return finish_interrupted(w, &wt, &mut log, code);
     }
@@ -1885,7 +1908,7 @@ fn run_inner_with_resume<W: Write>(
         let paths: Vec<String> = left.iter().map(|l| status_path(l).to_string()).collect();
         if accepted_without_agent {
             let note = format!(
-                "the acceptance command changed files that are not on the relay branch: {}",
+                "the acceptance command changed files that are not on the relay branch: {}; they were restored",
                 some_of(&paths)
             );
             let _ = writeln!(w, "note: {note}");
@@ -1902,7 +1925,7 @@ fn run_inner_with_resume<W: Write>(
                 some_of(&paths)
             );
         }
-        wt.restore();
+        wt.restore_all();
     }
     if let Some(plan) = resume {
         if !accepted_without_agent {
@@ -2333,13 +2356,51 @@ fn run_inner_with_resume<W: Write>(
         );
         // A branch left aside is still the agent's: a later one may go back to it.
         if let Settled::Adopted(b) | Settled::LeftAside(b) = &settled {
-            if b != DETACHED && !adopted.contains(b) {
+            // `refs/...` is where a detached commit was kept, not a branch.
+            if b != DETACHED && !b.starts_with("refs/") && !adopted.contains(b) {
                 adopted.push(b.clone());
                 if let Some(log) = log.as_mut() {
                     log.set("adopted", json!(adopted));
                 }
             }
         }
+        let agent = f.agent.binary;
+        let settle_note = match &settled {
+            Settled::Ours => None,
+            Settled::Adopted(b) => Some(format!(
+                "note: {agent} left the relay branch (it worked on {b}); its work was moved onto {}",
+                wt.branch
+            )),
+            Settled::LeftAside(b) => {
+                let removed = if wt.cleaned_ignored.load(Ordering::SeqCst) {
+                    "; files ignored on that branch were removed from the worktree"
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "note: {agent} committed on {b}, which does not build on the earlier work on {}; it was not taken (look: git log -p {}..{b}){removed}",
+                    wt.branch, wt.base
+                ))
+            }
+            Settled::UserBranch(b) => Some(format!(
+                "note: {agent} switched its worktree to your branch {b}; nothing was committed there and nothing was taken from it"
+            )),
+            Settled::Unrelated if worktree_gone => Some(format!(
+                "note: {agent} deleted its worktree (or the .git folder in it); nothing could be taken from it"
+            )),
+            Settled::Unrelated => Some(format!(
+                "note: {agent} left its worktree on a commit that does not come from where it started; nothing was taken from it"
+            )),
+            Settled::CommitFailed(why) => Some(format!(
+                "note: what {agent} left could not be committed ({}); its edits are uncommitted in the worktree",
+                commit_failure(why)
+            )),
+        };
+        let untracked_before = if taken {
+            wt.untracked_paths()
+        } else {
+            Vec::new()
+        };
         let status_before = if taken { wt.status_lines() } else { Vec::new() };
         let paths: Vec<String> = if taken {
             // Unquoted, so that a name like `docs/安装.md` is shown as such.
@@ -2583,6 +2644,7 @@ fn run_inner_with_resume<W: Write>(
                     "out_of_usage": out_of_usage.is_some(),
                     "resets_at": resets_at,
                     "settled": format!("{settled:?}"),
+                    "settle_note": settle_note,
                     "ignored_new": Vec::<String>::new(),
                 });
                 if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
@@ -2649,6 +2711,7 @@ fn run_inner_with_resume<W: Write>(
                     "out_of_usage": out_of_usage.is_some(),
                     "resets_at": resets_at,
                     "settled": format!("{settled:?}"),
+                    "settle_note": settle_note,
                     "ignored_new": Vec::<String>::new(),
                 });
                 if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
@@ -2668,7 +2731,7 @@ fn run_inner_with_resume<W: Write>(
                 }
             }
             if taken && !wt.status_lines().is_empty() {
-                wt.restore();
+                wt.restore_after_check(&untracked_before);
             }
             return finish_interrupted(w, &wt, &mut log, code);
         }
@@ -2688,12 +2751,21 @@ fn run_inner_with_resume<W: Write>(
         // Passing on files that are not on the relay branch is not a result the user can keep.
         let stage_accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
         accept_timed_out = !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
+        let accept_exit = accept_outcome.as_ref().and_then(|o| o.exit);
         accept_ended = accept_outcome
             .as_ref()
             .map(|o| check_ended(o, opts.accept_timeout));
         acceptance_output = accept_outcome.map(|o| o.output()).unwrap_or_default();
         last_taken = taken;
         last_accept_passed = stage_accepted;
+        // A remote check ran on the relay branch, not on the work that was not taken.
+        let checked_untaken = !taken && accept_host.is_none();
+        passed_not_taken = (checked_untaken && accept_exit == Some(0)).then(|| {
+            (
+                settle_note.clone().unwrap_or_default(),
+                matches!(settled, Settled::CommitFailed(_)),
+            )
+        });
         let secs = started.elapsed().as_secs();
         // For a failed stage without a trustworthy limit signal, keep checking earlier words
         // (when nothing changed) or stderr so a retry is still suppressed.
@@ -2730,6 +2802,8 @@ fn run_inner_with_resume<W: Write>(
         }
         let verdict = if stage_accepted {
             "PASSED".to_string()
+        } else if passed_not_taken.is_some() {
+            "PASSED, but the work is not on the relay branch".to_string()
         } else if accept_timed_out {
             format!(
                 "FAILED (stopped at the {}s limit; see --accept-timeout)",
@@ -2756,30 +2830,6 @@ fn run_inner_with_resume<W: Write>(
             f.agent.binary,
         );
         let name = f.agent.binary;
-        let settle_note = match &settled {
-            Settled::Ours => None,
-            Settled::Adopted(b) => Some(format!(
-                "note: {name} left the relay branch (it worked on {b}); its work was moved onto {}",
-                wt.branch
-            )),
-            Settled::LeftAside(b) => Some(format!(
-                "note: {name} committed on {b}, which does not build on the earlier work on {}; it was not taken (look: git log -p {}..{b})",
-                wt.branch, wt.base
-            )),
-            Settled::UserBranch(b) => Some(format!(
-                "note: {name} switched its worktree to your branch {b}; nothing was committed there and nothing was taken from it"
-            )),
-            Settled::Unrelated if worktree_gone => Some(format!(
-                "note: {name} deleted its worktree (or the .git folder in it); nothing could be taken from it"
-            )),
-            Settled::Unrelated => Some(format!(
-                "note: {name} left its worktree on a commit that does not come from where it started; nothing was taken from it"
-            )),
-            Settled::CommitFailed(why) => Some(format!(
-                "note: what {name} left could not be committed ({}); its edits are uncommitted in the worktree",
-                commit_failure(why)
-            )),
-        };
         if left_running {
             let _ = writeln!(
                 w,
@@ -2819,9 +2869,17 @@ fn run_inner_with_resume<W: Write>(
             ));
         }
         if !accept_changed.is_empty() {
+            // Or the next checkpoint would commit them as the next agent's work, a run that ends
+            // here would carry them into a resume, and an accepted one would never be cleaned.
+            wt.restore_after_check(&untracked_before);
+            let left = wt.status_lines();
+            let restored = !left
+                .iter()
+                .any(|l| accept_changed.iter().any(|c| c == status_path(l)));
             off_branch.push(format!(
-                "the acceptance command changed files that are not on the relay branch: {}",
-                some_of(&accept_changed)
+                "the acceptance command changed files that are not on the relay branch: {}{}",
+                some_of(&accept_changed),
+                if restored { "; they were restored" } else { "" }
             ));
         }
         for n in &off_branch {
@@ -2851,6 +2909,8 @@ fn run_inner_with_resume<W: Write>(
                 "out_of_usage": out_of_usage.is_some(),
                 "resets_at": resets_at,
                 "settled": format!("{settled:?}"),
+                "settle_note": settle_note,
+                "passed_not_taken": passed_not_taken.is_some(),
                 "ignored_new": ignored_new,
             });
             if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
@@ -2876,11 +2936,6 @@ fn run_inner_with_resume<W: Write>(
             if let Some(log) = log.as_mut() {
                 log.set("exhausted", exhausted_json(&exhausted));
             }
-        }
-        // Or the next checkpoint would commit them as the next agent's work, and a run that
-        // ends here would carry them into a resume.
-        if !accepted && taken && !accept_changed.is_empty() {
-            wt.restore();
         }
         if accepted {
             accepted_off_branch = off_branch;
@@ -3068,6 +3123,20 @@ fn run_inner_with_resume<W: Write>(
              Review:  git diff {base}..{branch}\n\
              Keep it:  git merge {branch}   (worktree: {work})"
         );
+        note_log(w, &log);
+        note_continue(w, &log);
+        1
+    } else if let Some((why, commit_failed)) = &passed_not_taken {
+        let _ = writeln!(
+            w,
+            "\nNot accepted: `{}` passed, but the work is not on {branch}.\n{why}",
+            opts.accept
+        );
+        if *commit_failed {
+            let _ = writeln!(w, "The files are in the worktree: {work}");
+        } else {
+            let _ = writeln!(w, "Branch and worktree were kept: {branch} ({work})");
+        }
         note_log(w, &log);
         note_continue(w, &log);
         1
@@ -3624,7 +3693,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 1, "{text}");
         assert!(text.contains("switched its worktree to your branch other"));
-        assert!(text.contains("acceptance: FAILED"));
+        assert!(text.contains("acceptance: PASSED, but the work is not on the relay branch"));
         assert!(
             !text.contains("stage 2"),
             "no hand-over from an unusable state: {text}"
@@ -5989,6 +6058,110 @@ exit 0\n",
     }
 
     #[test]
+    fn a_pass_on_work_that_could_not_be_committed_says_so() {
+        let bin = tempfile::tempdir().unwrap();
+        // A repository without a commit makes `git add` fail.
+        script(
+            bin.path(),
+            "agy",
+            "git init -q empty_nested; echo fixed > state.txt",
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("acceptance: PASSED, but the work is not on the relay branch"),
+            "{text}"
+        );
+        assert!(text.contains("The files are in the worktree"), "{text}");
+        assert!(!text.contains("The work so far is on"), "{text}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        let id = run["id"].as_str().unwrap();
+        assert!(text.contains(&format!("relay-log {id}")), "{text}");
+        assert!(
+            run["stages"][0]["settle_note"]
+                .as_str()
+                .is_some_and(|n| n.contains("could not be committed")),
+            "{run}"
+        );
+    }
+
+    #[test]
+    fn a_link_with_a_trailing_slash_works() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        std::fs::create_dir(r.path().join("node_modules")).unwrap();
+        std::fs::write(r.path().join("node_modules/m"), "m").unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.link = vec!["node_modules/".into()];
+        o.accept = "test -f node_modules/m && grep -q fixed state.txt".into();
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+    }
+
+    #[test]
+    fn repositories_a_check_makes_are_removed_and_an_accepted_worktree_is_left_clean() {
+        let bin = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            "test ! -e made && echo fixed > state.txt",
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        o.accept = "git init -q made; echo g > gen.txt; grep -q fixed state.txt".into();
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("they were restored"), "{text}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        let wt = PathBuf::from(run["worktree"].as_str().unwrap());
+        assert!(!wt.join("made").exists() && !wt.join("gen.txt").exists());
+    }
+
+    #[test]
+    fn a_background_process_of_a_remote_check_is_stopped() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        fake_ssh(bin.path());
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let pids = rec.path().join("pids");
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = format!(
+            "sleep 30 >/dev/null 2>&1 & echo $! >> '{}'; grep -q fixed state.txt",
+            pids.display()
+        );
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+        for pid in std::fs::read_to_string(&pids).unwrap().lines() {
+            let pid = pid.trim().parse().unwrap();
+            assert!(wait_gone(pid, Duration::from_secs(2)), "{pid} alive");
+        }
+    }
+
+    #[test]
     fn the_acceptance_command_gets_no_stdin_and_keeps_the_order_of_its_output() {
         let dir = tempfile::tempdir().unwrap();
         let command = acceptance_command(
@@ -6886,6 +7059,40 @@ exec sh -c "$*""#,
         );
         let log_text = String::from_utf8(log_out).unwrap();
         assert!(log_text.contains("check on fakehost:"), "{log_text}");
+    }
+
+    #[test]
+    fn a_remote_pass_does_not_vouch_for_work_that_was_not_taken() {
+        let bin = tempfile::tempdir().unwrap();
+        let rem_root = tempfile::tempdir().unwrap();
+        let remote = rem_root.path().join("repo");
+        init_remote_repo(&remote);
+        fake_ssh(bin.path());
+        script(bin.path(), "agy", "git checkout -q side");
+        let r = repo();
+        git(r.path(), &["branch", "side"]);
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "true".into();
+        o.accept_host = Some(format!("fakehost:{}", remote.display()));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("switched its worktree to your branch side"),
+            "{text}"
+        );
+        assert!(!text.contains("but the work is not on"), "{text}");
+        let run = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run["stages"][0]["passed_not_taken"], false, "{run}");
     }
 
     #[test]

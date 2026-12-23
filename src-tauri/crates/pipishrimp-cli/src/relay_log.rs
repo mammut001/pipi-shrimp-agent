@@ -87,6 +87,8 @@ fn capped(text: &str) -> String {
 pub struct RunLog {
     dir: PathBuf,
     run: Value,
+    /// Why `run.json` is not up to date, when the last write of it failed.
+    save_error: Option<String>,
 }
 
 impl RunLog {
@@ -122,7 +124,11 @@ impl RunLog {
             // Who is running this relay, so a later look can tell a live run from an abandoned one.
             obj.insert("pid".to_string(), json!(std::process::id()));
         }
-        let log = RunLog { dir, run };
+        let mut log = RunLog {
+            dir,
+            run,
+            save_error: None,
+        };
         log.save();
         Some(log)
     }
@@ -135,14 +141,19 @@ impl RunLog {
         self.run["id"].as_str()
     }
 
-    fn save(&self) {
+    pub(crate) fn save_error(&self) -> Option<&str> {
+        self.save_error.as_deref()
+    }
+
+    fn save(&mut self) {
         let Ok(text) = serde_json::to_string_pretty(&self.run) else {
             return;
         };
         let tmp = self.dir.join("run.json.tmp");
-        if write_private(&tmp, &text).is_ok() {
-            let _ = std::fs::rename(&tmp, self.dir.join("run.json"));
-        }
+        self.save_error = write_private(&tmp, &text)
+            .and_then(|()| std::fs::rename(&tmp, self.dir.join("run.json")))
+            .err()
+            .map(|e| e.to_string());
     }
 
     /// Record stage `n`: what the agent printed, what the acceptance command printed, and `info`
@@ -403,7 +414,16 @@ pub fn try_runs(root: &Path) -> std::io::Result<Vec<Value>> {
         .filter_map(|e| std::fs::read_to_string(e.path().join("run.json")).ok())
         .filter_map(|t| serde_json::from_str(&t).ok())
         .collect();
-    out.sort_by_key(|r| std::cmp::Reverse(r["started"].as_u64().unwrap_or(0)));
+    // Within one second the later id first, by its numbers (`-10` is after `-9`).
+    out.sort_by_cached_key(|r| {
+        let id: Vec<u64> = r["id"]
+            .as_str()
+            .unwrap_or("")
+            .split('-')
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        std::cmp::Reverse((r["started"].as_u64().unwrap_or(0), id))
+    });
     Ok(out)
 }
 
@@ -768,7 +788,8 @@ fn result_word(r: &Value) -> &'static str {
     }
 }
 
-/// One run by exact id, a unique prefix of an id, or `last` (the newest). An exact id wins when
+/// One run by exact id, branch name, the id without `relay-`, a unique prefix of an id, or `last`
+/// (the newest). An exact id wins when
 /// it is also a prefix of another.
 pub(crate) enum RunPick<'a> {
     One(&'a Value),
@@ -777,6 +798,17 @@ pub(crate) enum RunPick<'a> {
 }
 
 pub(crate) fn pick_run<'a>(all: &'a [Value], which: &str) -> RunPick<'a> {
+    // The branch name (`relay/<n>`) and the bare `<n>` name a run too.
+    let named = match which.strip_prefix("relay/") {
+        Some(n) => format!("relay-{n}"),
+        None => which.to_string(),
+    };
+    let bare = format!("relay-{which}");
+    let which = if all.iter().any(|r| r["id"].as_str() == Some(bare.as_str())) {
+        bare.as_str()
+    } else {
+        named.as_str()
+    };
     let picked: Vec<&Value> = if which == "last" {
         all.iter().take(1).collect()
     } else {
@@ -956,6 +988,8 @@ pub fn show<W: Write>(
         };
         let verdict = if s["accepted"].as_bool() == Some(true) {
             "PASSED".to_string()
+        } else if s["passed_not_taken"].as_bool() == Some(true) {
+            "PASSED, but the work is not on the relay branch".to_string()
         } else if let Some(why) = s["accept_unavailable"].as_str().filter(|s| !s.is_empty()) {
             format!("UNAVAILABLE ({})", one_line(why, 120))
         } else if s["accept_timed_out"].as_bool() == Some(true) {
@@ -985,6 +1019,9 @@ pub fn show<W: Write>(
                 })
                 .unwrap_or_default()
         );
+        if let Some(note) = s["settle_note"].as_str() {
+            let _ = writeln!(w, "  {}", one_line(note, 400));
+        }
         if s["accepted"].as_bool() != Some(true) {
             for key in ["agent_log", "accept_log"] {
                 let Some(name) = s[key].as_str() else {
@@ -1090,6 +1127,41 @@ mod tests {
         assert_eq!(ids[0], format!("relay-{}-1-0", KEEP_RUNS + 4));
         assert!(!ids.contains(&"relay-0-1-0".to_string()));
         assert!(root.path().join("not-ours/keep.txt").is_file());
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_written_is_remembered_until_a_write_works() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(root.path(), "relay/8-8-0", meta("t")).unwrap();
+        assert!(log.save_error().is_none());
+        let blocker = log.dir().join("run.json.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        log.set("a", json!(1));
+        assert!(log.save_error().is_some());
+        std::fs::remove_dir(&blocker).unwrap();
+        log.finish(true);
+        assert!(log.save_error().is_none());
+    }
+
+    #[test]
+    fn a_run_is_named_by_branch_or_number_and_last_is_the_later_id() {
+        let root = tempfile::tempdir().unwrap();
+        for id in ["relay/7-1-9", "relay/7-1-10"] {
+            let mut log = RunLog::create(root.path(), id, meta("t")).unwrap();
+            log.run["started"] = json!(1_000);
+            log.save();
+        }
+        let all = runs(root.path());
+        for (which, id) in [
+            ("last", "relay-7-1-10"),
+            ("relay/7-1-9", "relay-7-1-9"),
+            ("7-1-9", "relay-7-1-9"),
+        ] {
+            let RunPick::One(r) = pick_run(&all, which) else {
+                panic!("{which}");
+            };
+            assert_eq!(r["id"], id, "{which}");
+        }
     }
 
     #[test]

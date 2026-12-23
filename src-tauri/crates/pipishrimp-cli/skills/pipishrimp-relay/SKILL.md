@@ -108,7 +108,7 @@ or `Accepted, but check these first:` when the pass needs a look (below).
 - **Order:** put the agent with the most free quota first; later agents only run if the earlier ones fail.
 
 ## After the run
-1. `pipishrimp relay-log last` shows each stage, how long it took, how many files changed, and the end of failed
+1. `pipishrimp relay-log <id>` (relay prints this line with the run's own id; `last` may be another relay's run) shows each stage, how long it took, how many files changed, and the end of failed
    logs. With no id, `relay-log` lists a run as running, interrupted, unfinished, accepted, accepted (!), out of
    usage, or not accepted. A stage cut off by a trustworthy usage-limit signal says `out of usage`; a heuristic
    match on a failed stage says `looks like a usage limit`.
@@ -134,7 +134,7 @@ or `Accepted, but check these first:` when the pass needs a look (below).
 remaining fixes.
 
 ## When something fails
-- `No stage passed`: relay prints the last lines of the acceptance output; `relay-log last` has the agent's own log.
+- `No stage passed`: relay prints the last lines of the acceptance output; `relay-log <id>` has the agent's own log.
 - Stopped for silence: `--idle-timeout` (see **Time limits**). Stopped "at the time limit": raise `--stage-timeout`
   or split the task.
 - An agent that made its own branch or commit is adopted onto the relay branch; one that switched to your branch or
