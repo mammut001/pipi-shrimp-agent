@@ -2804,6 +2804,9 @@ fn run_inner_with_resume<W: Write>(
             }
             if let Some(plan) = &resume {
                 obj.insert("resumed_from".to_string(), json!(plan.old_id));
+                if plan.from_unchecked {
+                    obj.insert("from_unchecked".to_string(), json!(true));
+                }
                 if carry.as_ref().is_some_and(|c| c.carried_over) {
                     obj.insert("carried_over".to_string(), json!(true));
                 }
@@ -4281,7 +4284,8 @@ fn run_inner_with_resume<W: Write>(
                 (None, None) => String::new(),
             }
         };
-        last_taken = taken;
+        // In an unchecked run, a branch left aside holds none of this stage's work on the relay branch.
+        last_taken = taken && !(opts.unchecked && matches!(settled, Settled::LeftAside(_)));
         last_settle_note = settle_note.clone();
         stage_sign_ins.push((f.agent.binary, signed_out));
         last_accept_passed = stage_accepted;
@@ -4329,7 +4333,7 @@ fn run_inner_with_resume<W: Write>(
             && out_of_usage.is_none();
         unproven = pass_shows_nothing.then(|| (f.agent.binary, how.clone()));
         let stage_not_checked = opts.unchecked
-            && taken
+            && last_taken
             && clean_finish
             && out_of_usage.is_none()
             && !branch_unchanged(&wt, normalized.as_deref(), None);
@@ -4881,9 +4885,11 @@ fn run_inner_with_resume<W: Write>(
             let why = printable(note.strip_prefix("note: ").unwrap_or(note));
             let _ = writeln!(
                 w,
-                "\nNot finished: {agent} {how}, but its work is not on {branch}: {why}\n\
-                 Look in the worktree: {work}"
+                "\nNot finished: {agent} {how}, but its work is not on {branch}: {why}"
             );
+            if wt.path.is_dir() {
+                let _ = writeln!(w, "Look in the worktree: {work}");
+            }
             if has_diff {
                 let _ = writeln!(
                     w,

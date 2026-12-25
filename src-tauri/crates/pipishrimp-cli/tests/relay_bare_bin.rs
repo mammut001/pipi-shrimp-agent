@@ -623,3 +623,151 @@ fn two_simultaneous_bare_starts_run_one_agent() {
         1
     );
 }
+
+#[test]
+fn work_not_taken_reports_not_finished_and_worktree() {
+    let e = Env::new();
+    e.stand_in(
+        "agy",
+        "echo fixed > state.txt; git checkout -q --orphan elsewhere; git add -A; git commit -q -m elsewhere",
+    );
+
+    let (code, out, err) = e.run(&["relay", "fix state.txt", "--foreground"]);
+    assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("but its work is not on relay/"), "{out}");
+    assert!(out.contains("Look in the worktree: "), "{out}");
+    assert!(!out.contains("No agent changed a file"), "{out}");
+    assert!(!out.contains("Its work is on"), "{out}");
+}
+
+#[test]
+fn submodule_only_edit_reports_nothing_on_branch() {
+    let e = Env::new();
+    let head = String::from_utf8(
+        Command::new("git")
+            .current_dir(e.repo.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let link = format!("160000,{},sub", head.trim());
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(e.repo.path())
+            .env("HOME", e.home.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["update-index", "--add", "--cacheinfo", &link]);
+    git(&["commit", "-q", "-m", "add submodule"]);
+
+    e.stand_in("agy", "echo inner > sub/file.txt");
+
+    let (code, out, err) = e.run(&["relay", "update submodule file", "--foreground"]);
+    assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("Nothing is on relay/"), "{out}");
+    assert!(out.contains("(a submodule or nested repository)"), "{out}");
+    assert!(!out.contains("No agent changed a file"), "{out}");
+    assert!(!out.contains("acceptance command"), "{out}");
+}
+
+#[test]
+fn two_signed_out_agents_name_untried_installed_agent() {
+    let e = Env::new();
+    let rec = tempfile::tempdir().unwrap();
+    let claude_ran = rec.path().join("claude_ran");
+    e.stand_in("agy", "echo 'Error: not logged in' >&2; exit 1");
+    e.stand_in("cursor-agent", "echo 'Error: not logged in' >&2; exit 1");
+    e.stand_in(
+        "claude",
+        &format!("touch '{}'; exit 0", claude_ran.display()),
+    );
+
+    let (code, out, err) = e.run(&["relay", "fix state.txt", "--foreground"]);
+    assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
+    let id = find_id(&out);
+    assert!(
+        out.contains(&format!(
+            "Not tried: claude is installed too. Go on with it: pipishrimp relay --resume {id} --detach --chain claude"
+        )),
+        "{out}"
+    );
+    assert!(!claude_ran.exists(), "claude should not have been tried");
+
+    let run_rec = e.latest_run_json();
+    let stages = run_rec["stages"].as_array().unwrap();
+    assert_eq!(stages.len(), 2, "{run_rec}");
+    assert_eq!(stages[0]["needs_sign_in"], true, "{run_rec}");
+    assert_eq!(stages[1]["needs_sign_in"], true, "{run_rec}");
+}
+
+#[test]
+fn from_unchecked_carries_across_resumes() {
+    let e = Env::new();
+
+    // Run A: no --accept, leaves a change and exits 3.
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code_a, out_a, err_a) = e.run(&["relay", "fix state.txt", "--foreground"]);
+    assert_eq!(code_a, 3, "stdout:\n{out_a}\nstderr:\n{err_a}");
+    let id_a = find_id(&out_a).to_string();
+
+    // Run B: resumes A with --accept; check already passes on carried-over work, agent exits 1.
+    e.stand_in("agy", "exit 1");
+    let (code_b, out_b, err_b) = e.run(&[
+        "relay",
+        "--resume",
+        &id_a,
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code_b, 1, "stdout:\n{out_b}\nstderr:\n{err_b}");
+    let rec_b = e.latest_run_json();
+    assert_eq!(rec_b["from_unchecked"], true, "{rec_b}");
+    let id_b = find_id(&out_b).to_string();
+
+    // Run C: resumes B with --accept; agent ends normally, caution must still appear.
+    e.stand_in("agy", "exit 0");
+    let (code_c, out_c, err_c) = e.run(&[
+        "relay",
+        "--resume",
+        &id_b,
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code_c, 0, "stdout:\n{out_c}\nstderr:\n{err_c}");
+    assert!(
+        out_c.contains("Accepted, but check these first:")
+            && out_c.contains("was never run without the change"),
+        "{out_c}"
+    );
+    let rec_c = e.latest_run_json();
+    assert_eq!(rec_c["from_unchecked"], true, "{rec_c}");
+    assert_eq!(rec_c["accepted"], true, "{rec_c}");
+}
+
+#[test]
+fn unchecked_left_aside_last_stage_exits_1_as_not_finished() {
+    let e = Env::new();
+    e.stand_in("agy", "echo first > state.txt; exit 1");
+    e.stand_in(
+        "cursor-agent",
+        "git checkout -q -b other HEAD~1; echo second > other.txt; git add other.txt; git commit -q -m other",
+    );
+
+    let (code, out, err) = e.run(&["relay", "fix state.txt", "--foreground"]);
+    assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("Not finished: "), "{out}");
+    assert!(
+        out.contains("git log -p ") && out.contains("..other"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Review:  git diff ") && out.contains("(what the stages before it left)"),
+        "{out}"
+    );
+    assert!(!out.contains("Finished, NOT CHECKED:"), "{out}");
+}

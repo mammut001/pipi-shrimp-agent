@@ -822,6 +822,7 @@ pub(crate) fn prepare(
         from_review: super::relay_review::pending_findings(root, [&old, &effective_old]),
         continued_as,
         from_unchecked: old["unchecked"].as_bool() == Some(true)
+            || old["from_unchecked"].as_bool() == Some(true)
             || matches!(old.get("accept"), Some(Value::Null)),
     };
     Ok((opts, plan))
