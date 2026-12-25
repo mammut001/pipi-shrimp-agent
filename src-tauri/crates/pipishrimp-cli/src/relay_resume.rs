@@ -50,6 +50,8 @@ pub(crate) struct ResumePlan {
     pub from_review: Option<(String, String)>,
     /// A run that already went on from this one and did not get there.
     pub continued_as: Option<String>,
+    /// The run resumed from had no acceptance command (it ended NOT CHECKED).
+    pub from_unchecked: bool,
 }
 
 impl ResumePlan {
@@ -819,6 +821,8 @@ pub(crate) fn prepare(
         report_gone: has_stage && effective_old["logs_pruned"].as_bool() == Some(true),
         from_review: super::relay_review::pending_findings(root, [&old, &effective_old]),
         continued_as,
+        from_unchecked: old["unchecked"].as_bool() == Some(true)
+            || matches!(old.get("accept"), Some(Value::Null)),
     };
     Ok((opts, plan))
 }

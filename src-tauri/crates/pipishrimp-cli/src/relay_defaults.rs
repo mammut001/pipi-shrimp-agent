@@ -50,22 +50,72 @@ fn run_chain(run: &Value) -> Vec<String> {
 /// For each agent binary, whether its newest recorded stage has `out_of_usage: true`
 /// and a `resets_at` timestamp in the future.
 fn exhausted_agents(all: &[Value], now_secs: i64) -> HashSet<String> {
+    newest_stage_says(all, |_, stage| {
+        stage["out_of_usage"].as_bool() == Some(true)
+            && stage["resets_at"].as_i64().is_some_and(|t| t > now_secs)
+    })
+}
+
+/// For each agent binary, whether its newest recorded stage has `needs_sign_in: true`
+/// and is less than 24 hours old (by the end of its run, else its start).
+fn signed_out_agents(all: &[Value], now_secs: i64) -> HashSet<String> {
+    newest_stage_says(all, |run, stage| {
+        stage["needs_sign_in"].as_bool() == Some(true)
+            && run["ended"]
+                .as_i64()
+                .or_else(|| run["started"].as_i64())
+                .is_some_and(|t| now_secs.saturating_sub(t) < 24 * 3600)
+    })
+}
+
+/// The agents whose newest recorded stage (in `all`, newest run first) meets `says`.
+fn newest_stage_says(all: &[Value], says: impl Fn(&Value, &Value) -> bool) -> HashSet<String> {
     let mut newest: HashMap<String, bool> = HashMap::new();
     for run in all {
         for stage in run["stages"].as_array().into_iter().flatten().rev() {
             let Some(agent) = stage["agent"].as_str().filter(|s| !s.is_empty()) else {
                 continue;
             };
-            newest.entry(agent.to_string()).or_insert_with(|| {
-                stage["out_of_usage"].as_bool() == Some(true)
-                    && stage["resets_at"].as_i64().is_some_and(|t| t > now_secs)
-            });
+            newest
+                .entry(agent.to_string())
+                .or_insert_with(|| says(run, stage));
         }
     }
     newest
         .into_iter()
-        .filter_map(|(agent, exhausted)| exhausted.then_some(agent))
+        .filter_map(|(agent, yes)| yes.then_some(agent))
         .collect()
+}
+
+/// Agents out of usage or not signed in, which `pick_chain` puts last.
+fn set_aside_agents(all: &[Value], now_secs: i64) -> HashSet<String> {
+    let mut out = exhausted_agents(all, now_secs);
+    out.extend(signed_out_agents(all, now_secs));
+    out
+}
+
+/// The first agent in `FALLBACK_ORDER` that is installed with an unattended mode, is not in
+/// `tried`, and is neither out of usage nor recently found not signed in.
+pub fn untried_agent(
+    path_var: &OsStr,
+    log_root: Option<&Path>,
+    tried: &[&str],
+    now_secs: i64,
+) -> Option<String> {
+    let found = scan(path_var);
+    let all = log_root.map(relay_log::runs).unwrap_or_default();
+    let set_aside = set_aside_agents(&all, now_secs);
+    FALLBACK_ORDER
+        .iter()
+        .find(|&&binary| {
+            !tried.contains(&binary)
+                && !set_aside.contains(binary)
+                && found
+                    .iter()
+                    .any(|f| f.agent.binary == binary && f.agent.unattended.is_some())
+                && relay::resolve_chain(&[binary.to_string()], &found).is_ok()
+        })
+        .map(|binary| binary.to_string())
 }
 
 /// Choose up to two agents when `--chain` is omitted:
@@ -74,8 +124,8 @@ fn exhausted_agents(all: &[Value], now_secs: i64) -> HashSet<String> {
 /// 3. installed agents with an unattended mode in `FALLBACK_ORDER`
 ///
 /// Keeps the first entry per binary, drops entries not on PATH or refused by `resolve_chain`,
-/// moves agents whose newest stage is out of usage with a future `resets_at` to the end,
-/// and takes the first two.
+/// moves agents whose newest stage is out of usage with a future `resets_at`, or failed less
+/// than 24 hours ago because the agent was not signed in, to the end, and takes the first two.
 pub fn pick_chain(
     path_var: &OsStr,
     log_root: Option<&Path>,
@@ -136,8 +186,8 @@ pub fn pick_chain(
         ));
     }
 
-    let exhausted = exhausted_agents(&all, now_secs);
-    candidates.sort_by_key(|p| exhausted.contains(chain_binary(&p.spec)));
+    let set_aside = set_aside_agents(&all, now_secs);
+    candidates.sort_by_key(|p| set_aside.contains(chain_binary(&p.spec)));
     candidates.truncate(2);
     Ok(candidates)
 }
@@ -396,6 +446,68 @@ mod tests {
         let picked =
             pick_chain(bin.path().as_os_str(), Some(logs.path()), repo.path(), 2500).unwrap();
         assert_eq!(picked[0].spec, "agy");
+    }
+
+    #[test]
+    fn agents_not_signed_in_move_to_end_for_a_day_and_an_untried_one_is_named() {
+        let bin = tempfile::tempdir().unwrap();
+        for name in ["agy", "cursor-agent", "claude"] {
+            fake_agent(bin.path(), name);
+        }
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+        let logs = tempfile::tempdir().unwrap();
+        write_run(
+            logs.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 1000, "ended": 1100, "finished": true,
+                "accepted": false, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["agy", "cursor-agent"],
+                "stages": [
+                    { "agent": "agy", "needs_sign_in": true },
+                    { "agent": "cursor-agent", "needs_sign_in": true },
+                ],
+            }),
+        );
+        let picked =
+            pick_chain(bin.path().as_os_str(), Some(logs.path()), repo.path(), 2000).unwrap();
+        assert_eq!(
+            picked.iter().map(|p| p.spec.as_str()).collect::<Vec<_>>(),
+            vec!["claude", "agy"]
+        );
+        assert_eq!(
+            untried_agent(
+                bin.path().as_os_str(),
+                Some(logs.path()),
+                &["agy", "cursor-agent"],
+                2000
+            )
+            .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            untried_agent(
+                bin.path().as_os_str(),
+                Some(logs.path()),
+                &["agy", "claude"],
+                2000
+            ),
+            None
+        );
+        // A day later they are back in the usual order.
+        let picked = pick_chain(
+            bin.path().as_os_str(),
+            Some(logs.path()),
+            repo.path(),
+            1100 + 24 * 3600,
+        )
+        .unwrap();
+        assert_eq!(
+            picked.iter().map(|p| p.spec.as_str()).collect::<Vec<_>>(),
+            vec!["agy", "cursor-agent"]
+        );
     }
 
     #[test]

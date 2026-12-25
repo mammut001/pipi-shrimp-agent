@@ -1039,32 +1039,6 @@ async fn real_main(cli: Cli) -> i32 {
             };
             let path = std::env::var_os("PATH").unwrap_or_default();
             let log_root = pipishrimp_cli::relay_log::default_root();
-            if !detached_child && is_bare {
-                if let Some(root) = log_root.as_deref() {
-                    if let Some(id) = relay_detach::same_task_running(root, &cwd, &task) {
-                        eprintln!("relay: {}", relay_detach::format_already_running(&id));
-                        std::process::exit(EXIT_USAGE);
-                    }
-                }
-            }
-            let (picked_chain, chain_from, picked_note) = if resume.is_none() && chain.is_none() {
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64);
-                match relay_defaults::pick_chain(&path, log_root.as_deref(), &cwd, now_secs) {
-                    Ok(picked) => {
-                        let specs = picked.iter().map(|p| p.spec.clone()).collect();
-                        let note = relay_defaults::format_picked(&picked);
-                        (Some(specs), Some("picked".to_string()), Some(note))
-                    }
-                    Err(e) => {
-                        eprintln!("relay: {e}");
-                        std::process::exit(EXIT_USAGE);
-                    }
-                }
-            } else {
-                (chain.clone(), Some("typed".to_string()), None)
-            };
             if !detached_child {
                 let can_detach = cfg!(unix) && log_root.is_some();
                 let (mode, warn_fg) = relay_detach::decide_mode(
@@ -1088,27 +1062,78 @@ async fn real_main(cli: Cli) -> i32 {
                     };
                     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
                     let child_args = relay_detach::build_child_args(&raw_args);
-                    let stdin_task = from_stdin.then_some(task);
                     let stop = std::sync::Arc::new(relay::StopFlag::new());
                     spawn_stop_flag_handler(stop.clone());
+                    let need_chain_check = resume.is_none() && chain.is_none();
                     let code = tokio::task::spawn_blocking(move || {
+                        let start_lock = if is_bare {
+                            let lock = match relay_detach::lock_start(&root, &cwd, &task, &stop) {
+                                Ok(lock) => lock,
+                                Err(sig_code) => return sig_code,
+                            };
+                            if let Some(id) = relay_detach::same_task_running(&root, &cwd, &task) {
+                                eprintln!("relay: {}", relay_detach::format_already_running(&id));
+                                return EXIT_USAGE;
+                            }
+                            lock
+                        } else {
+                            None
+                        };
+                        if need_chain_check {
+                            let now_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_secs() as i64);
+                            if let Err(e) =
+                                relay_defaults::pick_chain(&path, Some(&root), &cwd, now_secs)
+                            {
+                                eprintln!("relay: {e}");
+                                return EXIT_USAGE;
+                            }
+                        }
                         relay_detach::spawn_and_wait(
                             &mut std::io::stdout(),
                             &exe,
                             &child_args,
                             &root,
-                            stdin_task.as_deref(),
+                            from_stdin.then_some(task.as_str()),
                             &stop,
+                            start_lock,
                         )
                     })
                     .await
                     .unwrap_or(2);
                     std::process::exit(code);
                 }
+                if is_bare {
+                    if let Some(root) = log_root.as_deref() {
+                        if let Some(id) = relay_detach::same_task_running(root, &cwd, &task) {
+                            eprintln!("relay: {}", relay_detach::format_already_running(&id));
+                            std::process::exit(EXIT_USAGE);
+                        }
+                    }
+                }
                 if warn_fg {
                     println!("{}", relay_detach::FOREGROUND_NOTE);
                 }
             }
+            let (picked_chain, chain_from, picked_note) = if resume.is_none() && chain.is_none() {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                match relay_defaults::pick_chain(&path, log_root.as_deref(), &cwd, now_secs) {
+                    Ok(picked) => {
+                        let specs = picked.iter().map(|p| p.spec.clone()).collect();
+                        let note = relay_defaults::format_picked(&picked);
+                        (Some(specs), Some("picked".to_string()), Some(note))
+                    }
+                    Err(e) => {
+                        eprintln!("relay: {e}");
+                        std::process::exit(EXIT_USAGE);
+                    }
+                }
+            } else {
+                (chain.clone(), Some("typed".to_string()), None)
+            };
             let stop = std::sync::Arc::new(relay::StopFlag::new());
             spawn_relay_signal_handler(stop.clone());
             let code = if let Some(run_ref) = resume {

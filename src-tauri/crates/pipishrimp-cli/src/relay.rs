@@ -1117,6 +1117,22 @@ const CLAUDE_SIGN_IN_VARS: [&str; 3] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 
+/// Whether `reason` says that `agent` is not signed in on this machine.
+fn needs_sign_in(reason: &str, agent: &str) -> bool {
+    let low = reason.to_lowercase();
+    ["not signed in", "not logged in"]
+        .iter()
+        .any(|mark| low.contains(mark))
+        || (agent == "claude" && low.contains("please run /login"))
+}
+
+/// Printed before the Continue line when an untried agent is installed.
+fn note_untried<W: Write>(w: &mut W, note: &Option<String>) {
+    if let Some(line) = note {
+        let _ = writeln!(w, "{line}");
+    }
+}
+
 /// [`reason_hint`], asking `is_set` about the variables of the session relay runs in.
 fn reason_hint_with(
     reason: &str,
@@ -1126,11 +1142,7 @@ fn reason_hint_with(
     is_set: impl Fn(&str) -> bool,
 ) -> String {
     let low = reason.to_lowercase();
-    if ["not signed in", "not logged in"]
-        .iter()
-        .any(|mark| low.contains(mark))
-        || (agent == "claude" && low.contains("please run /login"))
-    {
+    if needs_sign_in(reason, agent) {
         let unpassed: Vec<&str> = CLAUDE_SIGN_IN_VARS
             .into_iter()
             .filter(|name| agent == "claude" && is_set(name))
@@ -2711,9 +2723,14 @@ fn run_inner_with_resume<W: Write>(
             0 => String::new(),
             n => format!(" and {n} more"),
         };
+        let fetch = if opts.unchecked {
+            ""
+        } else {
+            "; start --accept with `git submodule update --init` to fetch them"
+        };
         let _ = writeln!(
             w,
-            "note: submodules are not checked out in the relay worktree ({shown}{more}), and files written there are not on the relay branch; start --accept with `git submodule update --init` to fetch them"
+            "note: submodules are not checked out in the relay worktree ({shown}{more}), and files written there are not on the relay branch{fetch}"
         );
     }
     // A run killed while its agent worked never said this, and carrying over does not take it.
@@ -2850,6 +2867,12 @@ fn run_inner_with_resume<W: Write>(
     let mut last_stage_summary: Option<(&'static str, String, String)> = None;
     let mut last_accept_passed = false;
     let mut last_taken = true;
+    // Why the last stage's work was not taken.
+    let mut last_settle_note: Option<String> = None;
+    // Edits of the last stage inside a submodule or nested repository.
+    let mut last_nested: Vec<String> = Vec::new();
+    // Each stage's agent, and whether it failed because it was not signed in.
+    let mut stage_sign_ins: Vec<(&str, bool)> = Vec::new();
     // The last check passed on work that was not taken: why, and whether the commit failed.
     let mut passed_not_taken: Option<(String, bool)> = None;
     let mut acceptance_output = String::new();
@@ -2901,6 +2924,7 @@ fn run_inner_with_resume<W: Write>(
     let on_base = resume.is_none() || (unknown_resume && wt.changed_files().is_empty());
     // The check passed on carried-over work, and nobody knows whether it passes on the base.
     let mut carried_passes = false;
+    let from_unchecked = resume.as_ref().is_some_and(|p| p.from_unchecked);
     if opts.unchecked {
         for name in unlinked_dependencies(&wt, &prefix, &links) {
             let _ = writeln!(w, "{}", not_linked_note(&name));
@@ -4048,6 +4072,9 @@ fn run_inner_with_resume<W: Write>(
             let hint = reason_hint(reason, f.agent.binary, files, id);
             printable(&format!("note: {} said: {reason}{hint}", f.agent.binary))
         });
+        let signed_out = reason
+            .as_deref()
+            .is_some_and(|r| needs_sign_in(r, f.agent.binary));
         let third_party = f.agent.binary == "agy"
             && out_of_usage.as_deref().is_some_and(|m| {
                 let m = m.to_ascii_lowercase();
@@ -4255,6 +4282,8 @@ fn run_inner_with_resume<W: Write>(
             }
         };
         last_taken = taken;
+        last_settle_note = settle_note.clone();
+        stage_sign_ins.push((f.agent.binary, signed_out));
         last_accept_passed = stage_accepted;
         // A remote check ran on the relay branch, not on the work that was not taken.
         let checked_untaken = !taken && accept_host.is_none();
@@ -4412,11 +4441,17 @@ fn run_inner_with_resume<W: Write>(
         );
         let mut off_branch = Vec::new();
         if !nested.is_empty() {
+            let thanks = if opts.unchecked {
+                ""
+            } else {
+                "; the acceptance command may have passed only thanks to them"
+            };
             off_branch.push(format!(
-                "edits inside {} (a submodule or nested repository) are not on the relay branch; the acceptance command may have passed only thanks to them",
+                "edits inside {} (a submodule or nested repository) are not on the relay branch{thanks}",
                 some_of(&nested)
             ));
         }
+        last_nested = nested;
         if !accept_changed.is_empty() {
             // Or the next checkpoint would commit them as the next agent's work, a run that ends
             // here would carry them into a resume, and an accepted one would never be cleaned.
@@ -4477,6 +4512,9 @@ fn run_inner_with_resume<W: Write>(
                 if let Some(obj) = info.as_object_mut() {
                     obj.insert("not_checked".to_string(), json!(true));
                 }
+            }
+            if let (true, Some(obj)) = (signed_out, info.as_object_mut()) {
+                obj.insert("needs_sign_in".to_string(), json!(true));
             }
             note_after_review(&mut info, after_review);
             if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
@@ -4666,10 +4704,44 @@ fn run_inner_with_resume<W: Write>(
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
     let mut cautions: Vec<String> = Vec::new();
+    // Every agent of a picked chain was not signed in: name one that was not tried.
+    let all_signed_out = !accepted
+        && opts.chain_from.as_deref() == Some("picked")
+        && !stage_sign_ins.is_empty()
+        && stage_sign_ins.iter().all(|(_, signed_out)| *signed_out)
+        && chain.iter().all(|(c, _)| {
+            stage_sign_ins
+                .iter()
+                .any(|(agent, _)| *agent == c.agent.binary)
+        });
+    let untried = log
+        .as_ref()
+        .and_then(|l| l.id())
+        .filter(|_| all_signed_out)
+        .and_then(|id| {
+            let tried: Vec<&str> = chain.iter().map(|(c, _)| c.agent.binary).collect();
+            crate::relay_defaults::untried_agent(
+                path_var,
+                opts.log_root.as_deref(),
+                &tried,
+                (clock.now_secs)(),
+            )
+            .map(|agent| {
+                format!(
+                    "Not tried: {agent} is installed too. Go on with it: pipishrimp relay --resume {id} --detach --chain {agent}"
+                )
+            })
+        });
     if accepted {
         if base_passes {
             cautions.push(
                 "the acceptance command already passes before any agent ran, so a pass will not show the task was done"
+                    .to_string(),
+            );
+        }
+        if carried_passes && from_unchecked {
+            cautions.push(
+                "the acceptance command already passed on the carried-over work and was never run without the change, so a pass may not show that the task was done"
                     .to_string(),
             );
         }
@@ -4718,6 +4790,11 @@ fn run_inner_with_resume<W: Write>(
             if !settings_changed.is_empty() {
                 cautions.push(settings_sentence("this run", &settings_changed));
             }
+        } else if !last_nested.is_empty() {
+            cautions.push(format!(
+                "edits inside {} (a submodule or nested repository) are not on the relay branch",
+                some_of(&last_nested)
+            ));
         }
         if let Some(log) = log.as_mut() {
             if not_checked_settled {
@@ -4795,11 +4872,42 @@ fn run_inner_with_resume<W: Write>(
             return 3;
         }
         let has_diff = !branch_unchanged(&wt, normalized.as_deref(), None);
-        if !has_diff {
+        if !last_taken {
+            let (agent, how) = match &last_stage_summary {
+                Some((agent, how, _)) => (*agent, printable(how)),
+                None => ("the agent", "did not finish".to_string()),
+            };
+            let note = last_settle_note.as_deref().unwrap_or_default();
+            let why = printable(note.strip_prefix("note: ").unwrap_or(note));
             let _ = writeln!(
                 w,
-                "\nNo agent changed a file, so there is nothing to review."
+                "\nNot finished: {agent} {how}, but its work is not on {branch}: {why}\n\
+                 Look in the worktree: {work}"
             );
+            if has_diff {
+                let _ = writeln!(
+                    w,
+                    "Review:  git diff {base}..{branch}   (what the stages before it left)"
+                );
+            }
+            note_log(w, &log);
+            note_untried(w, &untried);
+            note_continue(w, &log);
+            return 1;
+        }
+        if !has_diff {
+            if last_nested.is_empty() {
+                let _ = writeln!(
+                    w,
+                    "\nNo agent changed a file, so there is nothing to review."
+                );
+            } else {
+                let _ = writeln!(
+                    w,
+                    "\nNothing is on {branch}: the edits are inside {} (a submodule or nested repository) in the worktree {work}",
+                    some_of(&last_nested)
+                );
+            }
             if let Some((agent, _, final_answer)) = &last_stage_summary {
                 let shown = tail(printable(final_answer).trim(), 600);
                 if !shown.is_empty() {
@@ -4810,6 +4918,7 @@ fn run_inner_with_resume<W: Write>(
                 }
             }
             note_log(w, &log);
+            note_untried(w, &untried);
             note_continue(w, &log);
             return 1;
         }
@@ -4823,6 +4932,7 @@ fn run_inner_with_resume<W: Write>(
             );
             note_unsigned(w, &wt);
             note_log(w, &log);
+            note_untried(w, &untried);
             note_continue(w, &log);
             return 1;
         }
@@ -4835,6 +4945,7 @@ fn run_inner_with_resume<W: Write>(
             "\nNot finished: {agent} {how}. Its work is on {branch}, not checked."
         );
         note_log(w, &log);
+        note_untried(w, &untried);
         note_continue(w, &log);
         return 1;
     }
@@ -4893,6 +5004,7 @@ fn run_inner_with_resume<W: Write>(
         );
         note_unsigned(w, &wt);
         note_log(w, &log);
+        note_untried(w, &untried);
         note_continue(w, &log);
         1
     } else if let Some((why, commit_failed)) = &passed_not_taken {
@@ -4907,6 +5019,7 @@ fn run_inner_with_resume<W: Write>(
             let _ = writeln!(w, "Branch and worktree were kept: {branch} ({work})");
         }
         note_log(w, &log);
+        note_untried(w, &untried);
         note_continue(w, &log);
         1
     } else if let Some((agent, how)) = &unproven {
@@ -4920,6 +5033,7 @@ fn run_inner_with_resume<W: Write>(
         );
         note_unsigned(w, &wt);
         note_log(w, &log);
+        note_untried(w, &untried);
         note_continue(w, &log);
         1
     } else {
@@ -4943,6 +5057,7 @@ fn run_inner_with_resume<W: Write>(
             }
         }
         note_log(w, &log);
+        note_untried(w, &untried);
         note_continue(w, &log);
         1
     }

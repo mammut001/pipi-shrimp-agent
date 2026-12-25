@@ -557,3 +557,64 @@ fn detached_stop_and_stdin_pipe() {
     );
     std::fs::write(&release, "go").unwrap();
 }
+
+#[test]
+fn two_simultaneous_bare_starts_run_one_agent() {
+    let e = Env::new();
+    let ctrl = tempfile::tempdir().unwrap();
+    let started_file = ctrl.path().join("started");
+    let release = ctrl.path().join("release");
+    e.stand_in(
+        "agy",
+        &format!(
+            "printf 'x\\n' >> '{}'; while [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt",
+            started_file.display(),
+            release.display()
+        ),
+    );
+
+    let spawn = || {
+        e.cmd(&["relay", "fix state.txt together"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let c1 = spawn();
+    let c2 = spawn();
+    let results: Vec<(i32, String, String)> = [c1, c2]
+        .into_iter()
+        .map(|c| {
+            let out = c.wait_with_output().unwrap();
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        })
+        .collect();
+    let started: Vec<_> = results.iter().filter(|(code, _, _)| *code == 0).collect();
+    let refused: Vec<_> = results.iter().filter(|(code, _, _)| *code == 2).collect();
+    assert_eq!(started.len(), 1, "results: {results:?}");
+    assert_eq!(refused.len(), 1, "results: {results:?}");
+
+    let id = find_id(&started[0].1).to_string();
+    assert!(
+        refused[0]
+            .2
+            .contains(&format!("relay: this task is already running as {id}.")),
+        "refused stderr:\n{}",
+        refused[0].2
+    );
+
+    std::fs::write(&release, "go").unwrap();
+    let (wcode, wout, werr) = e.run(&["relay-wait", &id, "--max", "30"]);
+    assert_eq!(wcode, 3, "stdout:\n{wout}\nstderr:\n{werr}");
+    assert_eq!(
+        std::fs::read_to_string(&started_file)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}

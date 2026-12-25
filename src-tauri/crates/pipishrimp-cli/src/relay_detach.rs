@@ -3,6 +3,8 @@
 use crate::relay::StopFlag;
 use crate::relay_log;
 use serde_json::Value;
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,6 +25,125 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long the parent waits for the child to exit after forwarding SIGTERM.
 #[cfg(unix)]
 const FORWARD_GRACE: Duration = Duration::from_secs(15);
+/// Poll interval while waiting for another bare start's `flock`.
+#[cfg(unix)]
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Exclusive `flock` held while checking for a duplicate bare run and waiting for the
+/// detached child to write its `run.json` (or exit). Dropping it releases the lock.
+#[cfg(unix)]
+pub struct StartLock {
+    _file: std::fs::File,
+}
+
+#[cfg(not(unix))]
+pub struct StartLock;
+
+/// Deterministic 128-bit FNV-1a hash so separate invocations pick the same lock file name.
+#[cfg(unix)]
+fn fnv1a_128(parts: &[&[u8]]) -> u128 {
+    const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET;
+    for &part in parts {
+        for &byte in part {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    hash
+}
+
+#[cfg(unix)]
+fn start_lock_path(root: &Path, repo: &Path, task: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let repo_bytes = repo.as_os_str().as_bytes();
+    let repo_len = (repo_bytes.len() as u64).to_le_bytes();
+    let hash = fnv1a_128(&[&repo_len, repo_bytes, task.as_bytes()]);
+    // One byte of the hash: at most 256 files are ever left in `root`, and two tasks that share
+    // one only wait for each other's start.
+    root.join(format!("start-{:02x}.lock", hash & 0xff))
+}
+
+/// Take an exclusive `flock` on a private, close-on-exec file in `root` named from a hash of
+/// the repository's common git directory and `task`.
+///
+/// Returns `Err(sig_code)` if `stop` is triggered while waiting, `Ok(None)` when outside a git
+/// repository or when `flock` / opening the lock file fails, and `Ok(Some(lock))` while held.
+#[cfg(unix)]
+pub fn lock_start(
+    root: &Path,
+    cwd: &Path,
+    task: &str,
+    stop: &StopFlag,
+) -> Result<Option<StartLock>, i32> {
+    let Some(repo) = relay_log::common_dir(cwd) else {
+        return Ok(None);
+    };
+    if relay_log::make_private_dir(root).is_err() {
+        return Ok(None);
+    }
+    let path = start_lock_path(root, &repo, task);
+    lock_start_file(&path, stop, LOCK_POLL_INTERVAL)
+}
+
+#[cfg(unix)]
+fn lock_start_file(path: &Path, stop: &StopFlag, poll: Duration) -> Result<Option<StartLock>, i32> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is an open descriptor owned by `file`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags != -1 && (flags & libc::FD_CLOEXEC) == 0 {
+        // SAFETY: `fd` is owned by `file`; keeps the lock descriptor out of child processes.
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+    loop {
+        if let Some(code) = stop.exit_code() {
+            return Err(code);
+        }
+        // SAFETY: `fd` is an open descriptor owned by `file`.
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(StartLock { _file: file }));
+        }
+        let raw = std::io::Error::last_os_error().raw_os_error();
+        if raw == Some(libc::EWOULDBLOCK) || raw == Some(libc::EAGAIN) {
+            std::thread::sleep(poll);
+        } else if raw == Some(libc::EINTR) {
+            if let Some(code) = stop.exit_code() {
+                return Err(code);
+            }
+        } else {
+            // Some network file systems do not support flock; proceed without it.
+            return Ok(None);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn lock_start(
+    _root: &Path,
+    _cwd: &Path,
+    _task: &str,
+    _stop: &StopFlag,
+) -> Result<Option<StartLock>, i32> {
+    Ok(None)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
@@ -119,12 +240,32 @@ pub fn format_started(id: &str) -> String {
     )
 }
 
-/// Scan `root` for a run directory whose `run.json` records `pid == child_pid`.
+/// Collect directory names currently in `root` so a spawned child cannot match an older
+/// record whose pid was reused by the OS.
+#[cfg(unix)]
+fn existing_run_dirs(root: &Path) -> HashSet<OsString> {
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name())
+        .collect()
+}
+
+/// Scan `root` for a run directory not in `skip` whose `run.json` records `pid == child_pid`.
 /// Never writes to any record or takes a lock.
 #[cfg(unix)]
-fn find_run_for_pid(root: &Path, child_pid: u32) -> Option<(PathBuf, String)> {
+fn find_run_for_pid(
+    root: &Path,
+    child_pid: u32,
+    skip: &HashSet<OsString>,
+) -> Option<(PathBuf, String)> {
     let rd = std::fs::read_dir(root).ok()?;
     for entry in rd.flatten() {
+        if skip.contains(&entry.file_name()) {
+            continue;
+        }
         let dir = entry.path();
         if !dir.is_dir() {
             continue;
@@ -203,7 +344,8 @@ fn exit_code_of(status: std::process::ExitStatus) -> i32 {
 
 /// Spawn `exe` with `child_args` in its own session, redirecting stdout and stderr to a private
 /// `start-<pid>-<nanos>.log` file that is renamed to `<run dir>/output.log` once `run.json` shows
-/// the child's pid.
+/// the child's pid. Holds `start_lock` (when provided) until the child's record is found or the
+/// child has ended.
 #[cfg(unix)]
 pub fn spawn_and_wait<W: Write>(
     out: &mut W,
@@ -212,6 +354,7 @@ pub fn spawn_and_wait<W: Write>(
     log_root: &Path,
     stdin_task: Option<&str>,
     stop: &StopFlag,
+    start_lock: Option<StartLock>,
 ) -> i32 {
     spawn_and_wait_with(
         out,
@@ -220,6 +363,7 @@ pub fn spawn_and_wait<W: Write>(
         log_root,
         stdin_task,
         stop,
+        start_lock,
         LIVE_WAIT,
         RECORD_WAIT,
         POLL_INTERVAL,
@@ -235,6 +379,7 @@ fn spawn_and_wait_with<W: Write>(
     log_root: &Path,
     stdin_task: Option<&str>,
     stop: &StopFlag,
+    mut start_lock: Option<StartLock>,
     live_wait: Duration,
     record_wait: Duration,
     poll: Duration,
@@ -256,6 +401,7 @@ fn spawn_and_wait_with<W: Write>(
     };
     drop(file);
 
+    let existing = existing_run_dirs(log_root);
     let mut cmd = Command::new(exe);
     cmd.args(child_args)
         .stdout(Stdio::from(stdout_file))
@@ -299,25 +445,28 @@ fn spawn_and_wait_with<W: Write>(
     let mut forwarded: Option<(i32, Instant)> = None;
 
     let try_attach_record = |found: &mut Option<(PathBuf, String, Instant)>,
-                             log_path: &mut PathBuf| {
+                             log_path: &mut PathBuf,
+                             start_lock: &mut Option<StartLock>| {
         if found.is_some() {
             return;
         }
-        if let Some((dir, id)) = find_run_for_pid(log_root, child_pid) {
+        if let Some((dir, id)) = find_run_for_pid(log_root, child_pid, &existing) {
             let target = dir.join("output.log");
             if std::fs::rename(&start_log, &target).is_ok() {
                 *log_path = target;
             }
             *found = Some((dir, id, Instant::now()));
+            drop(start_lock.take());
         }
     };
 
     loop {
-        try_attach_record(&mut found, &mut log_path);
+        try_attach_record(&mut found, &mut log_path, &mut start_lock);
 
         match child.try_wait() {
             Ok(Some(status)) => {
-                try_attach_record(&mut found, &mut log_path);
+                try_attach_record(&mut found, &mut log_path, &mut start_lock);
+                drop(start_lock.take());
                 let _ = write_file_contents(out, &log_path);
                 if found.is_none() {
                     let _ = std::fs::remove_file(&start_log);
@@ -377,6 +526,7 @@ pub fn spawn_and_wait<W: Write>(
     _log_root: &Path,
     _stdin_task: Option<&str>,
     _stop: &StopFlag,
+    _start_lock: Option<StartLock>,
 ) -> i32 {
     eprintln!("relay: detached mode is not supported on this platform");
     2
@@ -534,5 +684,80 @@ mod tests {
             .to_string_lossy()
             .starts_with("start-"));
         assert!(relay_log::try_runs(logs.path()).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_run_for_pid_skips_preexisting_record_with_same_pid() {
+        use serde_json::json;
+        let logs = tempfile::tempdir().unwrap();
+        let child_pid = 42_424u32;
+        let write = |id: &str, v: Value| {
+            let d = logs.path().join(id);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("run.json"), v.to_string()).unwrap();
+        };
+        write(
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": relay_log::now(), "pid": child_pid,
+                "finished": true, "accepted": true,
+            }),
+        );
+        let before = existing_run_dirs(logs.path());
+        assert_eq!(find_run_for_pid(logs.path(), child_pid, &before), None);
+
+        write(
+            "relay-2-0-0",
+            json!({
+                "id": "relay-2-0-0", "started": relay_log::now(), "pid": child_pid,
+                "finished": false,
+            }),
+        );
+        assert_eq!(
+            find_run_for_pid(logs.path(), child_pid, &before),
+            Some((logs.path().join("relay-2-0-0"), "relay-2-0-0".to_string()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_lock_is_private_cloexec_ignored_and_interruptible() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let logs = tempfile::tempdir().unwrap();
+        let p1 = start_lock_path(logs.path(), Path::new("/repo/a"), "fix bug");
+        let p2 = start_lock_path(logs.path(), Path::new("/repo/a"), "fix bug");
+        let p3 = start_lock_path(logs.path(), Path::new("/repo/a"), "other bug");
+        let p4 = start_lock_path(logs.path(), Path::new("/repo/b"), "fix bug");
+        assert_eq!(p1, p2);
+        assert_ne!(p1, p3);
+        assert_ne!(p1, p4);
+        let name = p1.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("start-") && name.ends_with(".lock"));
+
+        let running = StopFlag::new();
+        let lock = lock_start_file(&p1, &running, Duration::from_millis(5))
+            .unwrap()
+            .expect("first lock should succeed");
+        let mode = std::fs::metadata(&p1).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // SAFETY: `lock._file` owns the descriptor.
+        let fd_flags = unsafe { libc::fcntl(lock._file.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+        assert!(relay_log::try_runs(logs.path()).unwrap().is_empty());
+
+        let stopped = StopFlag::new();
+        stopped.request(143);
+        assert_eq!(
+            lock_start_file(&p1, &stopped, Duration::from_millis(5)).err(),
+            Some(143)
+        );
+
+        drop(lock);
+        assert!(lock_start_file(&p1, &running, Duration::from_millis(5))
+            .unwrap()
+            .is_some());
     }
 }
