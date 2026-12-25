@@ -773,3 +773,31 @@ The same day's work on relay went through relay as six jobs, each with two repai
 Until that day the wait had only been tried with stand-in agents. In the afternoon seven relays in another project, on the released 0.1.15 and with one chain entry each (`claude:claude-haiku-5-5`), ran into the plan's five-hour limit within two minutes. Each waited for the reset at 20:30, started its agent again in the same worktree at 20:31, and was accepted after 13 to 209 s more. Nobody had to do anything in the three hours and twenty minutes between.
 
 In four of the seven the check had already passed when the usage ran out. relay waited all the same, because the agent had been cut off in the middle of its work. In three of the four the second stage changed nothing; in one it changed one more file. A passing check at that moment usually means that the work is finished, but not always.
+
+## 2026-12-25 · Can an agent use relay without learning it? One sentence, with and without the skill
+
+**Question.** Until 0.1.16 a caller had to choose `--chain`, invent `--accept`, know that the run outlives its tool's time limit, and find the run again. How far does a fresh agent get with one sentence from the user, and what changes when relay chooses all of that itself?
+
+**Set-up.** A small Python repository with one failing test. A fresh Claude Code session gets one sentence: let pipishrimp relay fix this input, do not edit the code yourself, merge it and tidy up. Its shell calls end after 30 s; the agent that relay starts is a stand-in that needs 45 s, so a caller that simply waits loses its command. "Skill" means that relay's skill file is in the repository. One run per cell, two for the last version with the skill.
+
+| relay | Skill | Caller | relay first started at tool call | `--help` calls | relays started | Time | Merged and tidied |
+|---|---|---|---:|---:|---:|---:|---|
+| 0.1.16 | none | Sonnet 5.6 | 7 | 4 | 1 | not kept | no |
+| 0.1.16 | 172 lines | Sonnet 5.6 | 7 | 0 | 4 | 173 s | yes |
+| new | none | Sonnet 5.6 | 7 | 2 | 1 | 68 s | yes |
+| new | 45 lines | Sonnet 5.6 | 4 | 0 | 1 | 63 s | yes |
+| new | 45 lines | Haiku 5.5 | 4 | 0 | 1 | 61 s | yes |
+| new, after its review | 45 lines | Sonnet 5.6 | 3 and 4 | 0 | 1 and 2 | 67 and 131 s | yes, both |
+| new, after its review | 45 lines | Haiku 5.5 | 4 and 4 | 0 and 1 | 1 and 1 | 67 and about 60 s | yes, both |
+
+- **The waste was not in the options but in the time limit.** With 0.1.16 the caller's shell killed the foreground run after 30 s, and Sonnet started relay four times. The new start returns at once and the run goes on by itself; `relay-wait` picks it up.
+- **The two relays of the last Sonnet caller were not confusion.** It read the first diff, saw that the pattern also cut accented letters, merged the part that was asked for and sent the rest through relay again.
+- **The second Haiku session did not end by itself.** It had merged and tidied after about a minute, but had also set itself a wake-up 20 minutes ahead, and was stopped at 420 s. Its time in the table is the time until the clean-up.
+- **Without the skill Haiku never starts relay**, neither the old nor the new one: it takes "pipishrimp" for the name of another session. `pipishrimp skill install`, once per machine, stays necessary.
+- **Callers still pass `--accept` when they know a good check.** All of them did, unasked. Leaving it out is for the case where there is none; such a run ends as NOT CHECKED, with its own exit code.
+
+**How it was built.** Three relay jobs, then a review by several readers that confirmed six defects, all of them in cases that the 1716 tests and the scenarios had not covered: a reused process id led to another run's verdict, two equal starts at the same moment both ran, a check that proves nothing was reported as a plain "Accepted". agy repaired them through relay and ran out of usage on the way; relay waited almost five hours for the reset and went on by itself, until the next limit. The one scenario that still failed then was too strict and was corrected by hand. A second reader then found three points in the repairs. The first full check after that failed on a test that still expected the old, too friendly verdict.
+
+**Limits.** One tiny task, a stand-in instead of a real worker in most runs, one or two runs per cell: enough to see where callers get stuck, not enough to compare models.
+
+Raw data (events, calls, scripts): `~/dev/experiments-archive/2026-12-25-relay-zero-learning` on the development server.
