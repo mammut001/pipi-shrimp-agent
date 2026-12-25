@@ -7,8 +7,8 @@
 //!
 //! The logs hold the user's task text and whatever the agents printed, so they stay on this machine
 //! (owner-only permissions), each log keeps at most its last 1 MiB, and the newest [`KEEP_RUNS`]
-//! runs are kept in full, as is a run that was not accepted and ended less than 2 days ago (it can
-//! still be resumed). An older run whose worktree is still on disk keeps only `run.json`
+//! runs are kept in full, as is any run that ended less than 2 days ago (it can
+//! still be reviewed or resumed). An older run whose worktree is still on disk keeps only `run.json`
 //! (`logs_pruned`) so `relay-clean` can still find it; once that directory is gone the record goes.
 //! At most [`MAX_RUN_RECORDS`] records are kept. While a stage is running, `stageN.events.jsonl`
 //! collects that agent's stdout as it arrives (thinking lines left out, the first 8 MiB) and
@@ -62,7 +62,7 @@ pub(crate) fn now() -> u64 {
 
 pub use pipishrimp_core::agent_stream::usage_limit_line;
 
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -226,6 +226,15 @@ impl RunLog {
         self.save();
     }
 
+    /// The lines this run added to `.git/info/exclude`.
+    pub(crate) fn excluded(&self) -> Vec<&str> {
+        let list = self.run["excluded"].as_array();
+        list.into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    }
+
     /// Twice the stage limit, when the last recorded stage was stopped at it.
     pub fn longer_stage_timeout(&self) -> Option<u64> {
         let last = self.run["stages"].as_array()?.last()?;
@@ -320,6 +329,8 @@ impl RunLog {
             tool_calls: 0,
             event_bytes: 0,
             last_write: Instant::now(),
+            doing: None,
+            doing_changed: false,
             child: Rc::default(),
         };
         let _ = write_private(&stage.events_path, "");
@@ -354,6 +365,8 @@ impl RunLog {
             tool_calls: 0,
             event_bytes: 0,
             last_write: Instant::now(),
+            doing: None,
+            doing_changed: false,
             child: Rc::default(),
         };
         let _ = write_private(&live.events_path, "");
@@ -382,6 +395,9 @@ pub struct LiveStage {
     tool_calls: usize,
     event_bytes: u64,
     last_write: Instant,
+    /// What `relay-status` says instead of `last_action`, and whether that was written yet.
+    doing: Option<String>,
+    doing_changed: bool,
     /// The agent's process group and its leader's start time, once it has started.
     child: Rc<OnceCell<(u32, String)>>,
 }
@@ -404,6 +420,14 @@ impl LiveStage {
         });
     }
 
+    /// Set before [`LiveStage::line`], which writes it.
+    pub fn doing(&mut self, doing: Option<String>) {
+        if doing != self.doing {
+            self.doing = doing;
+            self.doing_changed = true;
+        }
+    }
+
     /// One raw stdout line of the agent, plus what it is doing now.
     ///
     /// `live.json` is rewritten at once when `last_action` changes, and otherwise at most once a
@@ -422,7 +446,8 @@ impl LiveStage {
         self.last_action = action;
         self.tool_calls = tool_calls;
         self.last_event = now();
-        if changed || self.last_write.elapsed() >= Duration::from_secs(1) {
+        let redo = std::mem::take(&mut self.doing_changed);
+        if changed || redo || self.last_write.elapsed() >= Duration::from_secs(1) {
             self.write_live();
         }
     }
@@ -454,6 +479,9 @@ impl LiveStage {
             obj.insert("repair_max".to_string(), json!(max));
         }
         if let Some(obj) = body.as_object_mut() {
+            if let Some(doing) = &self.doing {
+                obj.insert("doing".to_string(), json!(doing));
+            }
             if let Some(n) = self.review {
                 obj.insert("review".to_string(), json!(n));
             }
@@ -1010,7 +1038,7 @@ impl Here {
     }
 }
 
-fn result_word(r: &Value) -> &'static str {
+pub(crate) fn result_word(r: &Value) -> &'static str {
     match (r["finished"].as_bool(), r["accepted"].as_bool()) {
         (Some(true), Some(true)) if r["cautions"].as_array().is_some_and(|c| !c.is_empty()) => {
             "accepted (!)"
@@ -1025,6 +1053,61 @@ fn result_word(r: &Value) -> &'static str {
             None => "unfinished",
         },
     }
+}
+
+/// The run that went on from `id` with `--resume`, directly or through others: an accepted one,
+/// else a running one, else the newest that names `id` itself. `all` is newest first.
+pub(crate) fn continuation<'a>(all: &'a [Value], id: &str) -> Option<&'a Value> {
+    let mut later: Vec<&Value> = Vec::new();
+    let mut parents = vec![id];
+    while let Some(parent) = parents.pop() {
+        for r in all
+            .iter()
+            .filter(|r| r["resumed_from"].as_str() == Some(parent))
+        {
+            let Some(next) = r["id"].as_str() else {
+                continue;
+            };
+            if next != id && !later.iter().any(|l| l["id"] == r["id"]) {
+                later.push(r);
+                parents.push(next);
+            }
+        }
+    }
+    let word = |wanted: &str| {
+        later
+            .iter()
+            .find(|r| result_word(r).starts_with(wanted))
+            .copied()
+    };
+    word("accepted")
+        .or_else(|| word("running"))
+        .or_else(|| all.iter().find(|r| r["resumed_from"].as_str() == Some(id)))
+}
+
+/// The id to show in place of the result of a run that did not get there and was continued.
+pub(crate) fn continued_as<'a>(all: &'a [Value], run: &Value) -> Option<&'a str> {
+    if matches!(result_word(run), "accepted" | "accepted (!)" | "running") {
+        return None;
+    }
+    continuation(all, run["id"].as_str()?)?["id"].as_str()
+}
+
+/// [`result_word`], or where the run was continued.
+fn shown_result(all: &[Value], run: &Value) -> String {
+    match continued_as(all, run) {
+        Some(id) => format!("continued as {}", one_line(id, 200)),
+        None => result_word(run).to_string(),
+    }
+}
+
+/// The record as `--json` prints it.
+fn with_continuation(all: &[Value], run: &Value) -> Value {
+    let mut out = run.clone();
+    if let Some(id) = continued_as(all, run) {
+        out["continued_as"] = json!(id);
+    }
+    out
 }
 
 /// One run by exact id, branch name, the id without `relay-`, a unique prefix of an id, or `last`
@@ -1121,13 +1204,12 @@ pub fn show<W: Write>(
         }
         // Records past the newest KEEP_RUNS still exist when their worktree does. The list
         // stays short; the count is what tells the user to run relay-clean.
-        let older_with_worktree = all
-            .iter()
-            .skip(KEEP_RUNS)
-            .filter(|r| worktree_exists(r))
-            .count();
         if json_out {
-            let listed: Vec<Value> = all.into_iter().take(KEEP_RUNS).collect();
+            let listed: Vec<Value> = all
+                .iter()
+                .take(KEEP_RUNS)
+                .map(|r| with_continuation(&all, r))
+                .collect();
             let _ = writeln!(w, "{}", Value::Array(listed));
             return 0;
         }
@@ -1155,12 +1237,27 @@ pub fn show<W: Write>(
                 "{}  {:>8}  {:<12} {:<22} {:<16} {}",
                 r["id"].as_str().unwrap_or("?"),
                 ago(r["started"].as_u64().unwrap_or(0)),
-                result_word(r),
+                shown_result(&all, r),
                 one_line(&chain, usize::MAX),
                 if repo.is_empty() { "-" } else { &repo },
                 one_line(r["task"].as_str().unwrap_or(""), 50)
             );
         }
+        let older: Vec<&str> = all
+            .iter()
+            .skip(KEEP_RUNS)
+            .filter(|r| worktree_exists(r))
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        // Only what `relay-clean` would take without options.
+        let older_with_worktree = if older.is_empty() {
+            0
+        } else {
+            crate::relay_clean::plan(root, crate::relay_clean::DEFAULT_DAYS)
+                .iter()
+                .filter(|p| p.remove_worktree.is_some() && older.contains(&p.id.as_str()))
+                .count()
+        };
         if older_with_worktree > 0 {
             let (runs_word, have) = if older_with_worktree == 1 {
                 ("run", "has")
@@ -1186,7 +1283,7 @@ pub fn show<W: Write>(
         }
     };
     if json_out {
-        let _ = writeln!(w, "{r}");
+        let _ = writeln!(w, "{}", with_continuation(&all, r));
         return 0;
     }
     let dir = root.join(r["id"].as_str().unwrap_or(""));
@@ -1198,7 +1295,7 @@ pub fn show<W: Write>(
         w,
         "run      {}  ({}){version}",
         r["id"].as_str().unwrap_or("?"),
-        result_word(r)
+        shown_result(&all, r)
     );
     if let Some(from) = r["resumed_from"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(w, "resumed from {}", one_line(from, 200));
@@ -1283,6 +1380,8 @@ pub fn show<W: Write>(
             "PASSED, but the work is not on the relay branch".to_string()
         } else if let Some(why) = s["accept_unavailable"].as_str().filter(|s| !s.is_empty()) {
             format!("UNAVAILABLE ({})", one_line(&printable(why), 120))
+        } else if let Some(why) = s["accept_error"].as_str().filter(|s| !s.is_empty()) {
+            format!("could not run ({})", one_line(&printable(why), 120))
         } else if s["accept_timed_out"].as_bool() == Some(true) {
             "FAILED (stopped at the time limit; see --accept-timeout)".to_string()
         } else {
@@ -2388,6 +2487,31 @@ mod tests {
             true,
         );
         write_run(root.path(), "old-gone", 2, "/no/such", true, None, true);
+        // One relay-clean keeps (its repository is not found) is not counted.
+        let kept = tempfile::tempdir().unwrap();
+        let kept = kept.path().to_string_lossy();
+        write_run(root.path(), "old-kept", 4, &kept, true, None, true);
+        let repo = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@t"],
+            &["config", "user.name", "t"],
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        ] {
+            git(repo.path(), args);
+        }
+        let removable = |id: &str, wt: &Path| {
+            let path = wt.join("wt");
+            let branch = format!("relay/{id}");
+            let at = path.to_str().unwrap();
+            git(repo.path(), &["worktree", "add", "-q", "-b", &branch, at]);
+            let record = root.path().join(id).join("run.json");
+            let mut v = read_json(&record);
+            v["repo"] = json!(repo.path().display().to_string());
+            v["worktree"] = json!(at);
+            std::fs::write(record, v.to_string()).unwrap();
+        };
+        removable("old-wt", wt.path());
 
         let mut out = Vec::new();
         assert_eq!(
@@ -2414,6 +2538,7 @@ mod tests {
             None,
             true,
         );
+        removable("old-wt-2", wt2.path());
         let mut out = Vec::new();
         assert_eq!(
             show(&mut out, root.path(), Path::new(""), None, false, false),
@@ -2799,6 +2924,20 @@ mod tests {
                 "repair_max": 2,
             }),
         );
+        log.stage(
+            3,
+            "",
+            "",
+            "",
+            json!({
+                "agent": "agy",
+                "how": "finished",
+                "secs": 3,
+                "files": 1,
+                "accepted": false,
+                "accept_error": "\u{1b}[31mno such directory\u{1b}[0m",
+            }),
+        );
         log.set("accept_error", json!("\u{1b}[31mssh exited 255\u{1b}[0m"));
         log.finish(false);
         let mut out = Vec::new();
@@ -2821,6 +2960,10 @@ mod tests {
         );
         assert!(text.contains("(repair 1/2)"), "{text}");
         assert!(text.contains("UNAVAILABLE (ssh exited 255)"), "{text}");
+        assert!(
+            text.contains("acceptance: could not run (no such directory)"),
+            "{text}"
+        );
     }
 
     #[test]

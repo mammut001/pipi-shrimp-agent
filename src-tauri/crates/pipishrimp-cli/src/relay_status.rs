@@ -13,7 +13,7 @@ use pipishrimp_core::external::git as git_in_repo;
 use serde_json::{json, Value};
 
 use crate::relay_log::{
-    ago, alive, compact_duration, is_interrupted, now, one_line, pick_run, repo_name,
+    ago, alive, compact_duration, continued_as, is_interrupted, now, one_line, pick_run, repo_name,
     still_running, try_runs, Here, RunPick,
 };
 
@@ -105,7 +105,16 @@ pub fn show<W: Write>(
         }
         return 0;
     }
-    let views: Vec<View> = chosen.iter().map(|r| view(root, r)).collect();
+    let views: Vec<View> = chosen
+        .iter()
+        .map(|r| {
+            let mut v = view(root, r);
+            if let Some(id) = continued_as(&all, r) {
+                v.json["continued_as"] = json!(id);
+            }
+            v
+        })
+        .collect();
     if json_out {
         let _ = writeln!(
             w,
@@ -164,6 +173,8 @@ struct View {
     waiting_until: Option<String>,
     /// Message recorded when the run finished out of usage.
     out_of_usage_msg: Option<String>,
+    /// The live agent's `doing`, said instead of its last action.
+    doing: Option<String>,
     /// The check host and for how long, while the check waits for another relay's.
     lock_wait: Option<(String, u64)>,
     /// The process group that outlived its relay, and whether it is the agent or the check.
@@ -484,6 +495,10 @@ fn view(root: &Path, run: &Value) -> View {
         waiting_agent,
         waiting_until,
         out_of_usage_msg,
+        doing: live
+            .as_ref()
+            .and_then(|l| l["doing"].as_str())
+            .map(str::to_string),
         lock_wait,
         orphan,
     }
@@ -700,15 +715,22 @@ fn write_line<W: Write>(w: &mut W, v: &View) {
         .orphan
         .map(|(pgid, what)| format!("  {what} still running: kill -- -{pgid}"))
         .unwrap_or_default();
+    let continued = v.json["continued_as"]
+        .as_str()
+        .map(|next| format!("  continued as {}", one_line(next, 200)))
+        .unwrap_or_default();
     let _ = writeln!(
         w,
-        "{id}  {elapsed}  {stage}{repo}  files changed {files}{quiet}{waiting}{orphan}"
+        "{id}  {elapsed}  {stage}{repo}  files changed {files}{quiet}{waiting}{orphan}{continued}"
     );
 }
 
 fn write_text<W: Write>(w: &mut W, v: &View) {
     let id = v.json["id"].as_str().unwrap_or("?");
-    let state = v.json["state"].as_str().unwrap_or("?");
+    let state = match v.json["continued_as"].as_str() {
+        Some(next) => format!("continued as {}", one_line(next, 200)),
+        None => v.json["state"].as_str().unwrap_or("?").to_string(),
+    };
     let elapsed = compact_duration(v.json["elapsed_secs"].as_u64().unwrap_or(0));
     let repo = in_repo(v);
     if v.starting {
@@ -819,6 +841,8 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
                 None => "checking the result".to_string(),
             }
         }
+    } else if let Some(doing) = &v.doing {
+        one_line(doing, 140)
     } else if let Some(action) = v.json["last_action"].as_str().filter(|s| !s.is_empty()) {
         // The age is when this action started, not when the stage did.
         let when = ago(v.action_since.or(v.stage_started).unwrap_or(0));
@@ -1315,6 +1339,20 @@ mod tests {
         let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
         let action_secs = rows[0]["action_secs"].as_u64().unwrap();
         assert!((200..=230).contains(&action_secs), "{action_secs}");
+
+        body["doing"] = json!("thinking, last: shell: cargo test");
+        std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).unwrap();
+        let mut out = Vec::new();
+        let which = Some("relay-2-4-0");
+        assert_eq!(
+            show(&mut out, root.path(), Path::new(""), which, false, false),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("doing    thinking, last: shell: cargo test\n"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -750,3 +750,26 @@ Times include the check.
 **Limits.** One repository, one supervisor who knew the list and judged the answers. The known defects were found by Claude models, which may favour a Claude reviewer.
 
 Raw data (prompts, answers, times): `~/dev/experiments-archive/2026-12-24-relay-review` on the development server.
+
+## 2026-12-24 · Process note: six relay jobs, and what a hung check costs
+
+The same day's work on relay went through relay as six jobs, each with two repair rounds at most. The check ran on the development server: format, clippy, the tests of two crates, and scenarios with stand-in agents that had been seen failing on 0.1.15 first.
+
+| Job | Agent | Agent time per stage | Check time per stage | Result |
+|---|---|---:|---:|---|
+| Six corrections from real use | Sonnet 5.6 | 113, 38, 886 s | 9, 205, 410 s | accepted in stage 3 |
+| `relay --review` | Sonnet 5.6 | 414, 104, 65 s | 297, 335, 622 s | accepted in stage 3 |
+| Agents, checks and other relays disturb each other | agy | 268, 266, 197 s | 3000, 3000, 602 s | one compile error left, repaired by hand |
+| Repairs of `--review` after its review | agy | 188, 6 s | 3000, 3000 s | out of quota; the check passed when run again |
+| Cleaning up after a run | Sonnet 5.6 | 301, 27 s | 699, 375 s | accepted in stage 2 |
+| What agents report | Sonnet 5.6 | 262, 48, 1279 s | 594, 787 s | one test left, repaired by hand |
+
+- **One hung check blocked the queue for 100 minutes.** The third job's first version waited for ever in a place that every scenario reaches. `--accept-timeout` ended the check on the Mac, but not what it had started on the server, and the next job waited behind it. Since then every scenario runs under `timeout`.
+- **Apart from the hung ones, the checks took about as long as the agents** (82 and 74 minutes). A quick check of the one failing test before the full one would have saved most repair rounds.
+- **Reviews after the merge paid again.** Sonnet read the third job in 122 s and named eight points; it read the last two jobs in 144 s and named two. Six of the ten are repaired in the same pull request. The others are rare cases or thin unit tests.
+
+## 2026-12-24 · Seven real usage limits: `--wait-for-limit` held
+
+Until that day the wait had only been tried with stand-in agents. In the afternoon seven relays in another project, on the released 0.1.15 and with one chain entry each (`claude:claude-haiku-5-5`), ran into the plan's five-hour limit within two minutes. Each waited for the reset at 20:30, started its agent again in the same worktree at 20:31, and was accepted after 13 to 209 s more. Nobody had to do anything in the three hours and twenty minutes between.
+
+In four of the seven the check had already passed when the usage ran out. relay waited all the same, because the agent had been cut off in the middle of its work. In three of the four the second stage changed nothing; in one it changed one more file. A passing check at that moment usually means that the work is finished, but not always.
