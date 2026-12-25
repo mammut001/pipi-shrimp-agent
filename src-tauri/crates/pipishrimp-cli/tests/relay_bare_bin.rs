@@ -119,7 +119,7 @@ fn bare_call_picks_agents_runs_unchecked_and_exits_3() {
     );
     e.stand_in("cursor-agent", "exit 0");
 
-    let (code, out, err) = e.run(&["relay", "fix state.txt to say fixed"]);
+    let (code, out, err) = e.run(&["relay", "fix state.txt to say fixed", "--foreground"]);
     assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
     assert!(out.contains("relay on branch relay/"), "{out}");
     assert!(out.contains("run:    relay-"), "{out}");
@@ -153,7 +153,8 @@ fn bare_call_picks_agents_runs_unchecked_and_exits_3() {
         "{out}"
     );
     assert!(
-        out.contains("If a test fails:  pipishrimp relay --resume "),
+        out.contains("If a test fails:  pipishrimp relay --resume ")
+            && out.contains(" --detach --accept '<that test command>'"),
         "{out}"
     );
     assert!(
@@ -250,8 +251,8 @@ fn bare_call_input_guards_nested_env_and_cjk() {
     // Subcommand guess guards.
     for (word, expected) in [
         ("status", "pipishrimp relay-status"),
-        ("wait", "pipishrimp relay-status"),
-        ("stop", "pipishrimp relay-status"),
+        ("wait", "pipishrimp relay-wait"),
+        ("stop", "pipishrimp relay-stop"),
         ("log", "pipishrimp relay-log"),
         ("clean", "pipishrimp relay-clean"),
     ] {
@@ -303,13 +304,13 @@ fn bare_call_input_guards_nested_env_and_cjk() {
     );
 
     // CJK task with no whitespace works on a bare call.
-    let (code, out, err) = e.run(&["relay", "修复测试"]);
+    let (code, out, err) = e.run(&["relay", "修复测试", "--foreground"]);
     assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
     assert!(out.contains("Finished, NOT CHECKED:"), "{out}");
 
     // Prompt arg ignores piped stdin.
     let mut child = e
-        .cmd(&["relay", "fix the bug"])
+        .cmd(&["relay", "fix the bug", "--foreground"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -333,11 +334,12 @@ fn relay_help_and_top_level_examples_show_bare_start() {
     assert!(
         out.starts_with(
             "Start:   pipishrimp relay \"<task>\"      long task: pipishrimp relay - < task.md\n\
-             Better:  add --accept '<command that passes only when the task is done>'"
+             Then:    pipishrimp relay-wait <id>     until it prints a result\n\
+             Better:  add --accept '<command that passes only when the task is done>'\n\
+             Note:    exit 0 of a detached start means \"started\", not finished (use relay-wait for the verdict)"
         ),
         "{out}"
     );
-    assert!(!out.contains("Then:"), "{out}");
 
     let (code, out, err) = e.run(&["--help"]);
     assert_eq!(code, 0, "{err}");
@@ -352,7 +354,7 @@ fn resume_unchecked_without_and_with_accept() {
     let e = Env::new();
     e.stand_in("agy", "echo fixed > state.txt");
 
-    let (code, out, err) = e.run(&["relay", "fix state.txt"]);
+    let (code, out, err) = e.run(&["relay", "fix state.txt", "--foreground"]);
     assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
     let id = find_id(&out).to_string();
 
@@ -385,7 +387,7 @@ fn resume_unchecked_without_and_with_accept() {
 fn bare_call_exits_1_when_no_file_changed_or_agent_cut_off() {
     let e = Env::new();
     e.stand_in("agy", "echo 'nothing changed'");
-    let (code, out, err) = e.run(&["relay", "fix state.txt"]);
+    let (code, out, err) = e.run(&["relay", "fix state.txt", "--foreground"]);
     assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
     assert!(
         out.contains("No agent changed a file, so there is nothing to review."),
@@ -397,7 +399,7 @@ fn bare_call_exits_1_when_no_file_changed_or_agent_cut_off() {
     );
 
     e.stand_in("agy", "echo wip > state.txt; exit 1");
-    let (code2, out2, err2) = e.run(&["relay", "fix state.txt"]);
+    let (code2, out2, err2) = e.run(&["relay", "fix state.txt", "--foreground"]);
     assert_eq!(code2, 1, "stdout:\n{out2}\nstderr:\n{err2}");
     assert!(
         out2.contains("Not finished: agy exit 1. Its work is on relay/"),
@@ -408,4 +410,150 @@ fn bare_call_exits_1_when_no_file_changed_or_agent_cut_off() {
         out2.contains("Continue:  pipishrimp relay --resume "),
         "{out2}"
     );
+}
+
+#[test]
+fn detached_start_duplicate_guard_wait_and_output_log() {
+    let e = Env::new();
+    let ctrl = tempfile::tempdir().unwrap();
+    let release = ctrl.path().join("release");
+    e.stand_in(
+        "agy",
+        &format!(
+            "while [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt; echo 'done detached'",
+            release.display()
+        ),
+    );
+
+    let (code, out, err) = e.run(&["relay", "fix state.txt detached"]);
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    let id = find_id(&out).to_string();
+    assert!(
+        out.contains(&format!(
+            "Started: {id} is still running and goes on when this command ends. Do not start it again."
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Wait:  pipishrimp relay-wait {id}     (returns within 100 s; repeat until it prints a result)"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("Stop:  pipishrimp relay-stop {id}")),
+        "{out}"
+    );
+
+    let run_dir = e.data.path().join("relay-runs").join(&id);
+    let output_log = run_dir.join("output.log");
+    assert!(output_log.is_file(), "output.log missing");
+    assert_eq!(
+        std::fs::metadata(&output_log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(e.latest_run_json()["detached"], true);
+
+    // Same bare task twice exits 2 with wait and stop commands.
+    let (dcode, _dout, derr) = e.run(&["relay", "fix state.txt detached"]);
+    assert_eq!(dcode, 2, "{derr}");
+    assert!(
+        derr.contains(&format!(
+            "relay: this task is already running as {id}. Wait: pipishrimp relay-wait {id}   Stop it first to start again: pipishrimp relay-stop {id}"
+        )),
+        "{derr}"
+    );
+
+    // relay-wait without RUN picks the single running relay and returns 4 at --max 1.
+    let (wcode, wout, werr) = e.run(&["relay-wait", "--max", "1"]);
+    assert_eq!(wcode, 4, "stdout:\n{wout}\nstderr:\n{werr}");
+    assert!(
+        wout.contains(&format!(
+            "Still running. Run again: pipishrimp relay-wait {id}"
+        )),
+        "{wout}"
+    );
+
+    // Release the agent and wait for completion.
+    std::fs::write(&release, "go").unwrap();
+    let (fcode, fout, ferr) = e.run(&["relay-wait", &id, "--max", "30"]);
+    assert_eq!(fcode, 3, "stdout:\n{fout}\nstderr:\n{ferr}");
+    assert!(fout.contains("Finished, NOT CHECKED:"), "{fout}");
+    assert!(fout.contains("done detached"), "{fout}");
+
+    // relay-wait with no running relay exits 2 naming the newest run.
+    let (ncode, _nout, nerr) = e.run(&["relay-wait"]);
+    assert_eq!(ncode, 2, "{nerr}");
+    assert!(
+        nerr.contains(&format!(
+            "relay-wait: no relay is running for this repository; the newest is {id} (not checked). Name a run."
+        )),
+        "{nerr}"
+    );
+}
+
+#[test]
+fn detached_stop_and_stdin_pipe() {
+    let e = Env::new();
+    let ctrl = tempfile::tempdir().unwrap();
+    let release = ctrl.path().join("release");
+    e.stand_in(
+        "agy",
+        &format!(
+            "while [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt",
+            release.display()
+        ),
+    );
+
+    // Start via stdin `-` so the parent forwards the task over a pipe.
+    let mut child = e
+        .cmd(&["relay", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"fix state.txt from stdin")
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let id = find_id(&stdout).to_string();
+    assert_eq!(e.latest_run_json()["task"], "fix state.txt from stdin");
+
+    let (scode, sout, serr) = e.run(&["relay-stop", &id]);
+    assert_eq!(scode, 0, "stdout:\n{sout}\nstderr:\n{serr}");
+    assert!(
+        sout.contains(&format!("Stopped {id}. Its work is kept on relay/")),
+        "{sout}"
+    );
+    assert!(
+        sout.contains(&format!(
+            "Continue:  pipishrimp relay --resume {id} --detach"
+        )),
+        "{sout}"
+    );
+
+    // Calling stop again reports it has already ended.
+    let (scode2, sout2, serr2) = e.run(&["relay-stop", &id]);
+    assert_eq!(scode2, 0, "stdout:\n{sout2}\nstderr:\n{serr2}");
+    assert!(
+        sout2.contains(&format!(
+            "{id} has already ended (interrupted); nothing to stop."
+        )),
+        "{sout2}"
+    );
+    std::fs::write(&release, "go").unwrap();
 }

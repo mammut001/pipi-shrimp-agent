@@ -745,6 +745,7 @@ mod tests {
                 wait_for_limit: None,
                 review: Some("cursor-agent".into()),
                 review_rounds: 1,
+                detached: false,
             }
         }
 

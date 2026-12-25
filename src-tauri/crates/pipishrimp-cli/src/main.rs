@@ -51,7 +51,9 @@ Set PIPISHRIMP_VERBOSE=1 to see engine diagnostics on stderr.";
 
 const RELAY_HELP_HEADER: &str = "\
 Start:   pipishrimp relay \"<task>\"      long task: pipishrimp relay - < task.md
-Better:  add --accept '<command that passes only when the task is done>'";
+Then:    pipishrimp relay-wait <id>     until it prints a result
+Better:  add --accept '<command that passes only when the task is done>'
+Note:    exit 0 of a detached start means \"started\", not finished (use relay-wait for the verdict)";
 
 /// `pipishrimp --version`: the version, then the commit and target it was built from.
 const LONG_VERSION: &str = concat!(
@@ -460,6 +462,30 @@ enum Command {
         #[arg(long, value_name = "N",
               value_parser = clap::value_parser!(u8).range(0..=3))]
         review_rounds: Option<u8>,
+        /// Start in the background and return once the run is under way (conflicts with --foreground)
+        #[arg(long, conflicts_with = "foreground")]
+        detach: bool,
+        /// Stay attached until the run ends (conflicts with --detach)
+        #[arg(long, conflicts_with = "detach")]
+        foreground: bool,
+        /// Internal marker passed to the detached child process
+        #[arg(long, hide = true)]
+        detached_child: bool,
+    },
+    /// Wait for a running `relay` and print the end of its output (returns within `--max` seconds)
+    #[command(name = "relay-wait")]
+    RelayWait {
+        /// A run id, unique prefix, or `last`; omitted takes the only running relay of this repository
+        run: Option<String>,
+        /// Maximum seconds to wait before returning 4 (0 means no limit)
+        #[arg(long, default_value_t = 100, value_name = "SECS")]
+        max: u64,
+    },
+    /// Stop a running `relay` (its work is kept on its branch)
+    #[command(name = "relay-stop")]
+    RelayStop {
+        /// A run id, unique prefix, or `last`; omitted takes the only running relay of this repository
+        run: Option<String>,
     },
     /// Look at recorded `relay` runs: a list, or one run's stages and the end of its failed logs
     #[command(name = "relay-log")]
@@ -726,6 +752,8 @@ fn main() -> ExitCode {
                 | Command::RelayLog { .. }
                 | Command::RelayStatus { .. }
                 | Command::RelayClean { .. }
+                | Command::RelayWait { .. }
+                | Command::RelayStop { .. }
         )
     ) {
         for var in pipishrimp_core::external::GIT_REPO_VARS {
@@ -927,8 +955,11 @@ async fn real_main(cli: Cli) -> i32 {
             wait_for_limit,
             review,
             review_rounds,
+            detach,
+            foreground,
+            detached_child,
         }) => {
-            use pipishrimp_cli::{relay, relay_defaults};
+            use pipishrimp_cli::{relay, relay_defaults, relay_detach};
             use std::io::IsTerminal;
             let cwd = std::env::current_dir().unwrap_or_default();
             let is_bare = resume.is_none() && (chain.is_none() || accept.is_none());
@@ -959,9 +990,11 @@ async fn real_main(cli: Cli) -> i32 {
             }
             // Read `-` (or piped input with no task arg) from stdin before setting up the stop
             // flag and signal handler so Ctrl-C still ends a relay waiting on stdin.
+            let mut from_stdin = false;
             let task = if resume.is_none() {
                 match prompt {
                     Some(p) if p == "-" => {
+                        from_stdin = true;
                         let mut text = String::new();
                         if let Err(e) =
                             std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
@@ -987,7 +1020,10 @@ async fn real_main(cli: Cli) -> i32 {
                     None => match relay_defaults::read_stdin_with_timeout(
                         std::time::Duration::from_secs(5),
                     ) {
-                        Ok(Some(text)) => text,
+                        Ok(Some(text)) => {
+                            from_stdin = true;
+                            text
+                        }
                         Ok(None) => {
                             eprintln!("relay: {}", relay_defaults::NO_TASK_MSG);
                             std::process::exit(EXIT_USAGE);
@@ -1003,6 +1039,14 @@ async fn real_main(cli: Cli) -> i32 {
             };
             let path = std::env::var_os("PATH").unwrap_or_default();
             let log_root = pipishrimp_cli::relay_log::default_root();
+            if !detached_child && is_bare {
+                if let Some(root) = log_root.as_deref() {
+                    if let Some(id) = relay_detach::same_task_running(root, &cwd, &task) {
+                        eprintln!("relay: {}", relay_detach::format_already_running(&id));
+                        std::process::exit(EXIT_USAGE);
+                    }
+                }
+            }
             let (picked_chain, chain_from, picked_note) = if resume.is_none() && chain.is_none() {
                 let now_secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1021,6 +1065,50 @@ async fn real_main(cli: Cli) -> i32 {
             } else {
                 (chain.clone(), Some("typed".to_string()), None)
             };
+            if !detached_child {
+                let can_detach = cfg!(unix) && log_root.is_some();
+                let (mode, warn_fg) = relay_detach::decide_mode(
+                    foreground,
+                    detach,
+                    resume.is_some(),
+                    chain.is_some(),
+                    accept.is_some(),
+                    can_detach,
+                );
+                if mode == relay_detach::RunMode::Detached {
+                    let Some(root) = log_root else {
+                        unreachable!("can_detach requires log_root");
+                    };
+                    let exe = match std::env::current_exe() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("relay: could not find current executable: {e}");
+                            std::process::exit(EXIT_USAGE);
+                        }
+                    };
+                    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                    let child_args = relay_detach::build_child_args(&raw_args);
+                    let stdin_task = from_stdin.then_some(task);
+                    let stop = std::sync::Arc::new(relay::StopFlag::new());
+                    spawn_stop_flag_handler(stop.clone());
+                    let code = tokio::task::spawn_blocking(move || {
+                        relay_detach::spawn_and_wait(
+                            &mut std::io::stdout(),
+                            &exe,
+                            &child_args,
+                            &root,
+                            stdin_task.as_deref(),
+                            &stop,
+                        )
+                    })
+                    .await
+                    .unwrap_or(2);
+                    std::process::exit(code);
+                }
+                if warn_fg {
+                    println!("{}", relay_detach::FOREGROUND_NOTE);
+                }
+            }
             let stop = std::sync::Arc::new(relay::StopFlag::new());
             spawn_relay_signal_handler(stop.clone());
             let code = if let Some(run_ref) = resume {
@@ -1040,6 +1128,7 @@ async fn real_main(cli: Cli) -> i32 {
                     wait_for_limit,
                     review,
                     review_rounds: review_rounds.map(usize::from),
+                    detached: detached_child,
                 };
                 tokio::task::spawn_blocking(move || {
                     relay::run_resume_with_stop(&mut std::io::stdout(), &path, &req, &stop)
@@ -1073,6 +1162,7 @@ async fn real_main(cli: Cli) -> i32 {
                     wait_for_limit,
                     review: review.filter(|r| r != "none"),
                     review_rounds: review_rounds.map_or(relay::DEFAULT_REVIEW_ROUNDS, usize::from),
+                    detached: detached_child,
                 };
                 tokio::task::spawn_blocking(move || {
                     relay::run_with_stop(&mut std::io::stdout(), &path, &opts, &stop)
@@ -1080,6 +1170,46 @@ async fn real_main(cli: Cli) -> i32 {
                 .await
                 .unwrap_or(2)
             };
+            std::process::exit(code);
+        }
+        Some(Command::RelayWait { run, max }) => {
+            let Some(root) = pipishrimp_cli::relay_log::default_root() else {
+                eprintln!("relay-wait: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
+                std::process::exit(EXIT_USAGE);
+            };
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let stop = std::sync::Arc::new(pipishrimp_cli::relay::StopFlag::new());
+            spawn_stop_flag_handler(stop.clone());
+            let code = tokio::task::spawn_blocking(move || {
+                pipishrimp_cli::relay_wait::wait_run(
+                    &mut std::io::stdout(),
+                    &root,
+                    &cwd,
+                    run.as_deref(),
+                    max,
+                    &stop,
+                )
+            })
+            .await
+            .unwrap_or(2);
+            std::process::exit(code);
+        }
+        Some(Command::RelayStop { run }) => {
+            let Some(root) = pipishrimp_cli::relay_log::default_root() else {
+                eprintln!("relay-stop: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
+                std::process::exit(EXIT_USAGE);
+            };
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let code = tokio::task::spawn_blocking(move || {
+                pipishrimp_cli::relay_wait::stop_run(
+                    &mut std::io::stdout(),
+                    &root,
+                    &cwd,
+                    run.as_deref(),
+                )
+            })
+            .await
+            .unwrap_or(2);
             std::process::exit(code);
         }
         Some(Command::RelayClean { run, days, yes }) => {
@@ -1611,6 +1741,41 @@ async fn research(action: ResearchCmd) -> i32 {
     .await
 }
 
+fn spawn_stop_flag_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut int), Ok(mut term)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            return;
+        };
+        let mut hup = (!hangup_is_ignored())
+            .then(|| signal(SignalKind::hangup()).ok())
+            .flatten();
+        tokio::spawn(async move {
+            let hung_up = async {
+                match hup.as_mut() {
+                    Some(hup) => hup.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let code = tokio::select! {
+                _ = int.recv() => 130,
+                _ = term.recv() => 143,
+                _ = hung_up => 129,
+            };
+            stop.request(code);
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        stop.request(130);
+    });
+}
+
 fn spawn_relay_signal_handler(stop: Arc<pipishrimp_cli::relay::StopFlag>) {
     #[cfg(unix)]
     {
@@ -2088,7 +2253,14 @@ mod tests {
             let mut buf = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "pipishrimp", &mut buf);
             let text = String::from_utf8(buf).unwrap();
-            for sub in ["run", "doctor", "plugin", "completions"] {
+            for sub in [
+                "run",
+                "doctor",
+                "plugin",
+                "completions",
+                "relay-wait",
+                "relay-stop",
+            ] {
                 assert!(text.contains(sub), "{shell}: {sub}");
             }
         }
@@ -2194,8 +2366,19 @@ mod tests {
                 wait_for_limit: None,
                 review: None,
                 review_rounds: None,
+                detach: false,
+                foreground: false,
+                detached_child: false,
             }) if r == "last"
         ));
+        assert!(Cli::try_parse_from([
+            "pipishrimp",
+            "relay",
+            "fix the bug",
+            "--detach",
+            "--foreground"
+        ])
+        .is_err());
         assert!(Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "prompt"]).is_err());
         assert!(Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "-"]).is_err());
         assert!(Cli::try_parse_from([

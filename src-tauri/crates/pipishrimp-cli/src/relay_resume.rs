@@ -377,6 +377,7 @@ fn merge_options(
         wait_for_limit,
         review,
         review_rounds,
+        detached: req.detached,
     })
 }
 

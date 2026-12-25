@@ -108,6 +108,8 @@ pub struct RelayOptions {
     pub review: Option<String>,
     /// How often its findings are sent back (`0..=3`).
     pub review_rounds: usize,
+    /// True when this process is the detached child spawned by `relay_detach`.
+    pub detached: bool,
 }
 
 /// Extra margin added past a reported reset time before resuming.
@@ -145,6 +147,8 @@ pub struct ResumeOptions {
     /// `Some("none")` turns the review off; `None` keeps the old run's value.
     pub review: Option<String>,
     pub review_rounds: Option<usize>,
+    /// True when this process is the detached child spawned by `relay_detach`.
+    pub detached: bool,
 }
 
 /// Injectable clock and wait parameters so tests do not have to sleep for a full minute.
@@ -1848,14 +1852,8 @@ fn note_unwritten<W: Write>(w: &mut W, log: &RunLog) {
 }
 
 fn note_continue<W: Write>(w: &mut W, log: &Option<RunLog>) {
-    if let Some(log) = log {
-        if let Some(id) = log.id() {
-            let longer = log
-                .longer_stage_timeout()
-                .map(|secs| format!(" --stage-timeout {secs}"))
-                .unwrap_or_default();
-            let _ = writeln!(w, "Continue:  pipishrimp relay --resume {id}{longer}");
-        }
+    if let Some(line) = log.as_ref().and_then(RunLog::continue_command) {
+        let _ = writeln!(w, "{line}");
     }
 }
 
@@ -2767,6 +2765,9 @@ fn run_inner_with_resume<W: Write>(
         if let Some(obj) = meta.as_object_mut() {
             if opts.unchecked {
                 obj.insert("unchecked".to_string(), json!(true));
+            }
+            if opts.detached {
+                obj.insert("detached".to_string(), json!(true));
             }
             if !excluded.is_empty() {
                 obj.insert("excluded".to_string(), json!(excluded));
@@ -4780,7 +4781,7 @@ fn run_inner_with_resume<W: Write>(
             if let Some(id) = log.as_ref().and_then(|l| l.id()) {
                 let _ = writeln!(
                     w,
-                    "If a test fails:  pipishrimp relay --resume {id} --accept '<that test command>'"
+                    "If a test fails:  pipishrimp relay --resume {id} --detach --accept '<that test command>'"
                 );
                 let _ = writeln!(
                     w,
@@ -5147,6 +5148,7 @@ mod tests {
             wait_for_limit: None,
             review: None,
             review_rounds: DEFAULT_REVIEW_ROUNDS,
+            detached: false,
         }
     }
 
@@ -13876,7 +13878,8 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             "{text}"
         );
         assert!(
-            text.contains("If a test fails:  pipishrimp relay --resume "),
+            text.contains("If a test fails:  pipishrimp relay --resume ")
+                && text.contains(" --detach --accept '<that test command>'"),
             "{text}"
         );
         assert!(

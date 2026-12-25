@@ -2318,6 +2318,7 @@ mod tests {
             wait_for_limit: None,
             review: None,
             review_rounds: None,
+            detached: false,
         };
         let mut out = Vec::new();
         let code = crate::relay::run_resume(&mut out, std::ffi::OsStr::new(""), &request);

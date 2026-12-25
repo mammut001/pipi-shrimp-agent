@@ -167,7 +167,9 @@ pub fn check_bare_task(task: &str, cwd: &Path) -> Result<(), String> {
         ));
     }
     match task {
-        "status" | "wait" | "stop" => Err("did you mean: pipishrimp relay-status".to_string()),
+        "status" => Err("did you mean: pipishrimp relay-status".to_string()),
+        "wait" => Err("did you mean: pipishrimp relay-wait".to_string()),
+        "stop" => Err("did you mean: pipishrimp relay-stop".to_string()),
         "log" => Err("did you mean: pipishrimp relay-log".to_string()),
         "clean" => Err("did you mean: pipishrimp relay-clean".to_string()),
         _ => Err(format!(
@@ -421,11 +423,11 @@ mod tests {
         );
         assert_eq!(
             check_bare_task("wait", dir.path()).unwrap_err(),
-            "did you mean: pipishrimp relay-status"
+            "did you mean: pipishrimp relay-wait"
         );
         assert_eq!(
             check_bare_task("stop", dir.path()).unwrap_err(),
-            "did you mean: pipishrimp relay-status"
+            "did you mean: pipishrimp relay-stop"
         );
         assert_eq!(
             check_bare_task("log", dir.path()).unwrap_err(),

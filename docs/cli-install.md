@@ -100,7 +100,7 @@ pipishrimp --help          # authoritative list of commands and flags
 `serve` stops the commands it is running when its input ends or it gets `SIGINT` / `SIGTERM` / `SIGHUP`.
 
 Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
-`context`, `plugin`, `completions`, `relay`, `relay-log`, `relay-status`, `relay-clean`, `agents`, `skill`.
+`context`, `plugin`, `completions`, `relay`, `relay-wait`, `relay-stop`, `relay-log`, `relay-status`, `relay-clean`, `agents`, `skill`.
 
 ### Tab completion
 
@@ -398,8 +398,23 @@ changes exits 3 (`Finished, NOT CHECKED`).
 
 ```bash
 pipishrimp relay "fix the failing test in calc.py"
+pipishrimp relay-wait <id>
+pipishrimp relay-stop <id>
 pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --accept "python3 check.py"
 ```
+
+Calls missing `--chain` or `--accept` (or with `--detach`) start in the background so the run survives when the caller
+exits; exit 0 of a detached start means "started", not finished. Pass `--foreground` to stay attached (`--detach`
+and `--foreground` conflict). Calls with `--resume` or both `--chain` and `--accept` stay in the foreground unless
+`--detach` is given. On Windows or without a data directory, relay runs in the foreground with a note. Starting the
+same bare task twice while one is still running in the same repository exits 2.
+
+`pipishrimp relay-wait [RUN] [--max SECS]` waits up to `--max` seconds (default 100; `0` means no limit), prints the
+last 8 KB of `output.log` (or the `relay-log` view if absent) once the relay process has exited, and returns 0
+accepted, 1 not accepted, 2 usage, 3 not checked, 4 still running, or 129/130/143 interrupted. Ending `relay-wait`
+never affects the run. `pipishrimp relay-stop [RUN]` sends `SIGTERM` to a verified live relay process and waits up to
+15 s for it to exit, keeping its work on the branch. For an orphaned agent, it prints what `relay-status` prints and
+signals nothing itself.
 
 The worktree has only tracked files: `node_modules`, `.venv` and other untracked files are not there. Add
 `--link node_modules` to link yours in.
