@@ -6,7 +6,7 @@
 use super::{
     limit_blocks, ExhaustedAgent, PreviousRun, RelayOptions, ResumeOptions, WaitClock,
     DEFAULT_ACCEPT_TIMEOUT_SECS, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_REPAIR_ROUNDS,
-    DEFAULT_STAGE_TIMEOUT_SECS, RESULT_GRACE,
+    DEFAULT_REVIEW_ROUNDS, DEFAULT_STAGE_TIMEOUT_SECS, RESULT_GRACE,
 };
 use crate::relay_log;
 use pipishrimp_core::external::{run_limited, sparse_flag, tail, Outcome};
@@ -46,6 +46,8 @@ pub(crate) struct ResumePlan {
     pub adopted_candidates: Vec<String>,
     /// The earlier run's logs were removed, so the previous agent's report is gone.
     pub report_gone: bool,
+    /// A review's findings the old run had not seen accepted: the reviewer and the text.
+    pub from_review: Option<(String, String)>,
 }
 
 impl ResumePlan {
@@ -324,6 +326,20 @@ fn merge_options(
     let wait_for_limit = req
         .wait_for_limit
         .or_else(|| old["wait_for_limit"].as_u64().map(Duration::from_secs));
+    let review = req
+        .review
+        .clone()
+        .or_else(|| old["review"].as_str().map(str::to_string))
+        .filter(|r| r != "none");
+    if req.review_rounds.is_some() && review.is_none() {
+        return Err("--review-rounds needs --review".to_string());
+    }
+    let review_rounds = req.review_rounds.unwrap_or_else(|| {
+        old["review_rounds"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(DEFAULT_REVIEW_ROUNDS)
+    });
     Ok(RelayOptions {
         task,
         chain,
@@ -338,6 +354,8 @@ fn merge_options(
         log_root: req.log_root.clone(),
         link,
         wait_for_limit,
+        review,
+        review_rounds,
     })
 }
 
@@ -386,7 +404,19 @@ fn can_accept_without_agent_base(old: &Value, effective_old: &Value, accept: &st
     let Some(last) = effective_old["stages"].as_array().and_then(|s| s.last()) else {
         return false;
     };
-    same_accept && no_preflight && is_clean_normal_stage(last) && only_acceptance_unanswered(last)
+    let sent_back = [old, effective_old].into_iter().any(|run| {
+        run["reviews"]
+            .as_array()
+            .and_then(|r| r.last())
+            .is_some_and(|r| super::relay_review::review_is_pending(run, r))
+    });
+    // Accepted, and relay stopped during the review.
+    let under_review = effective_old["accepted_commit"].is_string()
+        && last["accepted"].as_bool() == Some(true)
+        && !sent_back;
+    same_accept
+        && is_clean_normal_stage(last)
+        && (under_review || (no_preflight && only_acceptance_unanswered(last)))
 }
 
 /// Follow `resumed_from` while a resumed run has no stages of its own, reporting whether any
@@ -674,10 +704,20 @@ pub(crate) fn prepare(
         return Err(format!("{old_id} has no base commit recorded"));
     };
     let opts = merge_options(&old, req, start_dir)?;
-    let old_worktree = old["worktree"]
+    let mut old_worktree = old["worktree"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut old_tip = old_tip;
+    // A relay killed during a review: what differs from the accepted commit is the reviewer's.
+    let in_review = std::fs::read_to_string(root.join(&old_id).join("live.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|live| live["review"].is_u64());
+    if let Some(commit) = old["accepted_commit"].as_str().filter(|_| in_review) {
+        old_tip = commit.to_string();
+        old_worktree = None;
+    }
     let (effective_old, carried_between) = effective_origin(root, &old, &old_id);
     let effective_id = effective_old["id"].as_str().unwrap_or(&old_id);
     let effective_log_dir = root.join(effective_id);
@@ -734,6 +774,7 @@ pub(crate) fn prepare(
         base_passes,
         adopted_candidates: adopted,
         report_gone: has_stage && effective_old["logs_pruned"].as_bool() == Some(true),
+        from_review: super::relay_review::pending_findings(root, [&old, &effective_old]),
     };
     Ok((opts, plan))
 }

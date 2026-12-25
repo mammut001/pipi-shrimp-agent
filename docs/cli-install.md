@@ -532,6 +532,8 @@ be written (a full disk), relay says so.
   `relay-log`, and `relay-status` display `repair 1/2` (`repair` / `repair_max` in `run.json` and `live.json`).
   No repair round runs after a timeout, stall, interrupt, usage limit, or a round that changed nothing. Works with
   local checks and `--accept-host`.
+- `--review <AGENT[:MODEL]>`: off by default; see **A second look** below. `--review-rounds <N>` (`0` to `3`,
+  default `1`) is how often its findings are sent back.
 - `--wait-for-limit <DURATION>`: off by default (`90m`, `6h`, or seconds). When the chain ends without an accepted
   result and at least one agent ran out of usage with a known reset time (from the stream event's `resetsAt`, or from
   the message like `resets 9pm`, `resets at 5:30pm`, `resets in 2h 10m`), relay waits until the earliest reset plus
@@ -572,6 +574,19 @@ be written (a full disk), relay says so.
   (path, age, and the `git worktree remove` command), also in the temp directory, where versions before 0.1.15
   made them. A run whose process cannot be checked is left alone. After `--yes` removes a
   worktree, a stripped record goes the next time a relay starts.
+
+**A second look: --review.** An acceptance command says only what it tests. With `--review <AGENT[:MODEL]>` (one
+agent, named as in `--chain`; it may be the writer itself), each time the check passes that agent reads the change in
+the same worktree and answers with a list of defects and `REVIEW: PASS` or `REVIEW: CHANGES`. Findings go back to the
+agent whose work was accepted, at most `--review-rounds` times (default 1; `0` only reports them), and the result is
+checked and reviewed again. The check decides, a review never does: it can cause one more round and leave a caution,
+but it cannot fail an accepted run. When the round does not pass the check, relay adds a commit that puts the
+accepted work back on the branch. Findings nobody worked on, and a review that could not be done, are listed under
+`Accepted, but check these first:`. What the reviewer changes in the worktree is undone (ignored files may stay).
+It costs one more agent run per review, plus the rounds. The findings are in `relay-log` and in `review<n>.log` in
+the run's record. `--resume` keeps both options; `--review none` turns the review off.
+Which reviewer: on nine finished jobs with known defects `claude:claude-sonnet-5-6` named a real one in seven, in
+under two minutes each; agy in six, in ten minutes; Claude Haiku 5.5 in five, in six minutes, with one false alarm.
 
 **Resuming a run (`--resume`).** When a relay ends without an accepted result and has a record, it prints
 `Continue:  pipishrimp relay --resume <id>`. `RUN` is a run id, a unique prefix, or `last` (the newest run of

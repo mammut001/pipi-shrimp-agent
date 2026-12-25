@@ -447,6 +447,13 @@ enum Command {
             value_parser = pipishrimp_cli::relay::parse_duration_arg
         )]
         wait_for_limit: Option<std::time::Duration>,
+        /// After --accept passes, let this agent (`agent` or `agent:model`, as in --chain) read the change and send what it finds back; `none` turns it off on --resume
+        #[arg(long, value_name = "AGENT[:MODEL]")]
+        review: Option<String>,
+        /// How often the findings of --review are sent back (0..=3, default 1)
+        #[arg(long, value_name = "N",
+              value_parser = clap::value_parser!(u8).range(0..=3))]
+        review_rounds: Option<u8>,
     },
     /// Look at recorded `relay` runs: a list, or one run's stages and the end of its failed logs
     #[command(name = "relay-log")]
@@ -910,8 +917,17 @@ async fn real_main(cli: Cli) -> i32 {
             idle_timeout,
             link,
             wait_for_limit,
+            review,
+            review_rounds,
         }) => {
             use pipishrimp_cli::relay;
+            if resume.is_none()
+                && review_rounds.is_some()
+                && review.as_deref().is_none_or(|r| r == "none")
+            {
+                eprintln!("relay: --review-rounds needs --review");
+                std::process::exit(EXIT_USAGE);
+            }
             // Read `-` from stdin before setting up the stop flag and signal handler so Ctrl-C
             // still ends a relay waiting on stdin.
             let task = if resume.is_none() {
@@ -950,6 +966,8 @@ async fn real_main(cli: Cli) -> i32 {
                         .map(|s| (s != 0).then_some(std::time::Duration::from_secs(s))),
                     link,
                     wait_for_limit,
+                    review,
+                    review_rounds: review_rounds.map(usize::from),
                 };
                 tokio::task::spawn_blocking(move || {
                     relay::run_resume_with_stop(&mut std::io::stdout(), &path, &req, &stop)
@@ -977,6 +995,8 @@ async fn real_main(cli: Cli) -> i32 {
                     log_root,
                     link: link.unwrap_or_default(),
                     wait_for_limit,
+                    review: review.filter(|r| r != "none"),
+                    review_rounds: review_rounds.map_or(relay::DEFAULT_REVIEW_ROUNDS, usize::from),
                 };
                 tokio::task::spawn_blocking(move || {
                     relay::run_with_stop(&mut std::io::stdout(), &path, &opts, &stop)
@@ -2097,6 +2117,8 @@ mod tests {
                 idle_timeout: None,
                 link: None,
                 wait_for_limit: None,
+                review: None,
+                review_rounds: None,
             }) if r == "last"
         ));
         assert!(Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "prompt"]).is_err());

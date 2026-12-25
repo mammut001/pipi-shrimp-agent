@@ -726,3 +726,27 @@ Times include the check.
 - **Afterwards, once with a real agent.** The merged code on the Linux server with Claude Sonnet 5.6 on the subscription, in a throw-away repository. A small bug fix was accepted (agent 5 s). A second task had a check that asked for one thing the task did not mention: not accepted (6 s), with the missing point quoted. `relay --resume last` added it on top of the earlier work and was accepted (11 s). Both accepted results also passed in fresh exports, and `relay-clean` removed the three worktrees and kept the unmerged branches. Claude reported $0.32 for the three runs (its own figure; the plan paid). Raw records: `2026-12-23-relay-live-trial`.
 
 **Limits.** `--resume` was tried with a real agent once, on a very small task, with Claude only. Up to the 0.1.15 release nothing here was built or run on macOS. The sparse checkout scenario passes on the server's git 2.34 with and without the fix, so it proves nothing there; the git commands were checked on the Mac.
+
+## 2026-12-24 · Does a review right after the check pay? Nine old jobs, three reviewers
+
+**Question.** relay's check says whether the tests pass, not whether the work is right. Can another agent that reads the diff directly after the check name the defects that were found later with far more effort?
+
+**Set-up.** Nine relay jobs on relay itself from 2026-12-22 and 23. All had been accepted, and 63 defects in them had been confirmed afterwards by several readers and a second reader for each finding. Every reviewer got the task and the diff of the accepted commit in a clone of its own, through the released relay (0.1.15), with one and the same prompt: name an input or state and the wrong outcome, leave out style and whatever could not be confirmed. The supervisor compared the answers with the list by hand and checked against the code what was not on it.
+
+| Reviewer | Jobs in which it named a known defect | Known defects named (of 63) | False alarms | Time per review: median (range) |
+|---|---:|---:|---:|---:|
+| Claude Sonnet 5.6 | 7 of 9 | 10 | 0 | 107 s (47 to 180 s) |
+| agy (gemini-helium-high) | 6 of 9 | 9 | 0 | 615 s (452 to 1220 s) |
+| Claude Haiku 5.5 | 5 of 9 | 7 | 1 | 350 s (187 to 486 s) |
+
+- **One review names about a sixth of the known defects, in about two minutes.** It does not replace a hunt with several readers. It does catch the job that is clearly not right: in 7 of 9 jobs the author would have had something real to repair.
+- **Sonnet also named real defects that were on no list**, for example escape codes left in an error message.
+- **Haiku was no saving**: slower than Sonnet, fewer defects, and the only false alarm.
+- **agy's times contain errors of its server** and many repeated requests.
+- In two of the nine jobs nobody named a known defect.
+
+**What came of it.** `relay --review <AGENT[:MODEL]>`, built through relay the same day: after the check passes, another agent reads the change, its findings go back to the author for one round, and the check has to pass again. The check decides; a round that fails is undone. agy then reviewed the two jobs of that day. In the first it named one real defect (536 s), in the review feature itself eight points (508 s), and all of them were repaired.
+
+**Limits.** One repository, one supervisor who knew the list and judged the answers. The known defects were found by Claude models, which may favour a Claude reviewer.
+
+Raw data (prompts, answers, times): `~/dev/experiments-archive/2026-12-24-relay-review` on the development server.
