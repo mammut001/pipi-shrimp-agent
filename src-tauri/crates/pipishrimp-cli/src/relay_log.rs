@@ -19,6 +19,7 @@
 //! here ever makes a relay fail: a log that cannot be written is skipped.
 
 use crate::relay::printable;
+use crate::relay::relay_review;
 use pipishrimp_core::external::{git, on_next_spawn, tail};
 use serde_json::{json, Value};
 use std::cell::OnceCell;
@@ -201,6 +202,24 @@ impl RunLog {
         self.save();
     }
 
+    /// Record review `n`: the answer, and `entry`, whose `log` names the file it goes to.
+    pub(crate) fn review(&mut self, n: usize, stdout: &str, stderr: &str, entry: Value) {
+        self.clear_live();
+        let log = if stderr.is_empty() {
+            capped(stdout)
+        } else {
+            capped(&format!("{stdout}\n--- stderr ---\n{stderr}"))
+        };
+        let _ = write_private(&self.dir.join(format!("review{n}.log")), &log);
+        if !self.run["reviews"].is_array() {
+            self.run["reviews"] = json!([]);
+        }
+        if let Some(list) = self.run["reviews"].as_array_mut() {
+            list.push(entry);
+        }
+        self.save();
+    }
+
     /// Add one fact about the whole run to `run.json`.
     pub fn set(&mut self, key: &str, value: Value) {
         self.run[key] = value;
@@ -292,6 +311,8 @@ impl RunLog {
             agent: agent.to_string(),
             model: model.map(str::to_string),
             repair,
+            review: None,
+            after_review: None,
             started,
             last_event: started,
             last_action: None,
@@ -305,6 +326,40 @@ impl RunLog {
         stage.write_live();
         stage
     }
+
+    /// Like [`RunLog::start_stage`], for review `n` of the work of stage `stage`: its events go
+    /// to `review<n>.events.jsonl`.
+    pub(crate) fn start_review(
+        &mut self,
+        n: usize,
+        stage: usize,
+        agent: &str,
+        model: Option<&str>,
+    ) -> LiveStage {
+        self.clear_live();
+        let started = now();
+        let mut live = LiveStage {
+            events_path: self.dir.join(format!("review{n}.events.jsonl")),
+            live_path: self.dir.join("live.json"),
+            stage,
+            agent: agent.to_string(),
+            model: model.map(str::to_string),
+            repair: None,
+            review: Some(n),
+            after_review: None,
+            started,
+            last_event: started,
+            last_action: None,
+            action_since: None,
+            tool_calls: 0,
+            event_bytes: 0,
+            last_write: Instant::now(),
+            child: Rc::default(),
+        };
+        let _ = write_private(&live.events_path, "");
+        live.write_live();
+        live
+    }
 }
 
 /// Stdout of the stage that is running now, plus `live.json` for `relay-status`.
@@ -315,6 +370,10 @@ pub struct LiveStage {
     agent: String,
     model: Option<String>,
     repair: Option<(usize, usize)>,
+    /// The number of the review this is, when it is not a stage.
+    review: Option<usize>,
+    /// The review whose findings this stage works on.
+    after_review: Option<usize>,
     started: u64,
     last_event: u64,
     last_action: Option<String>,
@@ -328,6 +387,11 @@ pub struct LiveStage {
 }
 
 impl LiveStage {
+    pub(crate) fn after_review(&mut self, n: usize) {
+        self.after_review = Some(n);
+        self.write_live();
+    }
+
     /// Record the next child started on this thread, the agent, in `live.json`.
     pub(crate) fn watch_next_spawn(&self) {
         let child = Rc::clone(&self.child);
@@ -389,6 +453,14 @@ impl LiveStage {
             obj.insert("repair".to_string(), json!(round));
             obj.insert("repair_max".to_string(), json!(max));
         }
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(n) = self.review {
+                obj.insert("review".to_string(), json!(n));
+            }
+            if let Some(n) = self.after_review {
+                obj.insert("after_review".to_string(), json!(n));
+            }
+        }
         if let (Some((pgid, start)), Some(obj)) = (self.child.get(), body.as_object_mut()) {
             obj.insert("pgid".to_string(), json!(pgid));
             obj.insert("pgid_start".to_string(), json!(start));
@@ -410,6 +482,11 @@ impl Drop for LiveStage {
         // end time first: a relay killed in that window does not reach `stage` or `finish`,
         // and status would otherwise keep growing elapsed from the clock. A killed relay does
         // not run Drop, so an interrupted run keeps `live.json`. That is wanted.
+        // Nothing is checked after a review.
+        if self.review.is_some() {
+            let _ = std::fs::remove_file(&self.live_path);
+            return;
+        }
         let checking = self.live_path.with_file_name("checking.json");
         let mut body = json!({
             "stage": self.stage,
@@ -421,6 +498,9 @@ impl Drop for LiveStage {
         if let (Some((round, max)), Some(obj)) = (self.repair, body.as_object_mut()) {
             obj.insert("repair".to_string(), json!(round));
             obj.insert("repair_max".to_string(), json!(max));
+        }
+        if let (Some(n), Some(obj)) = (self.after_review, body.as_object_mut()) {
+            obj.insert("after_review".to_string(), json!(n));
         }
         if let Ok(text) = serde_json::to_string_pretty(&body) {
             let _ = write_private(&checking, &text);
@@ -990,6 +1070,28 @@ pub(crate) fn pick_run<'a>(all: &'a [Value], which: &str) -> RunPick<'a> {
     }
 }
 
+/// The reviews of the work of stage `after`, and the findings of the run's last one when it has
+/// any: nothing has shown them repaired.
+fn write_reviews<W: Write>(w: &mut W, dir: &Path, run: &Value, after: u64) {
+    let Some(reviews) = run["reviews"].as_array() else {
+        return;
+    };
+    for (i, review) in reviews.iter().enumerate() {
+        if review["after_stage"].as_u64() != Some(after) {
+            continue;
+        }
+        let _ = writeln!(w, "{}", relay_review::line(review));
+        if i + 1 == reviews.len() && review["verdict"].as_str() == Some("changes") {
+            let found = review["log"]
+                .as_str()
+                .and_then(|name| relay_review::logged_findings(&dir.join(name)));
+            for line in relay_review::first_lines(&found.unwrap_or_default()) {
+                let _ = writeln!(w, "{line}");
+            }
+        }
+    }
+}
+
 /// `pipishrimp relay-log`: with no `which`, a list of recent runs; with a run id (or a unique
 /// start of one, or `last`), that run's stages and the end of each failed stage's agent log.
 /// `here` limits the list to the repository of `cwd`.
@@ -1157,11 +1259,14 @@ pub fn show<W: Write>(
             }
         }
     }
+    write_reviews(w, &dir, r, 0);
     for s in r["stages"].as_array().into_iter().flatten() {
-        let repair_note = match (s["repair"].as_u64(), s["repair_max"].as_u64()) {
-            (Some(round), Some(max)) => format!(" (repair {round}/{max})"),
-            _ => String::new(),
-        };
+        let mut repair_note = s["after_review"]
+            .as_u64()
+            .map_or_else(String::new, |n| format!(" (after review {n})"));
+        if let (Some(round), Some(max)) = (s["repair"].as_u64(), s["repair_max"].as_u64()) {
+            repair_note.push_str(&format!(" (repair {round}/{max})"));
+        }
         let verdict = if s["interrupted"].as_bool() == Some(true) {
             // The words relay printed: was the check itself cut off, or never started?
             let how = s["how"].as_str().unwrap_or("");
@@ -1235,6 +1340,7 @@ pub fn show<W: Write>(
                 }
             }
         }
+        write_reviews(w, &dir, r, s["n"].as_u64().unwrap_or(0));
     }
     if r["logs_pruned"].as_bool() == Some(true) {
         let _ = writeln!(w, "logs     removed (older runs keep only run.json)");

@@ -110,6 +110,10 @@ when the pass needs a look (below).
   hand-off packet and check output when it ended normally, changed files, and `--accept` failed. Each round gets
   its own `--stage-timeout`, and logs/status show `repair 1/2`. No repair runs after a timeout, stall, interrupt,
   usage limit, or no-change round. Works with both local checks and `--accept-host`.
+- **Review:** `--review <agent[:model]>` has a second agent read the change after `--accept` passes and sends its
+  findings back (`--review-rounds`, default 1; one more agent run per review). Use it for work that no test covers
+  fully; another vendor's agent or model sees other things. `claude:claude-sonnet-5-6` did best in a test on nine
+  finished jobs. The check still decides. Findings are in `relay-log`.
 - **Stopping:** the first Ctrl-C (`SIGINT`) or `SIGTERM` kills the running agent or acceptance command group, keeps
   the worktree and branch, marks the run interrupted, and exits 130 or 143; a second signal quits immediately.
   Stop relay with `SIGTERM` or Ctrl-C, not `SIGKILL` (Python's `subprocess` timeout sends `SIGKILL`).

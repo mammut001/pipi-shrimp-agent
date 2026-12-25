@@ -366,7 +366,12 @@ fn view(root: &Path, run: &Value) -> View {
                 .map(|s| s.len() as u64)
                 .unwrap_or(0)
         });
-    let bare_stage = stage > chain_len || repeats_an_agent(run, stage, agent.as_deref(), repair);
+    let after_review = live.as_ref().is_some_and(|l| l["after_review"].is_u64())
+        || checking_note
+            .as_ref()
+            .is_some_and(|c| c["stage"].as_u64() == Some(stage) && c["after_review"].is_u64());
+    let bare_stage =
+        stage > chain_len || after_review || repeats_an_agent(run, stage, agent.as_deref(), repair);
     // A retried last agent is a stage past the chain: `stages` in JSON never falls behind it.
     let stages = chain_len.max(stage);
     let worktree = run["worktree"].as_str().unwrap_or("");
@@ -379,12 +384,31 @@ fn view(root: &Path, run: &Value) -> View {
         && waiting_note.is_none()
         && state == "running"
         && stage == 0;
+    // A review that runs now, or that relay was stopped in.
+    let stopped_review = run["reviews"]
+        .as_array()
+        .and_then(|r| r.last())
+        .filter(|r| {
+            past && live.is_none()
+                && r["how"]
+                    .as_str()
+                    .is_some_and(|h| h.starts_with("interrupted"))
+        });
+    let review = live
+        .as_ref()
+        .and_then(|l| l["review"].as_u64())
+        .or_else(|| stopped_review.and_then(|r| r["n"].as_u64()));
+    if let Some(r) = stopped_review {
+        agent = r["agent"].as_str().map(str::to_string);
+        model = r["model"].as_str().map(str::to_string);
+    }
     let stopped_preflight = past
         && live.is_none()
         && checking_note.is_none()
         && waiting_note.is_none()
         && is_interrupted(run)
-        && stage == 0;
+        && stage == 0
+        && review.is_none();
     let stage_interrupted =
         past && live.is_none() && checking_note.is_none() && last_stage_interrupted;
     let accept_interrupted = stage_interrupted
@@ -432,6 +456,14 @@ fn view(root: &Path, run: &Value) -> View {
         "lock_wait_secs": lock_wait.as_ref().map(|(_, secs)| secs),
         "still_running_pgid": orphan.map(|(pgid, _)| pgid),
     });
+    if let Some(obj) = json.as_object_mut() {
+        if let Some(n) = review {
+            obj.insert("review".to_string(), json!(n));
+        }
+        if let Some(reviews) = run.get("reviews") {
+            obj.insert("reviews".to_string(), reviews.clone());
+        }
+    }
     if let (Some((round, max)), Some(obj)) = (repair, json.as_object_mut()) {
         obj.insert("repair".to_string(), json!(round));
         obj.insert("repair_max".to_string(), json!(max));
@@ -572,6 +604,9 @@ fn stage_and_agent(v: &View) -> String {
     } else {
         format!("/{stages}")
     };
+    if let Some(n) = v.json["review"].as_u64() {
+        return format!("review {n} {agent}");
+    }
     format!("stage {stage}{of} {agent}{repair}")
 }
 
@@ -593,7 +628,10 @@ fn repeats_an_agent(
         if n > stage {
             break;
         }
-        if !s["repair"].is_null() || is_retry(run, before, n, s["agent"].as_str()) {
+        if !s["repair"].is_null()
+            || !s["after_review"].is_null()
+            || is_retry(run, before, n, s["agent"].as_str())
+        {
             return true;
         }
         before = Some(s);
@@ -739,6 +777,10 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
             "  {label} {}",
             waiting_phrase(v.waiting_agent.as_deref(), until)
         );
+        return;
+    }
+    if v.past && v.json["review"].is_u64() {
+        let _ = writeln!(w, "  was doing reviewing the change");
         return;
     }
     let body = if v.checking || v.stage_started.is_none() {
@@ -2231,6 +2273,8 @@ mod tests {
             idle_timeout: None,
             link: None,
             wait_for_limit: None,
+            review: None,
+            review_rounds: None,
         };
         let mut out = Vec::new();
         let code = crate::relay::run_resume(&mut out, std::ffi::OsStr::new(""), &request);
@@ -2591,5 +2635,142 @@ mod tests {
         assert_eq!(rows[0]["waiting_agent"], "claude");
         assert_eq!(rows[0]["waiting_until"], expected_until);
         assert_eq!(rows[0]["agent"], "cursor-agent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_review_after_accepted_without_agent_is_not_preflight() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let mut run = RunLog::create(
+            root.path(),
+            "relay/9-9-6",
+            meta("stopped in review", "/no/such/worktree"),
+        )
+        .unwrap();
+        run.set("started", json!(clock.saturating_sub(120)));
+        run.set("pid", json!(0x7fff_fff0_u32));
+        run.set("accepted_without_agent", json!(true));
+        run.set("interrupted", json!(true));
+        run.review(
+            1,
+            "",
+            "",
+            json!({
+                "n": 1,
+                "after_stage": 0,
+                "agent": "cursor-agent",
+                "model": "composer",
+                "how": "interrupted (SIGINT)",
+                "why": null,
+                "secs": 3,
+                "verdict": null,
+                "findings": 0,
+                "sent_back": false,
+                "log": "review1.log",
+            }),
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-9-9-6"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("review 1 cursor-agent"), "{text}");
+        assert!(
+            !text.contains("stopped during the acceptance preflight"),
+            "{text}"
+        );
+        assert!(text.contains("was doing reviewing the change"), "{text}");
+        assert!(
+            !text.contains("was doing checking the acceptance command"),
+            "{text}"
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-9-9-6"),
+                false,
+                true
+            ),
+            0
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(rows[0]["review"], 1);
+        assert_eq!(rows[0]["agent"], "cursor-agent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checking_a_stage_after_a_review_drops_the_chain_total() {
+        let root = tempfile::tempdir().unwrap();
+        let clock = now();
+        let mut run = RunLog::create(
+            root.path(),
+            "relay/9-9-7",
+            meta("checking after review", "/no/such/worktree"),
+        )
+        .unwrap();
+        run.set("started", json!(clock.saturating_sub(120)));
+        run.stage(
+            1,
+            "",
+            "",
+            "",
+            json!({"agent": "cursor-agent", "how": "finished", "secs": 10, "files": 1, "accepted": true}),
+        );
+        run.review(
+            1,
+            "1. a.rs:1 - bug -> wrong.\nREVIEW: CHANGES",
+            "",
+            json!({
+                "n": 1,
+                "after_stage": 1,
+                "agent": "claude",
+                "how": "finished",
+                "secs": 5,
+                "verdict": "changes",
+                "findings": 1,
+                "sent_back": true,
+                "log": "review1.log",
+            }),
+        );
+        {
+            let mut s = run.start_stage(2, "cursor-agent", None);
+            s.after_review(1);
+        }
+        let checking: Value = serde_json::from_str(
+            &std::fs::read_to_string(run.dir().join("checking.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(checking["after_review"], 1);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-9-9-7"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("stage 2 cursor-agent"), "{text}");
+        assert!(!text.contains("stage 2/2 cursor-agent"), "{text}");
     }
 }

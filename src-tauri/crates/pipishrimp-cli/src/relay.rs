@@ -9,6 +9,8 @@
 
 #[path = "relay_resume.rs"]
 mod relay_resume;
+#[path = "relay_review.rs"]
+pub(crate) mod relay_review;
 
 use crate::relay_log::{self, RunLog};
 use crate::relay_remote::{self, AcceptHost, RemoteCheck};
@@ -96,6 +98,10 @@ pub struct RelayOptions {
     pub link: Vec<String>,
     /// Total time allowed to wait for usage limits to reset (`None`: never wait).
     pub wait_for_limit: Option<Duration>,
+    /// The agent (`agent` or `agent:model`) that reads an accepted change (`None`: no review).
+    pub review: Option<String>,
+    /// How often its findings are sent back (`0..=3`).
+    pub review_rounds: usize,
 }
 
 /// Extra margin added past a reported reset time before resuming.
@@ -110,6 +116,9 @@ pub const DEFAULT_ACCEPT_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_STAGE_TIMEOUT_SECS: u64 = 900;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_REPAIR_ROUNDS: usize = 0;
+/// Maximum allowed value for `--review-rounds`.
+pub const MAX_REVIEW_ROUNDS: usize = 3;
+pub const DEFAULT_REVIEW_ROUNDS: usize = 1;
 
 /// CLI overrides for `pipishrimp relay --resume <RUN>`.
 #[derive(Default)]
@@ -127,6 +136,9 @@ pub struct ResumeOptions {
     pub idle_timeout: Option<Option<Duration>>,
     pub link: Option<Vec<String>>,
     pub wait_for_limit: Option<Duration>,
+    /// `Some("none")` turns the review off; `None` keeps the old run's value.
+    pub review: Option<String>,
+    pub review_rounds: Option<usize>,
 }
 
 /// Injectable clock and wait parameters so tests do not have to sleep for a full minute.
@@ -766,6 +778,14 @@ fn limit_blocks(key: &str, binary: &str, model: Option<&str>) -> bool {
     }
 }
 
+/// The last sentence of a hand-off packet.
+const CLOSING_PASSED: &str = "Continue from the current state of the files. Do not redo work that is already right. \
+     The acceptance command already passes, so compare the current work against the task above, \
+     finish anything that is still missing or broken, and finish without making changes if nothing is missing.";
+const CLOSING_FAILING: &str =
+    "Continue from the current state of the files. Do not redo work that is already right. \
+     Finish when the acceptance command exits 0.";
+
 #[allow(clippy::too_many_arguments)]
 fn handoff_packet_with_facts(
     task: &str,
@@ -871,12 +891,9 @@ fn handoff_packet_with_facts(
         claim.insert_str(0, &format!("How the previous stage ended: {how}\n"));
     }
     let closing = if accept_passed {
-        "Continue from the current state of the files. Do not redo work that is already right. \
-         The acceptance command already passes, so compare the current work against the task above, \
-         finish anything that is still missing or broken, and finish without making changes if nothing is missing."
+        CLOSING_PASSED
     } else {
-        "Continue from the current state of the files. Do not redo work that is already right. \
-         Finish when the acceptance command exits 0."
+        CLOSING_FAILING
     };
     format!(
         "{task}\n\n---\n{intro}\n\
@@ -1460,6 +1477,7 @@ fn note_settings<W: Write>(
     w: &mut W,
     repo: &std::path::Path,
     before: Option<&SharedSettings>,
+    when: &str,
     all: &mut Vec<String>,
 ) -> Vec<String> {
     let Some((before, after)) = before.zip(shared_settings(repo)) else {
@@ -1467,7 +1485,7 @@ fn note_settings<W: Write>(
     };
     let changed = changed_settings(before, &after);
     if !changed.is_empty() {
-        let _ = writeln!(w, "note: {}", settings_sentence("this stage", &changed));
+        let _ = writeln!(w, "note: {}", settings_sentence(when, &changed));
     }
     for name in &changed {
         if !all.contains(name) {
@@ -1748,6 +1766,21 @@ fn passed_before(on_base: bool) -> &'static str {
     }
 }
 
+/// What a stage line says after the agent's name: the review it follows, the repair it is.
+fn stage_note(after_review: Option<usize>, repair: Option<(usize, usize)>) -> String {
+    let mut note = after_review.map_or_else(String::new, |n| format!(" (after review {n})"));
+    if let Some((round, max)) = repair {
+        note.push_str(&format!(" (repair {round}/{max})"));
+    }
+    note
+}
+
+fn note_after_review(info: &mut serde_json::Value, after_review: Option<usize>) {
+    if let (Some(n), Some(obj)) = (after_review, info.as_object_mut()) {
+        obj.insert("after_review".to_string(), json!(n));
+    }
+}
+
 /// Keep `finished: false` and `accepted: null` so relay-log, relay-status and relay-clean
 /// recognize the stopped run as interrupted once this process exits.
 fn finish_interrupted<W: Write>(
@@ -1755,6 +1788,7 @@ fn finish_interrupted<W: Write>(
     wt: &Worktree,
     log: &mut Option<RunLog>,
     code: i32,
+    passed: Option<&str>,
 ) -> i32 {
     if let Some(log) = log.as_mut() {
         log.clear_waiting();
@@ -1767,6 +1801,14 @@ fn finish_interrupted<W: Write>(
         w,
         "\nInterrupted. The worktree and branch were kept: {branch} ({work})"
     );
+    if let Some(commit) = passed {
+        let short = git(&wt.repo, &["rev-parse", "--short", commit]);
+        let short = short.trim();
+        let _ = writeln!(
+            w,
+            "The check had already passed on {short}; to take that work: git merge {short}"
+        );
+    }
     note_log(w, log);
     note_continue(w, log);
     code
@@ -2199,6 +2241,13 @@ fn run_inner_with_resume<W: Write>(
         );
         return 2;
     }
+    if opts.review_rounds > MAX_REVIEW_ROUNDS {
+        let _ = writeln!(
+            w,
+            "relay: --review-rounds must be between 0 and {MAX_REVIEW_ROUNDS}"
+        );
+        return 2;
+    }
     let accept_host = match opts.accept_host.as_deref() {
         Some(spec) => match AcceptHost::parse(spec) {
             Ok(h) => Some(h),
@@ -2216,6 +2265,18 @@ fn run_inner_with_resume<W: Write>(
             let _ = writeln!(w, "relay: {e}");
             return 2;
         }
+    };
+    let mut reviews = match &opts.review {
+        Some(spec) => match resolve_chain(std::slice::from_ref(spec), &found) {
+            Ok(mut one) => one
+                .pop()
+                .map(|(f, model)| relay_review::Reviews::new(f, model)),
+            Err(e) => {
+                let _ = writeln!(w, "relay: --review: {e}");
+                return 2;
+            }
+        },
+        None => None,
     };
     if let Some(code) = stop.exit_code() {
         let _ = writeln!(w, "\nInterrupted.");
@@ -2476,6 +2537,16 @@ fn run_inner_with_resume<W: Write>(
             if let Some(host) = &accept_host {
                 obj.insert("accept_host".to_string(), json!(host.raw));
             }
+            if let Some(spec) = &opts.review {
+                obj.insert("review".to_string(), json!(spec));
+                obj.insert("review_rounds".to_string(), json!(opts.review_rounds));
+            }
+            if let Some((agent, findings)) = resume.as_ref().and_then(|p| p.from_review.as_ref()) {
+                obj.insert(
+                    "from_review".to_string(),
+                    json!({"agent": agent, "findings": findings}),
+                );
+            }
             if let Some(plan) = &resume {
                 obj.insert("resumed_from".to_string(), json!(plan.old_id));
                 if carry.as_ref().is_some_and(|c| c.carried_over) {
@@ -2548,7 +2619,7 @@ fn run_inner_with_resume<W: Write>(
         if !wt.status_lines().is_empty() {
             wt.restore_all();
         }
-        return finish_interrupted(w, &wt, &mut log, code);
+        return finish_interrupted(w, &wt, &mut log, code, None);
     }
     let can_accept_without_agent = resume
         .as_ref()
@@ -2605,7 +2676,13 @@ fn run_inner_with_resume<W: Write>(
                     if !wt.status_lines().is_empty() {
                         wt.restore_all();
                     }
-                    return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
+                    return finish_interrupted(
+                        w,
+                        &wt,
+                        &mut log,
+                        stop.exit_code().unwrap_or(130),
+                        None,
+                    );
                 }
                 RemoteCheck::Unavailable(reason) => {
                     // What a checkout hook made would be carried over by a resume.
@@ -2670,7 +2747,7 @@ fn run_inner_with_resume<W: Write>(
                 if !wt.status_lines().is_empty() {
                     wt.restore_all();
                 }
-                return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130));
+                return finish_interrupted(w, &wt, &mut log, stop.exit_code().unwrap_or(130), None);
             }
             Ok(o) if o.timed_out => {
                 let _ = writeln!(
@@ -2689,6 +2766,9 @@ fn run_inner_with_resume<W: Write>(
             Ok(o) if o.exit == Some(0) => {
                 pre_accept_passed = true;
                 if can_accept_without_agent {
+                    if reviews.is_some() {
+                        acceptance_output = o.output();
+                    }
                     accepted = true;
                     accepted_without_agent = true;
                     if let Some(plan) = &resume {
@@ -2758,7 +2838,7 @@ fn run_inner_with_resume<W: Write>(
         if !wt.status_lines().is_empty() {
             wt.restore_all();
         }
-        return finish_interrupted(w, &wt, &mut log, code);
+        return finish_interrupted(w, &wt, &mut log, code, None);
     }
     // The tree was fresh (or at the carried-over commit): whatever differs now would be committed
     // as the first agent's work (or is missing from the accepted branch).
@@ -2791,8 +2871,21 @@ fn run_inner_with_resume<W: Write>(
         wt.restore_all();
     }
     let mut some_stage_worked = false;
+    // The section about a review's findings in the prompts of the round that works on them.
+    let mut review_section = resume
+        .as_ref()
+        .and_then(|p| p.from_review.as_ref())
+        .map(|(agent, findings)| relay_review::findings_section(agent, findings));
+    // The number of that review, when it is one of this run's.
+    let mut after_review: Option<usize> = None;
+    // The work the check passed on before it was last reviewed.
+    let mut accepted_commit: Option<String> = None;
     if let Some(plan) = resume {
-        if !accepted_without_agent {
+        if accepted_without_agent {
+            // Who a review's findings go to is told what the last agent did.
+            previous = Some(plan.make_previous(true));
+            exhausted = plan.exhausted;
+        } else {
             let has_changes = !wt.changed_files().is_empty();
             // Work carried over is work to check, whatever this run's agents manage.
             some_stage_worked = has_changes;
@@ -2836,14 +2929,64 @@ fn run_inner_with_resume<W: Write>(
     let mut waits_done = 0usize;
     let mut waited_total = Duration::ZERO;
     loop {
-        if accepted_without_agent {
-            break;
+        if accepted {
+            if reviews.is_none() {
+                break;
+            }
+            let branch = format!("refs/heads/{}", wt.branch);
+            let tip = git(&wt.repo, &["rev-parse", &branch]).trim().to_string();
+            if let Some(log) = log.as_mut() {
+                log.set("accepted_commit", json!(tip));
+            }
+            accepted_commit = Some(tip);
         }
         if let Some(code) = stop.exit_code() {
-            return finish_interrupted(w, &wt, &mut log, code);
+            return finish_interrupted(w, &wt, &mut log, code, accepted_commit.as_deref());
+        }
+        if let (true, Some(reviews)) = (accepted, reviews.as_mut()) {
+            let report = previous
+                .as_ref()
+                .filter(|p| !p.no_claim)
+                .map_or("", |p| p.outcome.stdout.as_str());
+            let review_dir = work_dir_choice.choose(w);
+            let settings_before = shared_settings(&wt.repo);
+            let scene = relay_review::Scene {
+                wt: &wt,
+                work_dir: &review_dir,
+                opts,
+                stop,
+            };
+            let writer = chain[index].0.agent.binary;
+            let next = reviews.step(w, &scene, &mut log, stage, writer, report);
+            note_settings(
+                w,
+                &wt.repo,
+                settings_before.as_ref(),
+                "this review",
+                &mut settings_changed,
+            );
+            match next {
+                relay_review::Step::Done => break,
+                relay_review::Step::Stopped(code) => {
+                    return finish_interrupted(w, &wt, &mut log, code, accepted_commit.as_deref());
+                }
+                relay_review::Step::SendBack(section, n) => {
+                    review_section = Some(section);
+                    after_review = Some(n);
+                    accepted = false;
+                    repairs_done = 0;
+                    current_repair = None;
+                    retried = false;
+                    continue;
+                }
+            }
         }
         if index >= chain.len() {
-            if accepted || !last_taken || !exhausted.values().any(|ex| ex.chain_index.is_some()) {
+            // With accepted work in hand, a round after a review is not worth a wait.
+            if accepted_commit.is_some()
+                || !last_taken
+                || !exhausted.values().any(|ex| ex.chain_index.is_some())
+            {
                 break;
             }
             let Some(total_budget) = opts.wait_for_limit else {
@@ -2912,7 +3055,7 @@ fn run_inner_with_resume<W: Write>(
                         }),
                     );
                 }
-                return finish_interrupted(w, &wt, &mut log, code);
+                return finish_interrupted(w, &wt, &mut log, code, accepted_commit.as_deref());
             }
             if let Some(log) = log.as_mut() {
                 log.clear_waiting();
@@ -3005,10 +3148,14 @@ fn run_inner_with_resume<W: Write>(
                 } else {
                     packet
                 };
-                if claim.is_none() {
+                let packet = if claim.is_none() {
                     attach_last_error(packet, &prev.outcome.stderr, prev.error_text.as_deref())
                 } else {
                     packet
+                };
+                match &review_section {
+                    Some(section) => relay_review::add_findings(packet, section),
+                    None => packet,
                 }
             }
         };
@@ -3063,7 +3210,10 @@ fn run_inner_with_resume<W: Write>(
             let mut live = log.as_mut().map(|l| {
                 l.start_repair_stage(stage, f.agent.binary, model.as_deref(), current_repair)
             });
-            if let Some(live) = &live {
+            if let Some(live) = live.as_mut() {
+                if let Some(n) = after_review {
+                    live.after_review(n);
+                }
                 live.watch_next_spawn();
             }
             run_watched_until_result(
@@ -3193,18 +3343,20 @@ fn run_inner_with_resume<W: Write>(
             let how = interrupted_how(code, last_action.as_deref());
             let secs = started.elapsed().as_secs();
             let times = relay_log::format_stage_times(agent_secs, None);
-            let repair_note = match current_repair {
-                Some((round, max)) => format!(" (repair {round}/{max})"),
-                None => String::new(),
-            };
+            let repair_note = stage_note(after_review, current_repair);
             let _ = writeln!(
                 w,
                 "stage {stage}  {:<13}{repair_note} {}, {times}, acceptance: skipped",
                 f.agent.binary,
                 printable(&how),
             );
-            let settings =
-                note_settings(w, &wt.repo, settings_before.as_ref(), &mut settings_changed);
+            let settings = note_settings(
+                w,
+                &wt.repo,
+                settings_before.as_ref(),
+                "this stage",
+                &mut settings_changed,
+            );
             if let Some(log) = log.as_mut() {
                 // Nothing was committed for this stage: count its commits and its edits alike.
                 let mut changed = std::collections::BTreeSet::new();
@@ -3240,13 +3392,14 @@ fn run_inner_with_resume<W: Write>(
                     "ignored_new": Vec::<String>::new(),
                     "settings_changed": settings,
                 });
+                note_after_review(&mut info, after_review);
                 if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
                     obj.insert("repair".to_string(), json!(round));
                     obj.insert("repair_max".to_string(), json!(max));
                 }
                 log.stage(stage, &outcome.stdout, &outcome.stderr, "", info);
             }
-            return finish_interrupted(w, &wt, &mut log, code);
+            return finish_interrupted(w, &wt, &mut log, code, accepted_commit.as_deref());
         }
         // Whatever the agent did with branches (made its own, committed itself, went detached),
         // make the relay branch hold its work: that is the branch the user is told to merge.
@@ -3624,10 +3777,7 @@ fn run_inner_with_resume<W: Write>(
         if let (Some(host), Some(unreachable)) = (&accept_host, accept_unavailable) {
             let secs = started.elapsed().as_secs();
             let times = relay_log::format_stage_times(agent_secs, check_secs);
-            let repair_note = match current_repair {
-                Some((round, max)) => format!(" (repair {round}/{max})"),
-                None => String::new(),
-            };
+            let repair_note = stage_note(after_review, current_repair);
             let _ = writeln!(
                 w,
                 "stage {stage}  {:<13}{repair_note} {}, {times}, {files} file(s) changed, acceptance: UNAVAILABLE ({})",
@@ -3638,8 +3788,13 @@ fn run_inner_with_resume<W: Write>(
             if let Some(note) = &reason_note {
                 let _ = writeln!(w, "{note}");
             }
-            let settings =
-                note_settings(w, &wt.repo, settings_before.as_ref(), &mut settings_changed);
+            let settings = note_settings(
+                w,
+                &wt.repo,
+                settings_before.as_ref(),
+                "this stage",
+                &mut settings_changed,
+            );
             if let Some(log) = log.as_mut() {
                 let mut info = json!({
                     "agent": f.agent.binary,
@@ -3670,6 +3825,7 @@ fn run_inner_with_resume<W: Write>(
                     "ignored_new": Vec::<String>::new(),
                     "settings_changed": settings,
                 });
+                note_after_review(&mut info, after_review);
                 if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
                     obj.insert("repair".to_string(), json!(round));
                     obj.insert("repair_max".to_string(), json!(max));
@@ -3686,6 +3842,10 @@ fn run_inner_with_resume<W: Write>(
                     log.set("exhausted", exhausted_json(&exhausted));
                 }
             }
+            // A round after a review that cannot be checked has failed: the accepted work stays.
+            if accepted_commit.is_some() {
+                break;
+            }
             return finish_remote_unavailable(w, &wt, host, &unreachable, &mut log);
         }
         if accept_interrupted {
@@ -3700,18 +3860,20 @@ fn run_inner_with_resume<W: Write>(
             let label = if ran_accept { "interrupted" } else { "skipped" };
             let secs = started.elapsed().as_secs();
             let times = relay_log::format_stage_times(agent_secs, check_secs);
-            let repair_note = match current_repair {
-                Some((round, max)) => format!(" (repair {round}/{max})"),
-                None => String::new(),
-            };
+            let repair_note = stage_note(after_review, current_repair);
             let _ = writeln!(
                 w,
                 "stage {stage}  {:<13}{repair_note} {}, {times}, {files} file(s) changed, acceptance: {label}",
                 f.agent.binary,
                 printable(&how),
             );
-            let settings =
-                note_settings(w, &wt.repo, settings_before.as_ref(), &mut settings_changed);
+            let settings = note_settings(
+                w,
+                &wt.repo,
+                settings_before.as_ref(),
+                "this stage",
+                &mut settings_changed,
+            );
             if let Some(log) = log.as_mut() {
                 let mut info = json!({
                     "agent": f.agent.binary,
@@ -3741,6 +3903,7 @@ fn run_inner_with_resume<W: Write>(
                     "ignored_new": Vec::<String>::new(),
                     "settings_changed": settings,
                 });
+                note_after_review(&mut info, after_review);
                 if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
                     obj.insert("repair".to_string(), json!(round));
                     obj.insert("repair_max".to_string(), json!(max));
@@ -3760,7 +3923,7 @@ fn run_inner_with_resume<W: Write>(
             if taken && !wt.status_lines().is_empty() {
                 wt.restore_after_check(&untracked_before);
             }
-            return finish_interrupted(w, &wt, &mut log, code);
+            return finish_interrupted(w, &wt, &mut log, code, accepted_commit.as_deref());
         }
         let accept_changed: Vec<String> = if taken {
             wt.status_lines()
@@ -3862,10 +4025,7 @@ fn run_inner_with_resume<W: Write>(
         } else {
             String::new()
         };
-        let repair_note = match current_repair {
-            Some((round, max)) => format!(" (repair {round}/{max})"),
-            None => String::new(),
-        };
+        let repair_note = stage_note(after_review, current_repair);
         let times = relay_log::format_stage_times(agent_secs, check_secs);
         let _ = writeln!(
             w,
@@ -3930,7 +4090,13 @@ fn run_inner_with_resume<W: Write>(
                 if ignored_new.len() == 1 { "it" } else { "them" },
             );
         }
-        let settings = note_settings(w, &wt.repo, settings_before.as_ref(), &mut settings_changed);
+        let settings = note_settings(
+            w,
+            &wt.repo,
+            settings_before.as_ref(),
+            "this stage",
+            &mut settings_changed,
+        );
         let mut off_branch = Vec::new();
         if !nested.is_empty() {
             off_branch.push(format!(
@@ -3990,6 +4156,7 @@ fn run_inner_with_resume<W: Write>(
                 "ignored_new": ignored_new,
                 "settings_changed": settings,
             });
+            note_after_review(&mut info, after_review);
             if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
                 obj.insert("repair".to_string(), json!(round));
                 obj.insert("repair_max".to_string(), json!(max));
@@ -4110,6 +4277,20 @@ fn run_inner_with_resume<W: Write>(
             });
             continue;
         }
+        // The top of the loop reviews it.
+        if accepted && reviews.is_some() {
+            previous = Some(PreviousRun {
+                name: name.to_string(),
+                outcome,
+                no_claim: ended_early || result_error,
+                out_of_usage: false,
+                accept_passed: true,
+                how: (!clean_finish).then_some(how),
+                changed: Some(changed_paths),
+                error_text: said,
+            });
+            continue;
+        }
         if accepted || !taken {
             // nothing usable to hand to the next agent: it would start from a worktree the relay
             // branch does not describe
@@ -4129,6 +4310,23 @@ fn run_inner_with_resume<W: Write>(
         repairs_done = 0;
         current_repair = None;
         index += 1;
+    }
+    // The round after a review ended without an accepted stage: back to the accepted work.
+    let mut went_back: Option<&str> = None;
+    let mut not_put_back: Option<String> = None;
+    if let (false, Some(commit), Some(reviews)) = (accepted, &accepted_commit, reviews.as_mut()) {
+        // `after_stage` of the last review: the stage whose work this is.
+        let stage = reviews.after_stage();
+        if let Err(why) = relay_review::go_back(&wt, commit, stage) {
+            not_put_back = Some(format!(
+                "{why}; take the accepted work with: git merge {commit}"
+            ));
+        }
+        reviews.round_failed();
+        went_back = Some(commit);
+        accepted = true;
+        unproven = None;
+        ended_out_of_usage = None;
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
     let mut cautions: Vec<String> = Vec::new();
@@ -4155,8 +4353,18 @@ fn run_inner_with_resume<W: Write>(
         if !settings_changed.is_empty() {
             cautions.push(settings_sentence("this run", &settings_changed));
         }
+        cautions.extend(not_put_back);
+        cautions.extend(reviews.as_ref().and_then(|r| r.caution.clone()));
         // Relay's own commit of what checkout left modified is not the agent changing something.
         let unchanged = match &normalized {
+            _ if went_back.is_some() => {
+                let own = normalized.as_ref().filter(|_| wt.start == wt.base);
+                let from = own.unwrap_or(&wt.base);
+                let to = went_back.unwrap_or_default();
+                git(&wt.repo, &["diff", "--name-only", from, to])
+                    .trim()
+                    .is_empty()
+            }
             Some(own) if wt.start == wt.base => {
                 git(&wt.path, &["diff", "--name-only", own, "HEAD"])
                     .trim()
@@ -4478,6 +4686,8 @@ mod tests {
             log_root: None,
             link: Vec::new(),
             wait_for_limit: None,
+            review: None,
+            review_rounds: DEFAULT_REVIEW_ROUNDS,
         }
     }
 
