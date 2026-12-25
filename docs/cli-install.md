@@ -450,6 +450,8 @@ or `[[ ]]`.
 Relay commits the work before the check (a stage that changed nothing adds no commit), so compare with
 `git diff --name-only $RELAY_BASE -- <paths>`, not with HEAD or HEAD~1. `RELAY_BASE` is set for every run of
 `--accept`, on `--accept-host` too, to the full hash of the run's base commit (the original one with `--resume`).
+Do not use `git stash` in `--accept`: relay has already committed the work, so there is nothing to stash; to run
+something without the change use `git worktree add --detach <dir> $RELAY_BASE`.
 When the check already passed before any agent ran, a stage whose agent did not finish normally is not accepted and
 the next agent takes over; with none left relay prints `Not finished: <agent> <how>. ...` and exits 1.
 
@@ -550,6 +552,8 @@ be written (a full disk), relay says so.
   Submodules are not checked out in the relay worktree: start `--accept` with `git submodule update --init`.
 - Worktrees of one repository share `git stash`. Each prompt tells the agent not to use it; an entry an agent leaves
   is named (`git stash show -p <sha>`) and never touched.
+- They also share `.git/config` and the hooks: relay names what changed there during a stage (never the values,
+  and it changes nothing back), since it applies to your own checkout too.
 - Before any agent starts, `--accept` is run once on the untouched checkout; a note says if it already passes (it then
   cannot show the task was done) or cannot run (exit 126/127).
 - Notes after a stage: files the agent made that `.gitignore` hides are not on the relay branch; an agent that made its
@@ -565,7 +569,8 @@ be written (a full disk), relay says so.
   with a repository made inside it, or a submodule with commits on no remote, and the run of a killed relay whose
   agent or check is still running (`relay-status`). Ignored
   files do not count as changes. It also lists, without removing them, worktree directories that no run record names
-  (path, age, and the `git worktree remove` command). A run whose process cannot be checked is left alone. After `--yes` removes a
+  (path, age, and the `git worktree remove` command), also in the temp directory, where versions before 0.1.15
+  made them. A run whose process cannot be checked is left alone. After `--yes` removes a
   worktree, a stripped record goes the next time a relay starts.
 
 **Resuming a run (`--resume`).** When a relay ends without an accepted result and has a record, it prints

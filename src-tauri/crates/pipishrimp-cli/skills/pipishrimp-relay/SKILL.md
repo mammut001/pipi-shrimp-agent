@@ -53,7 +53,8 @@ when the pass needs a look (below).
   test) next to the build. It runs with `sh` (dash on Debian and Ubuntu), also on `--accept-host`: use `bash -c '...'`
   for `pipefail`, `source` or `[[ ]]`. relay commits the work before the check, so compare with
   `git diff --name-only $RELAY_BASE -- <paths>` (`RELAY_BASE`: the run's base commit), not with HEAD or HEAD~1. A stage
-  that changed nothing adds no commit.
+  that changed nothing adds no commit. Do not use `git stash` in `--accept`: relay has already committed the work, so
+  there is nothing to stash; to run something without the change use `git worktree add --detach <dir> $RELAY_BASE`.
 - **Time limits.** `--accept-timeout` (default 600 s) limits each run of `--accept`; raise it for a long test suite.
   `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
   turns it off) stops an agent that prints events when no event arrives for that long and no command it started is

@@ -84,6 +84,7 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
                     Some(AgentEvent::ToolFinished { id: String::new() })
                 }
                 StreamEvent::Finished { ok, text, .. } => Some(AgentEvent::Finished { ok, text }),
+                StreamEvent::AgySilentError => None,
                 StreamEvent::Background(_)
                 | StreamEvent::ShellEnded { .. }
                 | StreamEvent::ShellsAborted => Some(AgentEvent::Other),
@@ -129,6 +130,8 @@ pub struct StreamState {
     result_error_text: Option<String>,
     /// The status line for the background tasks still running; `None` when there are none.
     background: Option<String>,
+    /// agy reported an error without text, and no tool call or answer has come since.
+    silent_error: bool,
     /// Inside a `{` line too long to arrive whole.
     oversized: bool,
     /// The last line pushed was a piece of such a line.
@@ -211,6 +214,7 @@ impl StreamState {
                         error_text,
                     } => self.on_finished(ok, text, error_text),
                     StreamEvent::Background(waiting) => self.background = waiting,
+                    StreamEvent::AgySilentError => self.silent_error = self.result.is_none(),
                     StreamEvent::ShellBackgrounded { id, shell } => {
                         self.on_shell_backgrounded(&id, shell)
                     }
@@ -258,6 +262,9 @@ impl StreamState {
     /// and moves back to an older tool when that one is the one still running.
     /// With no tool open, the background tasks being waited for come first.
     pub fn last_action(&self) -> Option<&str> {
+        if self.silent_error {
+            return Some("agy reported an error (no text)");
+        }
         self.background
             .as_deref()
             .filter(|_| self.open.is_empty())
@@ -343,6 +350,9 @@ impl StreamState {
                 if !subagent && self.result.is_none() && !text.is_empty() {
                     self.clear_usage_limit();
                 }
+                if !text.is_empty() {
+                    self.silent_error = false;
+                }
                 self.add_text(&text)
             }
             AgentEvent::Retry(message) => {
@@ -418,6 +428,7 @@ impl StreamState {
             self.clear_usage_limit();
         }
         self.tool_calls += 1;
+        self.silent_error = false;
         let id = if idless {
             self.idless_seq = self.idless_seq.saturating_add(1);
             format!("\u{0}{}", self.idless_seq)
@@ -455,6 +466,7 @@ impl StreamState {
             self.clear_usage_limit();
         }
         self.tool_calls += 1;
+        self.silent_error = false;
         if self.open.is_empty() {
             self.last_action = Some(action_line(&name, &detail));
         }
@@ -553,6 +565,7 @@ impl StreamState {
     }
 
     fn on_finished(&mut self, ok: bool, mut text: String, error_text: Option<String>) {
+        self.silent_error = false;
         // A tool that never printed its completion is not still running once the agent is done.
         self.open.clear();
         trim_tail(&mut text, TEXT_CAP);
@@ -578,6 +591,8 @@ enum StreamEvent {
         resets_at: Option<i64>,
         model: Option<&'static str>,
     },
+    /// An agy `error_message` step without any text.
+    AgySilentError,
     /// A non-rejected (or overage) `rate_limit_event`: clears a previous rejection.
     RateLimitAllowed,
     /// An agy tool/subagent finish without `step_index`: closes the newest open id-less tool,
@@ -842,12 +857,13 @@ fn step_events(value: &Value) -> Vec<StreamEvent> {
     }
     // An error step is the agent (`step_type` "error", state ERROR), not tool output.
     // The message has to be a retry, or the raw JSON is mistaken for what it said.
-    if step_type == "error" {
-        events.extend(
-            agent_error_text(step)
-                .map(AgentEvent::Retry)
-                .map(StreamEvent::Public),
-        );
+    // agy's server errors come as `error_message`, often with nothing to show.
+    if step_type == "error" || step_type == "error_message" {
+        match agent_error_text(step) {
+            Some(text) => events.push(StreamEvent::Public(AgentEvent::Retry(text))),
+            None if step_type == "error_message" => events.push(StreamEvent::AgySilentError),
+            None => {}
+        }
     }
     events
 }
@@ -1348,7 +1364,28 @@ pub fn usage_limit_line(text: &str) -> Option<String> {
                 || says_429(&low)
                 || says_payment_required(&low)
         })
-        .map(|l| l.trim().chars().take(160).collect())
+        .map(|l| {
+            let l = l.trim();
+            // A line of a printed JSON error: only what it says.
+            let said = ["message", "error", "detail"].iter().find_map(|key| {
+                l.starts_with(&format!("\"{key}\":"))
+                    .then(|| json_string_value(l, key))
+                    .flatten()
+            });
+            match said {
+                Some(said) => one_line(&said).trim().chars().take(160).collect(),
+                None => l.chars().take(160).collect(),
+            }
+        })
+}
+
+/// The string after `"<key>":` on a line of a printed JSON error.
+pub fn json_string_value(line: &str, key: &str) -> Option<String> {
+    let rest = line.split_once(&format!("\"{key}\""))?.1.trim_start();
+    serde_json::Deserializer::from_str(rest.strip_prefix(':')?)
+        .into_iter::<String>()
+        .next()?
+        .ok()
 }
 
 /// HTTP 402 about what the plan has left.
@@ -2681,6 +2718,26 @@ mod tests {
                 ok: true,
                 text: "done".into(),
             }]
+        );
+    }
+
+    #[test]
+    fn an_agy_error_message_without_text_shows_until_the_next_tool_call() {
+        let silent = r#"{"event":"step_update","step_update":{"step_index":52,"state":"DONE","step_type":"error_message","duration_seconds":0}}"#;
+        let tool = r#"{"event":"step_update","step_update":{"step_index":53,"state":"ACTIVE","step_type":"tool","tool_name":"read","tool_info":{"path":"a.rs"}}}"#;
+        let mut state = StreamState::default();
+        state.push_line(silent);
+        assert_eq!(state.last_action(), Some("agy reported an error (no text)"));
+        assert!(!state.tool_running());
+        assert_eq!(state.main_progress(), 0);
+        assert_eq!(state.usage_limit(), None);
+        assert_eq!(state.last_retry(), None);
+        state.push_line(tool);
+        assert!(state.last_action().unwrap().starts_with("read"));
+        let spoken = r#"{"event":"step_update","step_update":{"step_index":54,"state":"DONE","step_type":"error_message","message":"server overloaded"}}"#;
+        assert_eq!(
+            parse_line(spoken),
+            vec![AgentEvent::Retry("server overloaded".into())]
         );
     }
 

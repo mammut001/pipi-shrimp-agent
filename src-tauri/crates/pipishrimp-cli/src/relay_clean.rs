@@ -556,6 +556,17 @@ struct Orphan {
     repo: Option<PathBuf>,
 }
 
+/// Whether the `.git` of `wt` is a repository, or points at a directory that exists.
+fn names_a_repository(wt: &Path) -> bool {
+    let git = wt.join(".git");
+    match std::fs::read_to_string(&git) {
+        Ok(text) => text
+            .strip_prefix("gitdir:")
+            .is_some_and(|dir| wt.join(dir.trim()).exists()),
+        Err(_) => git.is_dir(),
+    }
+}
+
 /// The `pipishrimp-relay-<time>-<process>-<n>` directories in `place` that no record names and
 /// whose process is not running.
 fn orphans(place: &Path, all: &[Value]) -> Vec<Orphan> {
@@ -578,17 +589,22 @@ fn orphans(place: &Path, all: &[Value]) -> Vec<Orphan> {
             if named || running || !path.is_dir() {
                 return None;
             }
-            let repo = git_ok(
-                &path,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )
-            .map(|common| {
-                let common = PathBuf::from(common.trim());
-                match common.parent() {
-                    Some(parent) if common.ends_with(".git") => parent.to_path_buf(),
-                    _ => common,
-                }
-            });
+            // A temp directory can hold thousands of leftovers: ask git only where it can answer.
+            let repo = names_a_repository(&path)
+                .then(|| {
+                    git_ok(
+                        &path,
+                        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    )
+                })
+                .flatten()
+                .map(|common| {
+                    let common = PathBuf::from(common.trim());
+                    match common.parent() {
+                        Some(parent) if common.ends_with(".git") => parent.to_path_buf(),
+                        _ => common,
+                    }
+                });
             Some(Orphan { path, made, repo })
         })
         .collect();
@@ -612,14 +628,19 @@ fn shell_word(path: &Path) -> String {
 /// Print the plan; with `yes` also carry it out. Returns the exit code.
 pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) -> i32 {
     // Unit tests share the temp directory: what others leave there is not theirs to see.
-    let place = (!cfg!(test)).then(worktree_place);
-    run_in(w, root, place.as_deref(), older_than_days, yes)
+    let places = if cfg!(test) {
+        Vec::new()
+    } else {
+        // Versions before 0.1.15 made their worktrees in the temp directory.
+        vec![worktree_place(), std::env::temp_dir()]
+    };
+    run_in(w, root, &places, older_than_days, yes)
 }
 
 fn run_in<W: Write>(
     w: &mut W,
     root: &Path,
-    place: Option<&Path>,
+    places: &[PathBuf],
     older_than_days: u64,
     yes: bool,
 ) -> i32 {
@@ -631,7 +652,12 @@ fn run_in<W: Write>(
         }
     };
     let (plans, holds) = classify_runs(root, &all, older_than_days);
-    let unrecorded = place.map(|p| orphans(p, &all)).unwrap_or_default();
+    let unrecorded: Vec<Orphan> = places
+        .iter()
+        .enumerate()
+        .filter(|(at, place)| !places[..*at].iter().any(|p| same_path(p, place)))
+        .flat_map(|(_, place)| orphans(place, &all))
+        .collect();
     if plans.is_empty() && holds.is_empty() && unrecorded.is_empty() {
         let _ = writeln!(w, "nothing to clean (runs older than {older_than_days} day(s) with a worktree or a branch that holds nothing new)");
         return 0;
@@ -663,6 +689,15 @@ fn run_in<W: Write>(
         );
         for o in &unrecorded {
             let _ = writeln!(w, "  {}  ({})", o.path.display(), ago(o.made));
+            // Asked first: without its `.git`, git may answer for a repository further up.
+            if git_is_gone(&o.path) && only_directories(&o.path) == Some(true) {
+                let _ = writeln!(
+                    w,
+                    "    (emptied by the system; delete it: rm -r {})",
+                    shell_word(&o.path)
+                );
+                continue;
+            }
             let _ = match &o.repo {
                 Some(repo) => writeln!(
                     w,
@@ -841,11 +876,32 @@ mod tests {
             &["worktree", "add", "-q", "-b", "w", path, "main"],
         );
         let mut out = Vec::new();
-        run_in(&mut out, root.path(), Some(place.path()), 3, true);
+        run_in(
+            &mut out,
+            root.path(),
+            &[place.path().to_path_buf()],
+            3,
+            true,
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("does not remove them"), "{text}");
         assert!(text.contains(" worktree remove "), "{text}");
         assert!(!text.contains("nothing to clean"), "{text}");
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn an_emptied_worktree_is_named_once_with_how_to_delete_it() {
+        let (root, place) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // No process has this id.
+        let wt = place.path().join("pipishrimp-relay-100-2147483632-0");
+        std::fs::create_dir_all(wt.join("src/deep")).unwrap();
+        let places = [place.path().to_path_buf(), place.path().to_path_buf()];
+        let mut out = Vec::new();
+        run_in(&mut out, root.path(), &places, 3, true);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("emptied by the system").count(), 1, "{text}");
+        assert!(text.contains("delete it: rm -r "), "{text}");
         assert!(wt.exists());
     }
 
