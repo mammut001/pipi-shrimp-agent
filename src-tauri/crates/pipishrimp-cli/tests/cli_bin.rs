@@ -1534,3 +1534,27 @@ async fn relay_started_by_git_keeps_to_its_worktree_and_a_task_must_be_utf8() {
         "{said}"
     );
 }
+
+#[test]
+fn skill_install_with_dir_writes_only_there() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pipishrimp"))
+        .args(["skill", "install", "--dir"])
+        .arg(dir.path())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("pipishrimp-relay").join("SKILL.md")).unwrap(),
+        pipishrimp_cli::skill_cmd::RELAY_SKILL
+    );
+    assert!(!home.path().join(".claude").exists());
+    assert!(!home.path().join(".agents").exists());
+}

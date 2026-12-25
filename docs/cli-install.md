@@ -419,8 +419,8 @@ signals nothing itself.
 The worktree has only tracked files: `node_modules`, `.venv` and other untracked files are not there. Add
 `--link node_modules` to link yours in.
 
-The first agent works in a new git worktree on a branch `relay/...` (started from your last commit; your own
-checkout is never touched). `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
+The first agent works in a new git worktree on a branch `relay/<n>` (the run id is `relay-<n>`; started from your last commit; your own
+checkout is never touched). Tasks over 100,000 bytes are refused. `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
 work. When the agent stops, pipishrimp itself
 runs the `--accept` command; what the agent says about its own work is not the result. If it passes, the relay
 ends. If not, the next agent in the chain gets the task plus a handoff made of facts: the files the previous agent
@@ -499,7 +499,8 @@ with exactly the same model; agy's `third-party usage limit` (or
 `third-party quota reached`) skips only agy entries that do not name a `gemini` model,
 including entries with no model). If nobody is left and `--accept` passes, relay prints
 `Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
-records `accepted: false` and `out_of_usage` in `run.json`, and exits 1. A failed stage that only matched a
+records `accepted: false` and `out_of_usage` in `run.json`, and exits 1. A failed stage with changed files still
+checks stderr for a usage limit and is not retried. A failed stage that only matched a
 heuristic limit phrase is still marked `(looks like a usage limit: "...")`. An accepted stage that ended with a
 non-zero exit code (without a usage limit) or a signal is added to `Accepted, but check these first:`.
 `pipishrimp relay-log` lists the newest 30 runs as running, interrupted, unfinished, accepted, accepted (!), out of
@@ -521,7 +522,9 @@ be written (a full disk), relay says so.
 **Options and checks.**
 - `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5,grok:grok-4.7`: a chain entry may name the model for that
   agent (passed to its own `--model`). Needed for `claude` when your global setting names a model only a router
-  understands, because the child is started without `ANTHROPIC_*` variables.
+  understands, because the child is started without `ANTHROPIC_*` variables. A bare `claude` stage can fail with
+  "issue with the selected model": name one (`claude:<model>`). `agy models` lists agy's models. Put the agent with
+  the most free quota first; later agents run only if earlier ones fail.
 - `--link node_modules,.venv`: links those untracked paths of your checkout into the local worktree and keeps them
   out of the relay branch. The agent works on your real copy of them. `--link` applies only to the local worktree,
   not to a remote `--accept-host` worktree.
@@ -542,9 +545,9 @@ be written (a full disk), relay says so.
   tells the remote watchdog to kill the command's process group. What a command that ended normally left running in
   that group is stopped too. Waiting for the lock (up to 6 hours) and checkout
   does not count against `--accept-timeout`; a busy lock or timing out before the command starts is not retried and
-  ends the run with that reason and exit code 1. Another remote infrastructure failure (ssh exit 255, refused push,
+  ends the run with that reason and exit code 1. An unavailable remote check (ssh exit 255, failed push,
   missing `PATH`) is retried once after a short pause, then ends the run with that reason and exit code 1 without
-  handing it to an agent or using up the chain; the branch and worktree are kept. A private marker separates an
+  blaming an agent or using up the chain; the branch and worktree are kept. A private marker separates an
   acceptance command exiting 255 from an ssh
   255. `run.json` (`accept_host`) and `relay-log` (`check on ...`) record where the check ran. After the run,
   `refs/heads/relay-check/<run id>` is deleted (best effort; if that fails, stderr shows the command that removes it); the reusable worktree stays so build caches remain
@@ -567,7 +570,8 @@ be written (a full disk), relay says so.
   directory does not exist there, relay uses the worktree root and says so).
 - On Ctrl-C (`SIGINT`), `SIGTERM` or a terminal hangup (`SIGHUP`), relay kills the running agent or acceptance
   command group, keeps the worktree and branch, marks the run interrupted, prints where the work is, and exits 130,
-  143 or 129 (a second `SIGINT` or `SIGTERM` quits at once). Under `nohup` a hangup stays ignored.
+  143 or 129 (a second `SIGINT` or `SIGTERM` quits at once). Under `nohup` a hangup stays ignored. Stop a relay with
+  `SIGTERM` or Ctrl-C, not `SIGKILL` (Python's `subprocess` timeout sends `SIGKILL`).
 - An agent that has given its final answer but does not exit is stopped after 12 seconds without output, and its
   answer counts.
 - Files that `--accept` changes (a lockfile, formatting) are not committed: relay names them, and adds a caution to
@@ -640,15 +644,17 @@ this repository).
   are skipped, or waited for with `--wait-for-limit`. `base` stays the original one, so the review diff shows
   all the work.
 
-### Teaching Claude the relay workflow
+### Teaching coding agents the relay workflow
 
 ```sh
-pipishrimp skill install   # writes ~/.claude/skills/pipishrimp-relay/SKILL.md (--dir overrides the skills folder)
+pipishrimp skill install   # writes ~/.claude/skills/pipishrimp-relay/SKILL.md, and ~/.agents/skills/... when ~/.agents, ~/.codex or ~/.cursor exists
 pipishrimp skill show      # prints the embedded skill text
 ```
 
-Rerun `pipishrimp skill install` after `brew upgrade` to update the installed copy. A file you wrote yourself is
-never overwritten without `--force`.
+Codex, `cursor-agent` and `agy` read `~/.agents/skills`. `--dir` writes only there. If one target is refused or
+fails, the other is still written and the exit code is 1; symlinked folders pointing to the same file are written
+once. Rerun `pipishrimp skill install` after `brew upgrade` to update the installed copies. A file you wrote yourself
+is never overwritten without `--force`.
 
 ## Orchestrator mode
 
