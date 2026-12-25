@@ -50,6 +50,8 @@ pub(crate) struct ResumePlan {
     pub from_review: Option<(String, String)>,
     /// A run that already went on from this one and did not get there.
     pub continued_as: Option<String>,
+    /// The run resumed from had no acceptance command (it ended NOT CHECKED).
+    pub from_unchecked: bool,
 }
 
 impl ResumePlan {
@@ -270,12 +272,28 @@ fn merge_options(
             })
             .unwrap_or_default()
     });
-    let accept = match &req.accept {
-        Some(a) => a.clone(),
-        None => old["accept"]
+    let (accept, unchecked) = match &req.accept {
+        Some(a) => (a.clone(), false),
+        None if old["unchecked"].as_bool() == Some(true)
+            || matches!(old.get("accept"), Some(Value::Null)) =>
+        {
+            (String::new(), true)
+        }
+        None => (
+            old["accept"]
+                .as_str()
+                .ok_or_else(|| format!("{old_id} has no --accept command recorded"))?
+                .to_string(),
+            false,
+        ),
+    };
+    let chain_from = if req.chain.is_some() {
+        Some("typed".to_string())
+    } else {
+        old["chain_from"]
             .as_str()
-            .ok_or_else(|| format!("{old_id} has no --accept command recorded"))?
-            .to_string(),
+            .filter(|s| *s == "picked")
+            .map(str::to_string)
     };
     let accept_host = req.accept_host.clone().or_else(|| {
         old["accept_host"]
@@ -346,6 +364,9 @@ fn merge_options(
         task,
         chain,
         accept,
+        unchecked,
+        chain_from,
+        picked_note: None,
         accept_host,
         accept_timeout,
         stage_timeout,
@@ -358,6 +379,7 @@ fn merge_options(
         wait_for_limit,
         review,
         review_rounds,
+        detached: req.detached,
     })
 }
 
@@ -769,14 +791,16 @@ pub(crate) fn prepare(
         effective_old.get("usage_guard"),
     );
     // A pass of another command says nothing about this one.
-    let out_of_usage_passed =
-        replayed_passed && effective_old["accept"].as_str() == Some(opts.accept.as_str());
-    let base_passes = same_check(&old, &opts)
+    let out_of_usage_passed = !opts.unchecked
+        && replayed_passed
+        && effective_old["accept"].as_str() == Some(opts.accept.as_str());
+    let base_passes = (!opts.unchecked && same_check(&old, &opts))
         .then(|| old["base_passes"].as_bool().or_else(|| base_answer(&old)))
         .flatten();
     let exhausted = seed_exhausted(&old, &effective_old, &opts.chain, (clock.now_secs)());
-    let can_accept =
-        !carried_between && can_accept_without_agent_base(&old, &effective_old, &opts.accept);
+    let can_accept = !opts.unchecked
+        && !carried_between
+        && can_accept_without_agent_base(&old, &effective_old, &opts.accept);
     let adopted = adopted_candidates(&old, &effective_old);
     let plan = ResumePlan {
         old_id,
@@ -797,6 +821,9 @@ pub(crate) fn prepare(
         report_gone: has_stage && effective_old["logs_pruned"].as_bool() == Some(true),
         from_review: super::relay_review::pending_findings(root, [&old, &effective_old]),
         continued_as,
+        from_unchecked: old["unchecked"].as_bool() == Some(true)
+            || old["from_unchecked"].as_bool() == Some(true)
+            || matches!(old.get("accept"), Some(Value::Null)),
     };
     Ok((opts, plan))
 }

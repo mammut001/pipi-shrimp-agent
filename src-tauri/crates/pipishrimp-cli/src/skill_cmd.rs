@@ -1,5 +1,5 @@
-//! `pipishrimp skill install` and `pipishrimp skill show`: install the bundled Claude Code skill
-//! that teaches Claude to delegate work through `pipishrimp relay`.
+//! `pipishrimp skill install` and `pipishrimp skill show`: install the bundled relay skill
+//! that teaches coding agents to delegate work through `pipishrimp relay`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,15 +10,72 @@ const SKILL_DIR: &str = "pipishrimp-relay";
 const SKILL_FILE: &str = "SKILL.md";
 const MANAGED_MARKER: &str = "pipishrimp-managed";
 
-/// Default skills directory: `$HOME/.claude/skills` (`%USERPROFILE%\.claude\skills` on Windows).
-pub fn default_base() -> Option<PathBuf> {
+/// User home directory (`$HOME`, or `%USERPROFILE%` on Windows).
+pub fn default_home() -> Option<PathBuf> {
     #[cfg(windows)]
     let var = "USERPROFILE";
     #[cfg(not(windows))]
     let var = "HOME";
     std::env::var_os(var)
         .filter(|v| !v.is_empty())
-        .map(|h| PathBuf::from(h).join(".claude").join("skills"))
+        .map(PathBuf::from)
+}
+
+/// Default skills directory: `$HOME/.claude/skills` (`%USERPROFILE%\.claude\skills` on Windows).
+pub fn default_base() -> Option<PathBuf> {
+    default_home().map(|h| h.join(".claude").join("skills"))
+}
+
+/// Default skills directories for `home`: `~/.claude/skills`, plus `~/.agents/skills` when
+/// `~/.agents`, `~/.codex` or `~/.cursor` exists.
+pub fn default_bases(home: &Path) -> Vec<PathBuf> {
+    let mut bases = vec![home.join(".claude").join("skills")];
+    if [".agents", ".codex", ".cursor"]
+        .iter()
+        .any(|d| home.join(d).exists())
+    {
+        bases.push(home.join(".agents").join("skills"));
+    }
+    bases
+}
+
+fn canonical_target(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        if cur.symlink_metadata().is_ok() {
+            break;
+        }
+        missing.push(name.to_os_string());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in missing.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+/// Install `SKILL.md` into each `<base>/pipishrimp-relay/SKILL.md`, skipping entries that
+/// resolve to the same file. Continues after failures and returns 1 if any failed.
+pub fn install_many<W: Write>(w: &mut W, bases: &[PathBuf], force: bool) -> i32 {
+    let mut seen = Vec::new();
+    let mut exit = 0;
+    for base in bases {
+        let path = base.join(SKILL_DIR).join(SKILL_FILE);
+        let canon = canonical_target(&path);
+        if seen.contains(&canon) {
+            continue;
+        }
+        if install(w, base, force) != 0 {
+            exit = 1;
+        }
+        seen.push(canonical_target(&path));
+    }
+    exit
 }
 
 fn write_skill(dir: &Path, path: &Path) -> std::io::Result<()> {
@@ -163,5 +220,84 @@ mod tests {
     fn embedded_skill_has_frontmatter_and_marker() {
         assert!(RELAY_SKILL.starts_with("---\nname: pipishrimp-relay"));
         assert!(RELAY_SKILL.contains("pipishrimp-managed"));
+        assert!(RELAY_SKILL.lines().count() <= 60);
+        assert!(RELAY_SKILL.len() <= 4000);
+        assert!(RELAY_SKILL.contains("`pipishrimp relay-clean <id> --yes`"));
+        assert!(RELAY_SKILL.contains("would be lost with `git worktree remove --force`"));
+        assert!(!RELAY_SKILL.contains("add `--force`"));
+    }
+
+    #[test]
+    fn default_install_without_codex_writes_only_claude() {
+        let home = tempfile::tempdir().unwrap();
+        let bases = default_bases(home.path());
+        assert_eq!(bases, vec![home.path().join(".claude").join("skills")]);
+        let mut out = Vec::new();
+        assert_eq!(install_many(&mut out, &bases, false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(skill_path(&home.path().join(".claude").join("skills")).exists());
+        assert!(!home.path().join(".agents").exists());
+    }
+
+    #[test]
+    fn default_install_with_codex_writes_claude_and_agents() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let bases = default_bases(home.path());
+        let mut out = Vec::new();
+        assert_eq!(install_many(&mut out, &bases, false), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        for base in &bases {
+            assert_eq!(
+                std::fs::read_to_string(skill_path(base)).unwrap(),
+                RELAY_SKILL
+            );
+        }
+    }
+
+    #[test]
+    fn install_many_writes_other_when_one_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let claude = home.path().join(".claude").join("skills");
+        let agents = home.path().join(".agents").join("skills");
+        let foreign = skill_path(&claude);
+        std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        std::fs::write(&foreign, "mine").unwrap();
+        let mut out = Vec::new();
+        let code = install_many(&mut out, &default_bases(home.path()), false);
+        assert_eq!(code, 1);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "mine");
+        assert_eq!(
+            std::fs::read_to_string(skill_path(&agents)).unwrap(),
+            RELAY_SKILL
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_many_with_symlinked_folders_writes_once() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join(".agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::os::unix::fs::symlink(
+            home.path().join(".claude").join("skills"),
+            agents.join("skills"),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let code = install_many(&mut out, &default_bases(home.path()), false);
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert_eq!(
+            std::fs::read_to_string(skill_path(&home.path().join(".claude").join("skills")))
+                .unwrap(),
+            RELAY_SKILL
+        );
     }
 }

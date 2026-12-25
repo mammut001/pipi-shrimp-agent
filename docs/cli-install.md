@@ -100,7 +100,7 @@ pipishrimp --help          # authoritative list of commands and flags
 `serve` stops the commands it is running when its input ends or it gets `SIGINT` / `SIGTERM` / `SIGHUP`.
 
 Other commands: `login`, `logout`, `config` (`show`, `export`, `set`), `models`,
-`context`, `plugin`, `completions`, `relay`, `relay-log`, `relay-status`, `relay-clean`, `agents`, `skill`.
+`context`, `plugin`, `completions`, `relay`, `relay-wait`, `relay-stop`, `relay-log`, `relay-status`, `relay-clean`, `agents`, `skill`.
 
 ### Tab completion
 
@@ -391,18 +391,36 @@ is signed in; relay uses each tool's own login.
 
 ### Handing a task to those tools: `pipishrimp relay`
 
-No API key or provider setup is needed: the agents use their own logins.
+No API key or provider setup is needed: the agents use their own logins. Both `--chain` and `--accept` are optional:
+without `--chain`, relay picks up to two agents (from your last qualifying run here, another repository, or installed
+agents in order `agy`, `cursor-agent`, `grok`, `claude`); without `--accept`, no check runs and a normal finish with
+changes exits 3 (`Finished, NOT CHECKED`).
 
 ```bash
-pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --accept "python3 check.py" \
-  --stage-timeout 2400
+pipishrimp relay "fix the failing test in calc.py"
+pipishrimp relay-wait <id>
+pipishrimp relay-stop <id>
+pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --accept "python3 check.py"
 ```
+
+Calls missing `--chain` or `--accept` (or with `--detach`) start in the background so the run survives when the caller
+exits; exit 0 of a detached start means "started", not finished. Pass `--foreground` to stay attached (`--detach`
+and `--foreground` conflict). Calls with `--resume` or both `--chain` and `--accept` stay in the foreground unless
+`--detach` is given. On Windows or without a data directory, relay runs in the foreground with a note. Starting the
+same bare task twice while one is still running in the same repository exits 2.
+
+`pipishrimp relay-wait [RUN] [--max SECS]` waits up to `--max` seconds (default 100; `0` means no limit), prints the
+last 8 KB of `output.log` (or the `relay-log` view if absent) once the relay process has exited, and returns 0
+accepted, 1 not accepted, 2 usage, 3 not checked, 4 still running, or 129/130/143 interrupted. Ending `relay-wait`
+never affects the run. `pipishrimp relay-stop [RUN]` sends `SIGTERM` to a verified live relay process and waits up to
+15 s for it to exit, keeping its work on the branch. For an orphaned agent, it prints what `relay-status` prints and
+signals nothing itself.
 
 The worktree has only tracked files: `node_modules`, `.venv` and other untracked files are not there. Add
 `--link node_modules` to link yours in.
 
-The first agent works in a new git worktree on a branch `relay/...` (started from your last commit; your own
-checkout is never touched). `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
+The first agent works in a new git worktree on a branch `relay/<n>` (the run id is `relay-<n>`; started from your last commit; your own
+checkout is never touched). Tasks over 100,000 bytes are refused. `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
 work. When the agent stops, pipishrimp itself
 runs the `--accept` command; what the agent says about its own work is not the result. If it passes, the relay
 ends. If not, the next agent in the chain gets the task plus a handoff made of facts: the files the previous agent
@@ -440,14 +458,14 @@ is handed to the next agent and the chain stops. Relay's own commit of what an a
 hooks and is not signed; `git add` and `git commit` get 300 s each, and an `index.lock` a killed agent left in
 the relay worktree is removed first. A check that passes on work that was not taken is shown as
 `PASSED, but the work is not on the relay branch`, with the reason. `--stage-timeout` (default
-900 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
+2400 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
 what each agent is doing (`thinking, last: …` between tool calls, `waiting for the provider (retry 3/10)` while
 claude repeats a failed request), how long it has been quiet, and files changed so far. Runs of the current repository
 come first (`--here`, also on `relay-log`, shows only those), and with more than 4 the others get one line each. While relay commits and runs the
 acceptance command it says "checking the result". On 30 real runs, 29 chains named one agent and 8 acceptance
 commands already passed before any work: put a second agent in `--chain` when one is installed, and make
 `--accept` require something only the finished task makes true (a new name with `grep`, a new test) beside the
-build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium feature.
+build. The median task took 16 minutes, so `--stage-timeout` defaults to 2400 s.
 `--accept-timeout <seconds>` (default 600) limits each run of `--accept`; raise it for a long test suite.
 `--accept` gets no input (stdin is `/dev/null`), and its stderr is merged into stdout in the order printed.
 It runs with `sh` (dash on Debian and Ubuntu), also on `--accept-host`: use `bash -c '...'` for `pipefail`, `source`
@@ -481,7 +499,8 @@ with exactly the same model; agy's `third-party usage limit` (or
 `third-party quota reached`) skips only agy entries that do not name a `gemini` model,
 including entries with no model). If nobody is left and `--accept` passes, relay prints
 `Not finished: <agent> ran out of usage (<message>). The acceptance command passes, but the task may be incomplete.`,
-records `accepted: false` and `out_of_usage` in `run.json`, and exits 1. A failed stage that only matched a
+records `accepted: false` and `out_of_usage` in `run.json`, and exits 1. A failed stage with changed files still
+checks stderr for a usage limit and is not retried. A failed stage that only matched a
 heuristic limit phrase is still marked `(looks like a usage limit: "...")`. An accepted stage that ended with a
 non-zero exit code (without a usage limit) or a signal is added to `Accepted, but check these first:`.
 `pipishrimp relay-log` lists the newest 30 runs as running, interrupted, unfinished, accepted, accepted (!), out of
@@ -503,7 +522,9 @@ be written (a full disk), relay says so.
 **Options and checks.**
 - `--chain agy:gemini-helium-high,claude:claude-sonnet-5-5,grok:grok-4.7`: a chain entry may name the model for that
   agent (passed to its own `--model`). Needed for `claude` when your global setting names a model only a router
-  understands, because the child is started without `ANTHROPIC_*` variables.
+  understands, because the child is started without `ANTHROPIC_*` variables. A bare `claude` stage can fail with
+  "issue with the selected model": name one (`claude:<model>`). `agy models` lists agy's models. Put the agent with
+  the most free quota first; later agents run only if earlier ones fail.
 - `--link node_modules,.venv`: links those untracked paths of your checkout into the local worktree and keeps them
   out of the relay branch. The agent works on your real copy of them. `--link` applies only to the local worktree,
   not to a remote `--accept-host` worktree.
@@ -524,9 +545,9 @@ be written (a full disk), relay says so.
   tells the remote watchdog to kill the command's process group. What a command that ended normally left running in
   that group is stopped too. Waiting for the lock (up to 6 hours) and checkout
   does not count against `--accept-timeout`; a busy lock or timing out before the command starts is not retried and
-  ends the run with that reason and exit code 1. Another remote infrastructure failure (ssh exit 255, refused push,
+  ends the run with that reason and exit code 1. An unavailable remote check (ssh exit 255, failed push,
   missing `PATH`) is retried once after a short pause, then ends the run with that reason and exit code 1 without
-  handing it to an agent or using up the chain; the branch and worktree are kept. A private marker separates an
+  blaming an agent or using up the chain; the branch and worktree are kept. A private marker separates an
   acceptance command exiting 255 from an ssh
   255. `run.json` (`accept_host`) and `relay-log` (`check on ...`) record where the check ran. After the run,
   `refs/heads/relay-check/<run id>` is deleted (best effort; if that fails, stderr shows the command that removes it); the reusable worktree stays so build caches remain
@@ -549,7 +570,8 @@ be written (a full disk), relay says so.
   directory does not exist there, relay uses the worktree root and says so).
 - On Ctrl-C (`SIGINT`), `SIGTERM` or a terminal hangup (`SIGHUP`), relay kills the running agent or acceptance
   command group, keeps the worktree and branch, marks the run interrupted, prints where the work is, and exits 130,
-  143 or 129 (a second `SIGINT` or `SIGTERM` quits at once). Under `nohup` a hangup stays ignored.
+  143 or 129 (a second `SIGINT` or `SIGTERM` quits at once). Under `nohup` a hangup stays ignored. Stop a relay with
+  `SIGTERM` or Ctrl-C, not `SIGKILL` (Python's `subprocess` timeout sends `SIGKILL`).
 - An agent that has given its final answer but does not exit is stopped after 12 seconds without output, and its
   answer counts.
 - Files that `--accept` changes (a lockfile, formatting) are not committed: relay names them, and adds a caution to
@@ -622,15 +644,17 @@ this repository).
   are skipped, or waited for with `--wait-for-limit`. `base` stays the original one, so the review diff shows
   all the work.
 
-### Teaching Claude the relay workflow
+### Teaching coding agents the relay workflow
 
 ```sh
-pipishrimp skill install   # writes ~/.claude/skills/pipishrimp-relay/SKILL.md (--dir overrides the skills folder)
+pipishrimp skill install   # writes ~/.claude/skills/pipishrimp-relay/SKILL.md, and ~/.agents/skills/... when ~/.agents, ~/.codex or ~/.cursor exists
 pipishrimp skill show      # prints the embedded skill text
 ```
 
-Rerun `pipishrimp skill install` after `brew upgrade` to update the installed copy. A file you wrote yourself is
-never overwritten without `--force`.
+Codex, `cursor-agent` and `agy` read `~/.agents/skills`. `--dir` writes only there. If one target is refused or
+fails, the other is still written and the exit code is 1; symlinked folders pointing to the same file are written
+once. Rerun `pipishrimp skill install` after `brew upgrade` to update the installed copies. A file you wrote yourself
+is never overwritten without `--force`.
 
 ## Orchestrator mode
 

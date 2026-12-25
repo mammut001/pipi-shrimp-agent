@@ -457,6 +457,7 @@ fn view(root: &Path, run: &Value) -> View {
         "waiting_until": waiting_until,
         "out_of_usage": run.get("out_of_usage").cloned().unwrap_or(Value::Null),
         "unproven": run.get("unproven").cloned().unwrap_or(Value::Null),
+        "not_checked": run.get("not_checked").cloned().unwrap_or(Value::Null),
         "accepted": run.get("accepted").cloned().unwrap_or(Value::Null),
         "cautions": run.get("cautions").cloned().unwrap_or_else(|| json!([])),
         "starting": starting,
@@ -812,14 +813,18 @@ fn write_doing<W: Write>(w: &mut W, v: &View) {
                 None => "out of usage".to_string(),
             }
         } else if v.json["state"].as_str() == Some("finished") {
-            let unproven = &v.json["unproven"];
-            match (unproven["agent"].as_str(), unproven["how"].as_str()) {
-                (Some(agent), Some(how)) => format!(
-                    "finished, not accepted: {} {}, and the check passed before any agent ran",
-                    one_line(agent, 40),
-                    one_line(how, 120)
-                ),
-                _ => "finished".to_string(),
+            if v.json["not_checked"].as_bool() == Some(true) {
+                "finished, not checked".to_string()
+            } else {
+                let unproven = &v.json["unproven"];
+                match (unproven["agent"].as_str(), unproven["how"].as_str()) {
+                    (Some(agent), Some(how)) => format!(
+                        "finished, not accepted: {} {}, and the check passed before any agent ran",
+                        one_line(agent, 40),
+                        one_line(how, 120)
+                    ),
+                    _ => "finished".to_string(),
+                }
             }
         } else if v.past {
             if v.stage_interrupted && !v.accept_interrupted {
@@ -2313,6 +2318,7 @@ mod tests {
             wait_for_limit: None,
             review: None,
             review_rounds: None,
+            detached: false,
         };
         let mut out = Vec::new();
         let code = crate::relay::run_resume(&mut out, std::ffi::OsStr::new(""), &request);
@@ -2810,5 +2816,53 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("stage 2 cursor-agent"), "{text}");
         assert!(!text.contains("stage 2/2 cursor-agent"), "{text}");
+    }
+
+    #[test]
+    fn finished_not_checked_run_is_labeled_honestly() {
+        let root = tempfile::tempdir().unwrap();
+        let mut run = crate::relay_log::RunLog::create(
+            root.path(),
+            "relay/9-9-8",
+            json!({
+                "task": "unchecked",
+                "accept": Value::Null,
+                "unchecked": true,
+                "chain": ["agy"],
+                "worktree": "/no/such/wt",
+            }),
+        )
+        .unwrap();
+        run.stage(
+            1,
+            "done",
+            "",
+            "",
+            json!({
+                "agent": "agy",
+                "how": "finished",
+                "secs": 2,
+                "files": 1,
+                "accepted": false,
+                "not_checked": true,
+            }),
+        );
+        run.set("not_checked", json!(true));
+        run.finish(false);
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-9-9-8"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("doing    finished, not checked"), "{text}");
     }
 }

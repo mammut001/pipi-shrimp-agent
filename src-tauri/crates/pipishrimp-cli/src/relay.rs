@@ -78,6 +78,12 @@ pub struct RelayOptions {
     pub task: String,
     pub chain: Vec<String>,
     pub accept: String,
+    /// True only when `--accept` was omitted (no shell check runs; exit 3 on a normal diff).
+    pub unchecked: bool,
+    /// `"typed"` or `"picked"` (missing in older records means `"typed"`).
+    pub chain_from: Option<String>,
+    /// Printed as `agents: ...` right after the record exists when relay picked the chain.
+    pub picked_note: Option<String>,
     /// Run `accept` over ssh in `<PATH>-relay-check` on this `HOST:PATH` instead of locally.
     pub accept_host: Option<String>,
     /// Time limit of each run of `accept`, the one before the first agent included.
@@ -102,6 +108,8 @@ pub struct RelayOptions {
     pub review: Option<String>,
     /// How often its findings are sent back (`0..=3`).
     pub review_rounds: usize,
+    /// True when this process is the detached child spawned by `relay_detach`.
+    pub detached: bool,
 }
 
 /// Extra margin added past a reported reset time before resuming.
@@ -113,7 +121,7 @@ const MAX_LIMIT_WAITS: usize = 2;
 /// Maximum allowed value for `--repair`.
 pub const MAX_REPAIR_ROUNDS: usize = 5;
 pub const DEFAULT_ACCEPT_TIMEOUT_SECS: u64 = 600;
-pub const DEFAULT_STAGE_TIMEOUT_SECS: u64 = 900;
+pub const DEFAULT_STAGE_TIMEOUT_SECS: u64 = 2400;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_REPAIR_ROUNDS: usize = 0;
 /// Maximum allowed value for `--review-rounds`.
@@ -139,6 +147,8 @@ pub struct ResumeOptions {
     /// `Some("none")` turns the review off; `None` keeps the old run's value.
     pub review: Option<String>,
     pub review_rounds: Option<usize>,
+    /// True when this process is the detached child spawned by `relay_detach`.
+    pub detached: bool,
 }
 
 /// Injectable clock and wait parameters so tests do not have to sleep for a full minute.
@@ -452,6 +462,8 @@ struct PacketFacts<'a> {
     accept_ended: Option<&'a str>,
     /// How the previous stage ended, when it did not finish normally.
     how: Option<&'a str>,
+    /// True when the run has no `--accept` command.
+    unchecked: bool,
 }
 
 /// The longest `--accept` text, stage line and report shown in a packet, in characters.
@@ -850,6 +862,9 @@ const CLOSING_PASSED: &str = "Continue from the current state of the files. Do n
 const CLOSING_FAILING: &str =
     "Continue from the current state of the files. Do not redo work that is already right. \
      Finish when the acceptance command exits 0.";
+const CLOSING_UNCHECKED: &str =
+    "Continue from the current state of the files. Do not redo work that is already right. \
+     Finish without changes if nothing is missing.";
 
 #[allow(clippy::too_many_arguments)]
 fn handoff_packet_with_facts(
@@ -955,17 +970,27 @@ fn handoff_packet_with_facts(
         let how: String = how.chars().take(PACKET_HOW_CHARS).collect();
         claim.insert_str(0, &format!("How the previous stage ended: {how}\n"));
     }
-    let closing = if accept_passed {
+    let closing = if facts.unchecked {
+        CLOSING_UNCHECKED
+    } else if accept_passed {
         CLOSING_PASSED
     } else {
         CLOSING_FAILING
     };
-    format!(
-        "{task}\n\n---\n{intro}\n\
-         All changes so far in this relay, by every stage (checked from git):\n{changed}{work}\n\n\
-         {accept_section}\n\n\
-         {claim}{closing}"
-    )
+    if facts.unchecked {
+        format!(
+            "{task}\n\n---\n{intro}\n\
+             All changes so far in this relay, by every stage (checked from git):\n{changed}{work}\n\n\
+             {claim}{closing}"
+        )
+    } else {
+        format!(
+            "{task}\n\n---\n{intro}\n\
+             All changes so far in this relay, by every stage (checked from git):\n{changed}{work}\n\n\
+             {accept_section}\n\n\
+             {claim}{closing}"
+        )
+    }
 }
 
 /// The changed files for the packet. The packet is one command-line argument, so a large change
@@ -1092,6 +1117,22 @@ const CLAUDE_SIGN_IN_VARS: [&str; 3] = [
     "CLAUDE_CODE_OAUTH_TOKEN",
 ];
 
+/// Whether `reason` says that `agent` is not signed in on this machine.
+fn needs_sign_in(reason: &str, agent: &str) -> bool {
+    let low = reason.to_lowercase();
+    ["not signed in", "not logged in"]
+        .iter()
+        .any(|mark| low.contains(mark))
+        || (agent == "claude" && low.contains("please run /login"))
+}
+
+/// Printed before the Continue line when an untried agent is installed.
+fn note_untried<W: Write>(w: &mut W, note: &Option<String>) {
+    if let Some(line) = note {
+        let _ = writeln!(w, "{line}");
+    }
+}
+
 /// [`reason_hint`], asking `is_set` about the variables of the session relay runs in.
 fn reason_hint_with(
     reason: &str,
@@ -1101,11 +1142,7 @@ fn reason_hint_with(
     is_set: impl Fn(&str) -> bool,
 ) -> String {
     let low = reason.to_lowercase();
-    if ["not signed in", "not logged in"]
-        .iter()
-        .any(|mark| low.contains(mark))
-        || (agent == "claude" && low.contains("please run /login"))
-    {
+    if needs_sign_in(reason, agent) {
         let unpassed: Vec<&str> = CLAUDE_SIGN_IN_VARS
             .into_iter()
             .filter(|name| agent == "claude" && is_set(name))
@@ -1432,7 +1469,7 @@ fn limit_in_words(spoken: &str, stderr: &str) -> Option<String> {
 }
 
 /// One chain entry: `agent` or `agent:model` (the model goes to the agent's own model flag).
-fn resolve_chain<'a>(
+pub(crate) fn resolve_chain<'a>(
     chain: &[String],
     found: &'a [Found],
 ) -> Result<Vec<(&'a Found, Option<String>)>, String> {
@@ -1827,14 +1864,8 @@ fn note_unwritten<W: Write>(w: &mut W, log: &RunLog) {
 }
 
 fn note_continue<W: Write>(w: &mut W, log: &Option<RunLog>) {
-    if let Some(log) = log {
-        if let Some(id) = log.id() {
-            let longer = log
-                .longer_stage_timeout()
-                .map(|secs| format!(" --stage-timeout {secs}"))
-                .unwrap_or_default();
-            let _ = writeln!(w, "Continue:  pipishrimp relay --resume {id}{longer}");
-        }
+    if let Some(line) = log.as_ref().and_then(RunLog::continue_command) {
+        let _ = writeln!(w, "{line}");
     }
 }
 
@@ -2003,6 +2034,65 @@ const MAX_TASK_BYTES: usize = 100_000;
 
 /// Ends every agent prompt: linked worktrees have one stash list between them.
 const STASH_NOTE: &str = "This worktree shares `git stash` with other worktrees, so do not use it; to compare with older code use `git show <commit>:<path>`.";
+const ALONE_NOTE: &str = "You work alone: nobody can answer questions or approve commands. Work only in the current directory; do not commit unless the task asks for it.";
+const UNCHECKED_NOTE: &str = "Where the project has tests, add or change one that fails without your change, run the related tests, and end by saying what you ran and what it printed.";
+
+fn uncommitted_summary(repo: &std::path::Path) -> String {
+    let paths: Vec<String> = git_checked(
+        repo,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain",
+        ],
+    )
+    .unwrap_or_default()
+    .lines()
+    .map(|l| printable(status_path(l)))
+    .filter(|p| !p.is_empty())
+    .collect();
+    let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    let more = match paths.len().saturating_sub(5) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!("{}{more}", shown.join(", "))
+}
+
+fn branch_diff_files(wt: &Worktree, normalized: Option<&str>) -> Vec<String> {
+    match normalized {
+        Some(own) if wt.start == wt.base => git(
+            &wt.path,
+            &[
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-only",
+                own,
+                "HEAD",
+            ],
+        )
+        .lines()
+        .map(str::to_string)
+        .collect(),
+        _ => wt.changed_files(),
+    }
+}
+
+fn branch_unchanged(wt: &Worktree, normalized: Option<&str>, went_back: Option<&str>) -> bool {
+    if let Some(to) = went_back {
+        let from = normalized
+            .filter(|_| wt.start == wt.base)
+            .unwrap_or(&wt.base);
+        git(&wt.repo, &["diff", "--name-only", from, to])
+            .trim()
+            .is_empty()
+    } else {
+        branch_diff_files(wt, normalized).is_empty()
+    }
+}
 
 /// `(sha, subject)` of the repository's stash entries.
 fn stash_entries(dir: &std::path::Path) -> Vec<(String, String)> {
@@ -2338,7 +2428,22 @@ fn run_inner_with_resume<W: Write>(
         );
         return 2;
     }
-    if opts.accept.trim().is_empty() {
+    if opts.unchecked {
+        if opts.review.is_some() {
+            let _ = writeln!(
+                w,
+                "relay: --review needs --accept '<command>' (a review follows a passed check)"
+            );
+            return 2;
+        }
+        if opts.accept_host.is_some() {
+            let _ = writeln!(
+                w,
+                "relay: --accept-host needs --accept '<command>' (the command to run on that host)"
+            );
+            return 2;
+        }
+    } else if opts.accept.trim().is_empty() {
         let _ = writeln!(
             w,
             "relay: the acceptance command is empty (it would pass for any work)"
@@ -2463,7 +2568,12 @@ fn run_inner_with_resume<W: Write>(
         return code;
     }
     if resume.is_none() && wt.user_uncommitted > 0 {
-        let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
+        let list = uncommitted_summary(&wt.repo);
+        if list.is_empty() {
+            let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit)");
+        } else {
+            let _ = writeln!(w, "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit): {list}. If the task needs them, stop this run, commit, and start again");
+        }
     }
     // Tab completion leaves a trailing slash.
     let links: Vec<&str> = opts.link.iter().map(|n| n.trim_end_matches('/')).collect();
@@ -2613,9 +2723,14 @@ fn run_inner_with_resume<W: Write>(
             0 => String::new(),
             n => format!(" and {n} more"),
         };
+        let fetch = if opts.unchecked {
+            ""
+        } else {
+            "; start --accept with `git submodule update --init` to fetch them"
+        };
         let _ = writeln!(
             w,
-            "note: submodules are not checked out in the relay worktree ({shown}{more}), and files written there are not on the relay branch; start --accept with `git submodule update --init` to fetch them"
+            "note: submodules are not checked out in the relay worktree ({shown}{more}), and files written there are not on the relay branch{fetch}"
         );
     }
     // A run killed while its agent worked never said this, and carrying over does not take it.
@@ -2644,7 +2759,8 @@ fn run_inner_with_resume<W: Write>(
         let mut meta = json!({
             "task": opts.task,
             "chain": opts.chain,
-            "accept": opts.accept,
+            "chain_from": if opts.chain_from.as_deref() == Some("picked") { "picked" } else { "typed" },
+            "accept": if opts.unchecked { serde_json::Value::Null } else { json!(opts.accept) },
             "accept_timeout": opts.accept_timeout.as_secs(),
             "stage_timeout": opts.stage_timeout.as_secs(),
             "idle_timeout": opts.idle_timeout.map_or(0, |d| d.as_secs()),
@@ -2664,6 +2780,12 @@ fn run_inner_with_resume<W: Write>(
             .trim(),
         });
         if let Some(obj) = meta.as_object_mut() {
+            if opts.unchecked {
+                obj.insert("unchecked".to_string(), json!(true));
+            }
+            if opts.detached {
+                obj.insert("detached".to_string(), json!(true));
+            }
             if !excluded.is_empty() {
                 obj.insert("excluded".to_string(), json!(excluded));
             }
@@ -2682,6 +2804,9 @@ fn run_inner_with_resume<W: Write>(
             }
             if let Some(plan) = &resume {
                 obj.insert("resumed_from".to_string(), json!(plan.old_id));
+                if plan.from_unchecked {
+                    obj.insert("from_unchecked".to_string(), json!(true));
+                }
                 if carry.as_ref().is_some_and(|c| c.carried_over) {
                     obj.insert("carried_over".to_string(), json!(true));
                 }
@@ -2709,11 +2834,48 @@ fn run_inner_with_resume<W: Write>(
             );
         }
     }
+    if let Some(id) = log.as_ref().and_then(|l| l.id()) {
+        let _ = writeln!(w, "run:    {id}");
+    }
+    if let Some(note) = &opts.picked_note {
+        let _ = writeln!(w, "{note}");
+    }
+    if opts.unchecked {
+        let _ = writeln!(
+            w,
+            "check:  none given; you review the diff and run the tests at the end"
+        );
+    }
+    match opts.idle_timeout {
+        Some(d) => {
+            let _ = writeln!(
+                w,
+                "limits: {}s per agent, {}s of silence",
+                opts.stage_timeout.as_secs(),
+                d.as_secs()
+            );
+        }
+        None => {
+            let _ = writeln!(
+                w,
+                "limits: {}s per agent, no silence limit",
+                opts.stage_timeout.as_secs()
+            );
+        }
+    }
 
     let mut previous: Option<PreviousRun> = None;
     let mut accepted = false;
+    let mut not_checked_settled = false;
+    let mut last_stage_summary: Option<(&'static str, String, String)> = None;
     let mut last_accept_passed = false;
     let mut last_taken = true;
+    // Why the last stage's work was not taken.
+    let mut last_settle_note: Option<String> = None;
+    // Edits of the last stage inside a submodule or nested repository.
+    let mut last_nested: Vec<String> = Vec::new();
+    // Each stage's agent, and whether it failed because it was not signed in.
+    let mut stage_sign_ins: Vec<(&str, bool)> = Vec::new();
     // The last check passed on work that was not taken: why, and whether the commit failed.
     let mut passed_not_taken: Option<(String, bool)> = None;
     let mut acceptance_output = String::new();
@@ -2755,16 +2917,22 @@ fn run_inner_with_resume<W: Write>(
         }
         return finish_interrupted(w, &wt, &mut log, code, None);
     }
-    let can_accept_without_agent = resume
-        .as_ref()
-        .zip(carry.as_ref())
-        .is_some_and(|(p, c)| p.can_accept_without_agent_base && !c.carried_over);
+    let can_accept_without_agent = !opts.unchecked
+        && resume
+            .as_ref()
+            .zip(carry.as_ref())
+            .is_some_and(|(p, c)| p.can_accept_without_agent_base && !c.carried_over);
     // A resume that does not know the answer on the base gets it here if nothing was carried over.
     let unknown_resume = resume.as_ref().is_some_and(|p| p.base_passes.is_none());
     let on_base = resume.is_none() || (unknown_resume && wt.changed_files().is_empty());
     // The check passed on carried-over work, and nobody knows whether it passes on the base.
     let mut carried_passes = false;
-    {
+    let from_unchecked = resume.as_ref().is_some_and(|p| p.from_unchecked);
+    if opts.unchecked {
+        for name in unlinked_dependencies(&wt, &prefix, &links) {
+            let _ = writeln!(w, "{}", not_linked_note(&name));
+        }
+    } else {
         let pre_outcome = if let Some(host) = &accept_host {
             let ref_name = ref_cleanup
                 .as_mut()
@@ -3271,13 +3439,14 @@ fn run_inner_with_resume<W: Write>(
                     &PacketFacts {
                         base: Some(&wt.base),
                         previous_changed: prev.changed.as_deref(),
-                        accept: Some(&opts.accept),
+                        accept: (!opts.unchecked).then_some(opts.accept.as_str()),
                         accept_remote: accept_host.is_some(),
                         accept_ended: accept_ended.as_deref(),
                         how: prev.how.as_deref(),
+                        unchecked: opts.unchecked,
                     },
                 );
-                let packet = if accept_timed_out {
+                let packet = if !opts.unchecked && accept_timed_out {
                     attach_stopped_note(packet, &opts.task, opts.accept_timeout)
                 } else {
                     packet
@@ -3293,12 +3462,17 @@ fn run_inner_with_resume<W: Write>(
                 }
             }
         };
-        let prompt = format!("{prompt}\n\n{STASH_NOTE}");
+        let prompt = if opts.unchecked {
+            format!("{prompt}\n\n{STASH_NOTE}\n{ALONE_NOTE}\n{UNCHECKED_NOTE}")
+        } else {
+            format!("{prompt}\n\n{STASH_NOTE}\n{ALONE_NOTE}")
+        };
         let work_dir = work_dir_choice.choose(w);
         let mut command = clean_command(&f.path);
         command
             .current_dir(&work_dir)
             .env("RELAY_BASE", &wt.base)
+            .env("PIPISHRIMP_IN_RELAY", "1")
             .args(unattended_argv_with_model(
                 f.agent,
                 &prompt,
@@ -3342,6 +3516,8 @@ fn run_inner_with_resume<W: Write>(
         let idle_held = Cell::new(Duration::ZERO);
         // `live` must not outlive this block: the stage record below borrows `log` again.
         let watched = {
+            let _ = writeln!(w, "{} started (stage {stage})", f.agent.binary);
+            let _ = w.flush();
             let mut live = log.as_mut().map(|l| {
                 l.start_repair_stage(stage, f.agent.binary, model.as_deref(), current_repair)
             });
@@ -3648,6 +3824,8 @@ fn run_inner_with_resume<W: Write>(
         let (accept_interrupted, accept_outcome, accept_unavailable, check_secs) =
             if stop.is_requested() {
                 (true, None, None, None)
+            } else if opts.unchecked {
+                (false, None, None, None)
             } else if let Some(host) = &accept_host {
                 let ref_name = ref_cleanup
                     .as_mut()
@@ -3897,6 +4075,9 @@ fn run_inner_with_resume<W: Write>(
             let hint = reason_hint(reason, f.agent.binary, files, id);
             printable(&format!("note: {} said: {reason}{hint}", f.agent.binary))
         });
+        let signed_out = reason
+            .as_deref()
+            .is_some_and(|r| needs_sign_in(r, f.agent.binary));
         let third_party = f.agent.binary == "agy"
             && out_of_usage.as_deref().is_some_and(|m| {
                 let m = m.to_ascii_lowercase();
@@ -4065,7 +4246,7 @@ fn run_inner_with_resume<W: Write>(
             }
             return finish_interrupted(w, &wt, &mut log, code, accepted_commit.as_deref());
         }
-        let accept_changed: Vec<String> = if taken {
+        let accept_changed: Vec<String> = if taken && !opts.unchecked {
             wt.status_lines()
                 .iter()
                 .filter(|l| !status_before.contains(l) && !wt.is_link(status_path(l)))
@@ -4080,20 +4261,33 @@ fn run_inner_with_resume<W: Write>(
             .collect();
         nested.extend(written_unseen);
         // Passing on files that are not on the relay branch is not a result the user can keep.
-        let stage_accepted = matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
-        accept_timed_out = !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
+        let stage_accepted =
+            !opts.unchecked && matches!(&accept_outcome, Some(o) if o.exit == Some(0)) && taken;
+        accept_timed_out =
+            !opts.unchecked && !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
         let accept_exit = accept_outcome.as_ref().and_then(|o| o.exit);
-        accept_ended = match (&accept_outcome, &accept_start_error) {
-            (Some(o), _) => Some(check_ended(o, opts.accept_timeout)),
-            (None, Some(err)) => Some(format!("could not run ({})", printable(err))),
-            (None, None) => None,
+        accept_ended = if opts.unchecked {
+            None
+        } else {
+            match (&accept_outcome, &accept_start_error) {
+                (Some(o), _) => Some(check_ended(o, opts.accept_timeout)),
+                (None, Some(err)) => Some(format!("could not run ({})", printable(err))),
+                (None, None) => None,
+            }
         };
-        acceptance_output = match (accept_outcome, &accept_start_error) {
-            (Some(o), _) => o.output(),
-            (None, Some(err)) => format!("could not run ({})", printable(err)),
-            (None, None) => String::new(),
+        acceptance_output = if opts.unchecked {
+            String::new()
+        } else {
+            match (accept_outcome, &accept_start_error) {
+                (Some(o), _) => o.output(),
+                (None, Some(err)) => format!("could not run ({})", printable(err)),
+                (None, None) => String::new(),
+            }
         };
-        last_taken = taken;
+        // In an unchecked run, a branch left aside holds none of this stage's work on the relay branch.
+        last_taken = taken && !(opts.unchecked && matches!(settled, Settled::LeftAside(_)));
+        last_settle_note = settle_note.clone();
+        stage_sign_ins.push((f.agent.binary, signed_out));
         last_accept_passed = stage_accepted;
         // A remote check ran on the relay branch, not on the work that was not taken.
         let checked_untaken = !taken && accept_host.is_none();
@@ -4132,17 +4326,29 @@ fn run_inner_with_resume<W: Write>(
         }
         // Refuse a later agent's unclean pass only when the check already passed as the usage ran
         // out (it then proves nothing). A stage cut off by a usage limit never settles.
-        let pass_shows_nothing = stage_accepted
+        let pass_shows_nothing = !opts.unchecked
+            && stage_accepted
             && (base_passes || carried_passes)
             && !clean_finish
             && out_of_usage.is_none();
         unproven = pass_shows_nothing.then(|| (f.agent.binary, how.clone()));
-        accepted =
-            stage_accepted && out_of_usage.is_none() && !out_of_usage_passed && !pass_shows_nothing;
-        if accepted {
+        let stage_not_checked = opts.unchecked
+            && last_taken
+            && clean_finish
+            && out_of_usage.is_none()
+            && !branch_unchanged(&wt, normalized.as_deref(), None);
+        not_checked_settled = stage_not_checked;
+        accepted = !opts.unchecked
+            && stage_accepted
+            && out_of_usage.is_none()
+            && !out_of_usage_passed
+            && !pass_shows_nothing;
+        if accepted || stage_not_checked {
             ended_out_of_usage = None;
         }
-        let verdict = if pass_shows_nothing {
+        let verdict = if opts.unchecked {
+            "not checked".to_string()
+        } else if pass_shows_nothing {
             format!("PASSED, but it also passed {}", passed_before(base_passes))
         } else if stage_accepted {
             "PASSED".to_string()
@@ -4239,11 +4445,17 @@ fn run_inner_with_resume<W: Write>(
         );
         let mut off_branch = Vec::new();
         if !nested.is_empty() {
+            let thanks = if opts.unchecked {
+                ""
+            } else {
+                "; the acceptance command may have passed only thanks to them"
+            };
             off_branch.push(format!(
-                "edits inside {} (a submodule or nested repository) are not on the relay branch; the acceptance command may have passed only thanks to them",
+                "edits inside {} (a submodule or nested repository) are not on the relay branch{thanks}",
                 some_of(&nested)
             ));
         }
+        last_nested = nested;
         if !accept_changed.is_empty() {
             // Or the next checkpoint would commit them as the next agent's work, a run that ends
             // here would carry them into a resume, and an accepted one would never be cleaned.
@@ -4282,7 +4494,11 @@ fn run_inner_with_resume<W: Write>(
                 "agent_secs": agent_secs,
                 "check_secs": check_secs,
                 "files": files,
-                "accepted": stage_accepted && !pass_shows_nothing,
+                "accepted": if opts.unchecked {
+                    false
+                } else {
+                    stage_accepted && !pass_shows_nothing
+                },
                 "unproven": pass_shows_nothing,
                 "accept_timed_out": accept_timed_out,
                 "changed_paths": changed_paths,
@@ -4296,6 +4512,14 @@ fn run_inner_with_resume<W: Write>(
                 "ignored_new": ignored_new,
                 "settings_changed": settings,
             });
+            if opts.unchecked {
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("not_checked".to_string(), json!(true));
+                }
+            }
+            if let (true, Some(obj)) = (signed_out, info.as_object_mut()) {
+                obj.insert("needs_sign_in".to_string(), json!(true));
+            }
             note_after_review(&mut info, after_review);
             if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
                 obj.insert("repair".to_string(), json!(round));
@@ -4334,7 +4558,8 @@ fn run_inner_with_resume<W: Write>(
                 log.set("exhausted", exhausted_json(&exhausted));
             }
         }
-        if accepted {
+        last_stage_summary = Some((f.agent.binary, how.clone(), outcome.stdout.clone()));
+        if accepted || stage_not_checked {
             accepted_off_branch = off_branch;
             accepted_early = ended_early;
             accepted_left = left_command;
@@ -4365,7 +4590,8 @@ fn run_inner_with_resume<W: Write>(
         }
         // When an agent finished normally and changed files but the check failed, give the same
         // agent up to `--repair` more rounds before moving on.
-        let do_repair = opts.repair > 0
+        let do_repair = !opts.unchecked
+            && opts.repair > 0
             && repairs_done < opts.repair
             && !accepted
             && taken
@@ -4403,6 +4629,7 @@ fn run_inner_with_resume<W: Write>(
         let retry = is_last
             && (outcome.stalled || ended_early)
             && !accepted
+            && !stage_not_checked
             && !pass_shows_nothing
             && taken
             && limit.is_none()
@@ -4442,7 +4669,7 @@ fn run_inner_with_resume<W: Write>(
             });
             continue;
         }
-        if accepted || !taken {
+        if accepted || stage_not_checked || !taken {
             // nothing usable to hand to the next agent: it would start from a worktree the relay
             // branch does not describe
             break;
@@ -4481,10 +4708,44 @@ fn run_inner_with_resume<W: Write>(
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
     let mut cautions: Vec<String> = Vec::new();
+    // Every agent of a picked chain was not signed in: name one that was not tried.
+    let all_signed_out = !accepted
+        && opts.chain_from.as_deref() == Some("picked")
+        && !stage_sign_ins.is_empty()
+        && stage_sign_ins.iter().all(|(_, signed_out)| *signed_out)
+        && chain.iter().all(|(c, _)| {
+            stage_sign_ins
+                .iter()
+                .any(|(agent, _)| *agent == c.agent.binary)
+        });
+    let untried = log
+        .as_ref()
+        .and_then(|l| l.id())
+        .filter(|_| all_signed_out)
+        .and_then(|id| {
+            let tried: Vec<&str> = chain.iter().map(|(c, _)| c.agent.binary).collect();
+            crate::relay_defaults::untried_agent(
+                path_var,
+                opts.log_root.as_deref(),
+                &tried,
+                (clock.now_secs)(),
+            )
+            .map(|agent| {
+                format!(
+                    "Not tried: {agent} is installed too. Go on with it: pipishrimp relay --resume {id} --detach --chain {agent}"
+                )
+            })
+        });
     if accepted {
         if base_passes {
             cautions.push(
                 "the acceptance command already passes before any agent ran, so a pass will not show the task was done"
+                    .to_string(),
+            );
+        }
+        if carried_passes && from_unchecked {
+            cautions.push(
+                "the acceptance command already passed on the carried-over work and was never run without the change, so a pass may not show that the task was done"
                     .to_string(),
             );
         }
@@ -4512,22 +4773,7 @@ fn run_inner_with_resume<W: Write>(
         cautions.extend(not_put_back);
         cautions.extend(reviews.as_ref().and_then(|r| r.caution.clone()));
         // Relay's own commit of what checkout left modified is not the agent changing something.
-        let unchanged = match &normalized {
-            _ if went_back.is_some() => {
-                let own = normalized.as_ref().filter(|_| wt.start == wt.base);
-                let from = own.unwrap_or(&wt.base);
-                let to = went_back.unwrap_or_default();
-                git(&wt.repo, &["diff", "--name-only", from, to])
-                    .trim()
-                    .is_empty()
-            }
-            Some(own) if wt.start == wt.base => {
-                git(&wt.path, &["diff", "--name-only", own, "HEAD"])
-                    .trim()
-                    .is_empty()
-            }
-            _ => wt.changed_files().is_empty(),
-        };
+        let unchanged = branch_unchanged(&wt, normalized.as_deref(), went_back);
         if unchanged {
             cautions.push(format!(
                 "the acceptance command passed but no file differs from {}: the agent changed nothing, so `--accept` may not test this task",
@@ -4537,6 +4783,177 @@ fn run_inner_with_resume<W: Write>(
                 log.set("vacuous", json!(true));
             }
         }
+    } else if opts.unchecked {
+        if not_checked_settled {
+            if let Some(what) = accepted_left {
+                cautions.push(format!(
+                    "the stage left a command running in the background ({what}); it was stopped"
+                ));
+            }
+            cautions.append(&mut accepted_off_branch);
+            if !settings_changed.is_empty() {
+                cautions.push(settings_sentence("this run", &settings_changed));
+            }
+        } else if !last_nested.is_empty() {
+            cautions.push(format!(
+                "edits inside {} (a submodule or nested repository) are not on the relay branch",
+                some_of(&last_nested)
+            ));
+        }
+        if let Some(log) = log.as_mut() {
+            if not_checked_settled {
+                log.set("not_checked", json!(true));
+            } else if let Some((agent, message, resets_at)) = &ended_out_of_usage {
+                log.set(
+                    "out_of_usage",
+                    json!({
+                        "agent": agent,
+                        "message": message,
+                        "resets_at": resets_at,
+                    }),
+                );
+            }
+            if !cautions.is_empty() {
+                log.set("cautions", json!(cautions.clone()));
+            }
+            log.finish(false);
+        }
+        let (base, branch, work) = (&wt.base, &wt.branch, wt.path.display());
+        let keep = if wt.bare {
+            "Keep it (in the worktree of your branch):"
+        } else {
+            "Keep it: "
+        };
+        if not_checked_settled {
+            let diff_count = branch_diff_files(&wt, normalized.as_deref()).len();
+            if !cautions.is_empty() {
+                let _ = writeln!(w, "\nCheck these first:");
+                for caution in &cautions {
+                    let _ = writeln!(w, "  - {caution}");
+                }
+                let _ = writeln!(w);
+            } else {
+                let _ = writeln!(w);
+            }
+            let (agent, final_answer) = match &last_stage_summary {
+                Some((agent, _, text)) => (*agent, text.as_str()),
+                None => ("the agent", ""),
+            };
+            let _ = writeln!(
+                w,
+                "Finished, NOT CHECKED: {agent} ended normally; {diff_count} file(s) differ. Nothing has shown yet that the work is right."
+            );
+            let shown = tail(printable(final_answer).trim(), 600);
+            if !shown.is_empty() {
+                let _ = writeln!(w, "{agent} said (its own claim):");
+                for line in shown.lines() {
+                    let _ = writeln!(w, "  | {line}");
+                }
+            }
+            let _ = writeln!(w, "Review:  git diff {base}..{branch}");
+            let test_dir = work_dir.display().to_string();
+            let test_dir = test_dir.trim_end_matches('/');
+            let _ = writeln!(w, "Test it: run the project's tests in {test_dir}");
+            let label = if wt.bare {
+                "Keep it (in the worktree of your branch):"
+            } else {
+                "When it is right:"
+            };
+            if let Some(id) = log.as_ref().and_then(|l| l.id()) {
+                let _ = writeln!(
+                    w,
+                    "If a test fails:  pipishrimp relay --resume {id} --detach --accept '<that test command>'"
+                );
+                let _ = writeln!(
+                    w,
+                    "{label} git merge --no-edit {branch} && pipishrimp relay-clean {id} --yes"
+                );
+            } else {
+                let _ = writeln!(w, "{label} git merge --no-edit {branch}");
+            }
+            note_unsigned(w, &wt);
+            note_log(w, &log);
+            return 3;
+        }
+        let has_diff = !branch_unchanged(&wt, normalized.as_deref(), None);
+        if !last_taken {
+            let (agent, how) = match &last_stage_summary {
+                Some((agent, how, _)) => (*agent, printable(how)),
+                None => ("the agent", "did not finish".to_string()),
+            };
+            let note = last_settle_note.as_deref().unwrap_or_default();
+            let why = printable(note.strip_prefix("note: ").unwrap_or(note));
+            let _ = writeln!(
+                w,
+                "\nNot finished: {agent} {how}, but its work is not on {branch}: {why}"
+            );
+            if wt.path.is_dir() {
+                let _ = writeln!(w, "Look in the worktree: {work}");
+            }
+            if has_diff {
+                let _ = writeln!(
+                    w,
+                    "Review:  git diff {base}..{branch}   (what the stages before it left)"
+                );
+            }
+            note_log(w, &log);
+            note_untried(w, &untried);
+            note_continue(w, &log);
+            return 1;
+        }
+        if !has_diff {
+            if last_nested.is_empty() {
+                let _ = writeln!(
+                    w,
+                    "\nNo agent changed a file, so there is nothing to review."
+                );
+            } else {
+                let _ = writeln!(
+                    w,
+                    "\nNothing is on {branch}: the edits are inside {} (a submodule or nested repository) in the worktree {work}",
+                    some_of(&last_nested)
+                );
+            }
+            if let Some((agent, _, final_answer)) = &last_stage_summary {
+                let shown = tail(printable(final_answer).trim(), 600);
+                if !shown.is_empty() {
+                    let _ = writeln!(w, "{agent} said (its own claim):");
+                    for line in shown.lines() {
+                        let _ = writeln!(w, "  | {line}");
+                    }
+                }
+            }
+            note_log(w, &log);
+            note_untried(w, &untried);
+            note_continue(w, &log);
+            return 1;
+        }
+        if let Some((agent, message, _)) = &ended_out_of_usage {
+            let _ = writeln!(
+                w,
+                "\nNot finished: {agent} ran out of usage ({}).\n\
+                 Review:  git diff {base}..{branch}\n\
+                 {keep} git merge {branch}   (worktree: {work})",
+                printable(message)
+            );
+            note_unsigned(w, &wt);
+            note_log(w, &log);
+            note_untried(w, &untried);
+            note_continue(w, &log);
+            return 1;
+        }
+        let (agent, how) = match &last_stage_summary {
+            Some((agent, how, _)) => (*agent, printable(how)),
+            None => ("the agent", "did not finish".to_string()),
+        };
+        let _ = writeln!(
+            w,
+            "\nNot finished: {agent} {how}. Its work is on {branch}, not checked."
+        );
+        note_log(w, &log);
+        note_untried(w, &untried);
+        note_continue(w, &log);
+        return 1;
     }
     if let Some(log) = log.as_mut() {
         if let Some((agent, message, resets_at)) = &ended_out_of_usage {
@@ -4593,6 +5010,7 @@ fn run_inner_with_resume<W: Write>(
         );
         note_unsigned(w, &wt);
         note_log(w, &log);
+        note_untried(w, &untried);
         note_continue(w, &log);
         1
     } else if let Some((why, commit_failed)) = &passed_not_taken {
@@ -4607,6 +5025,7 @@ fn run_inner_with_resume<W: Write>(
             let _ = writeln!(w, "Branch and worktree were kept: {branch} ({work})");
         }
         note_log(w, &log);
+        note_untried(w, &untried);
         note_continue(w, &log);
         1
     } else if let Some((agent, how)) = &unproven {
@@ -4620,6 +5039,7 @@ fn run_inner_with_resume<W: Write>(
         );
         note_unsigned(w, &wt);
         note_log(w, &log);
+        note_untried(w, &untried);
         note_continue(w, &log);
         1
     } else {
@@ -4643,6 +5063,7 @@ fn run_inner_with_resume<W: Write>(
             }
         }
         note_log(w, &log);
+        note_untried(w, &untried);
         note_continue(w, &log);
         1
     }
@@ -4833,6 +5254,9 @@ mod tests {
             task: "make state.txt say fixed".into(),
             chain: chain.iter().map(|s| s.to_string()).collect(),
             accept: "grep -q fixed state.txt".into(),
+            unchecked: false,
+            chain_from: None,
+            picked_note: None,
             accept_host: None,
             accept_timeout: Duration::from_secs(600),
             stage_timeout: timeout,
@@ -4845,6 +5269,7 @@ mod tests {
             wait_for_limit: None,
             review: None,
             review_rounds: DEFAULT_REVIEW_ROUNDS,
+            detached: false,
         }
     }
 
@@ -11547,7 +11972,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             std::fs::read_to_string(rec.path().join("prompt.txt"))
                 .unwrap()
                 .trim(),
-            format!("make state.txt say fixed\n\n{STASH_NOTE}")
+            format!("make state.txt say fixed\n\n{STASH_NOTE}\n{ALONE_NOTE}")
         );
 
         // Exhausted agent with future reset time is skipped; next agent gets hand-off packet.
@@ -13489,5 +13914,226 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         append_exclude_line(&f, "/b").unwrap();
         append_exclude_line(&f, "/c").unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "/a\n/b\n/c\n");
+    }
+
+    #[test]
+    fn unchecked_handoff_packet_omits_acceptance_section() {
+        let packet = handoff_packet_with_facts(
+            "fix calc",
+            "agy",
+            2,
+            "calc.py | 1 +",
+            "should not appear",
+            Some("partial"),
+            false,
+            false,
+            None,
+            &PacketFacts {
+                base: Some("deadbeef"),
+                previous_changed: Some("calc.py"),
+                accept: None,
+                unchecked: true,
+                ..PacketFacts::default()
+            },
+        );
+        assert!(!packet.contains("Acceptance command"), "{packet}");
+        assert!(!packet.contains("should not appear"), "{packet}");
+        assert!(
+            !packet.contains("Result of running the acceptance command"),
+            "{packet}"
+        );
+        assert!(
+            packet.ends_with(
+                "Continue from the current state of the files. Do not redo work that is already right. Finish without changes if nothing is missing."
+            ),
+            "{packet}"
+        );
+    }
+
+    #[test]
+    fn unchecked_run_settles_with_exit_3_and_records_not_checked() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "echo fixed > state.txt; printf '%s' \"$PIPISHRIMP_IN_RELAY\" > {}/in_relay; printf '%s' \"$2\" > {}/prompt; echo 'finished change'",
+                rec.path().display(),
+                rec.path().display()
+            ),
+        );
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.unchecked = true;
+        o.accept.clear();
+        o.chain_from = Some("picked".into());
+        o.picked_note = Some("agents: agy (installed)   change: --chain a,b".into());
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 3, "{text}");
+        assert!(text.contains("run:    relay-"), "{text}");
+        assert!(
+            text.contains("agents: agy (installed)   change: --chain a,b"),
+            "{text}"
+        );
+        assert!(
+            text.contains("check:  none given; you review the diff and run the tests at the end"),
+            "{text}"
+        );
+        assert!(
+            text.contains("limits: 60s per agent, no silence limit"),
+            "{text}"
+        );
+        assert!(text.contains("agy started (stage 1)"), "{text}");
+        assert!(text.contains("acceptance: not checked"), "{text}");
+        assert!(
+            text.contains("Finished, NOT CHECKED: agy ended normally; 1 file(s) differ. Nothing has shown yet that the work is right."),
+            "{text}"
+        );
+        assert!(
+            text.contains("agy said (its own claim):\n  | finished change"),
+            "{text}"
+        );
+        assert!(
+            text.contains("If a test fails:  pipishrimp relay --resume ")
+                && text.contains(" --detach --accept '<that test command>'"),
+            "{text}"
+        );
+        assert!(
+            text.contains("When it is right: git merge --no-edit "),
+            "{text}"
+        );
+        assert!(!text.contains("Accepted"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(rec.path().join("in_relay")).unwrap(),
+            "1"
+        );
+        let prompt = std::fs::read_to_string(rec.path().join("prompt")).unwrap();
+        assert!(prompt.contains(STASH_NOTE), "{prompt}");
+        assert!(prompt.contains(ALONE_NOTE), "{prompt}");
+        assert!(prompt.contains(UNCHECKED_NOTE), "{prompt}");
+
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert!(run_rec["accept"].is_null(), "{run_rec}");
+        assert_eq!(run_rec["unchecked"], true);
+        assert_eq!(run_rec["not_checked"], true);
+        assert_eq!(run_rec["accepted"], false);
+        assert_eq!(run_rec["chain_from"], "picked");
+        assert_eq!(run_rec["stages"][0]["accepted"], false);
+        assert_eq!(run_rec["stages"][0]["not_checked"], true);
+        assert!(run_rec.get("base_passes").is_none(), "{run_rec}");
+    }
+
+    #[test]
+    fn unchecked_run_handles_no_change_cut_off_and_second_agent_keeping_work() {
+        // No change -> exit 1
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo 'nothing to do'");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.unchecked = true;
+        o.accept.clear();
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("No agent changed a file, so there is nothing to review."),
+            "{text}"
+        );
+        assert!(text.contains("  | nothing to do"), "{text}");
+
+        // Cut off after editing -> exit 1
+        let bin2 = tempfile::tempdir().unwrap();
+        script(bin2.path(), "agy", "echo wip > state.txt; exit 1");
+        let mut out = Vec::new();
+        let code = run(&mut out, bin2.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("Not finished: agy exit 1. Its work is on relay/"),
+            "{text}"
+        );
+        assert!(text.contains(", not checked."), "{text}");
+
+        // Stage 1 edits and exits 1; stage 2 makes no change and finishes cleanly -> exit 3
+        let bin3 = tempfile::tempdir().unwrap();
+        script(bin3.path(), "agy", "echo wip > state.txt; exit 1");
+        script(bin3.path(), "cursor-agent", "echo 'looks complete'");
+        let mut o3 = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(60));
+        o3.unchecked = true;
+        o3.accept.clear();
+        let mut out = Vec::new();
+        let code = run(&mut out, bin3.path().as_os_str(), &o3);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 3, "{text}");
+        assert!(
+            text.contains("Finished, NOT CHECKED: cursor-agent ended normally; 1 file(s) differ."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn unchecked_run_refuses_review_and_accept_host_and_warns_unlinked_deps() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.unchecked = true;
+        o.accept.clear();
+        o.review = Some("agy".into());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 2);
+        assert!(String::from_utf8(out).unwrap().contains(
+            "relay: --review needs --accept '<command>' (a review follows a passed check)"
+        ));
+
+        o.review = None;
+        o.accept_host = Some("host:/repo".into());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 2);
+        assert!(String::from_utf8(out).unwrap().contains(
+            "relay: --accept-host needs --accept '<command>' (the command to run on that host)"
+        ));
+
+        // Ignored node_modules triggers warning before stage 1 on unchecked runs.
+        std::fs::write(r.path().join(".gitignore"), "node_modules/\n").unwrap();
+        git(r.path(), &["add", ".gitignore"]);
+        git(r.path(), &["commit", "-q", "-m", "ignore"]);
+        std::fs::create_dir(r.path().join("node_modules")).unwrap();
+        o.accept_host = None;
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 3);
+        let text = String::from_utf8(out).unwrap();
+        let note_pos = text
+            .find("note: node_modules is not in the relay worktree; --link node_modules links yours in")
+            .expect(&text);
+        let start_pos = text.find("agy started (stage 1)").expect(&text);
+        assert!(note_pos < start_pos, "{text}");
+    }
+
+    #[test]
+    fn uncommitted_note_lists_up_to_five_paths_and_default_stage_timeout_is_2400() {
+        assert_eq!(DEFAULT_STAGE_TIMEOUT_SECS, 2400);
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        for name in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs"] {
+            std::fs::write(r.path().join(name), "x").unwrap();
+        }
+        let o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(
+                "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit): a.rs, b.rs, c.rs, d.rs, e.rs and 2 more. If the task needs them, stop this run, commit, and start again"
+            ),
+            "{text}"
+        );
     }
 }

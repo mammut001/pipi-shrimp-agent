@@ -26,6 +26,7 @@ Rust · Tokio · Tauri 2 · React/TypeScript · Multi-provider LLMs · Tool call
 worktree. After each one it runs your check, and the next agent takes over when the check fails.
 
 ```bash
+pipishrimp relay "<task>"  # picks agents and runs detached; follow with relay-wait <id>
 pipishrimp agents          # which agents are installed
 pipishrimp relay "fix the failing test in calc.py" --chain agy,claude --accept "python3 check.py"
 git merge relay/<n>        # relay prints this line when the check passes
