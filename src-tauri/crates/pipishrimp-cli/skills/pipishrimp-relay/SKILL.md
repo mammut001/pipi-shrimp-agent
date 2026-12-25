@@ -15,7 +15,7 @@ description: >-
 `pipishrimp relay` needs no API key of its own: the agents it starts use their own logins and plans.
 
 ## Before you start
-1. `pipishrimp --version` (this skill matches 0.1.15 and later) and `pipishrimp agents` (which agents are installed
+1. `pipishrimp --version` (this skill matches 0.1.16 and later) and `pipishrimp agents` (which agents are installed
    here).
 2. The agents must be installed and signed in on this machine. relay only drives agents with checked unattended
    flags: `agy`, `cursor-agent`, `claude`, and `grok` (SuperGrok / xAI login). relay does not pass
