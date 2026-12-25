@@ -119,6 +119,7 @@ impl RunLog {
         make_private_dir(&dir)?;
         let mut run = json!({
             "id": id.replace('/', "-"),
+            "version": env!("CARGO_PKG_VERSION"),
             "started": now(),
             "finished": false,
             "accepted": Value::Null,
@@ -1087,9 +1088,13 @@ pub fn show<W: Write>(
         return 0;
     }
     let dir = root.join(r["id"].as_str().unwrap_or(""));
+    let version = r["version"]
+        .as_str()
+        .map(|v| format!("  version {}", one_line(v, 40)))
+        .unwrap_or_default();
     let _ = writeln!(
         w,
-        "run      {}  ({})",
+        "run      {}  ({}){version}",
         r["id"].as_str().unwrap_or("?"),
         result_word(r)
     );
@@ -1381,6 +1386,39 @@ mod tests {
         );
         assert!(usage_limit_line("HTTP 429 Too Many Requests").is_some());
         assert!(usage_limit_line("compiled 3 files, all tests pass").is_none());
+    }
+
+    #[test]
+    fn a_limit_in_a_line_of_printed_json_is_only_its_string() {
+        let line = r#"  "message": "API error (status 402 Payment Required): Grok Build usage balance exhausted","#;
+        assert_eq!(
+            usage_limit_line(line).as_deref(),
+            Some("API error (status 402 Payment Required): Grok Build usage balance exhausted")
+        );
+        assert_eq!(
+            usage_limit_line(r#""error": "usage limit\nreached""#).as_deref(),
+            Some("usage limit reached")
+        );
+    }
+
+    #[test]
+    fn a_record_names_the_version_that_wrote_it() {
+        let root = tempfile::tempdir().unwrap();
+        RunLog::create(root.path(), "relay/6-6-0", meta("t")).unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        let run = read_json(&root.path().join("relay-6-6-0/run.json"));
+        assert_eq!(run["version"], version);
+        let mut out = Vec::new();
+        show(
+            &mut out,
+            root.path(),
+            Path::new(""),
+            Some("last"),
+            false,
+            false,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("  version {version}\n")), "{text}");
     }
 
     #[test]

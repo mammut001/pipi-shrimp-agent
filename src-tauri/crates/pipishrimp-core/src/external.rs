@@ -273,12 +273,106 @@ impl Outcome {
 }
 
 #[cfg(unix)]
-fn kill_group(pid: u32) {
-    // SAFETY: plain syscall; a negative pid addresses the process group started for this run.
+fn own_pgid() -> u32 {
+    // SAFETY: plain syscall with no pointers or side effects.
+    unsafe { libc::getpgrp() as u32 }
+}
+
+#[cfg(unix)]
+fn signal_group(pgid: u32) {
+    if pgid <= 1 || pgid == own_pgid() || pgid > i32::MAX as u32 {
+        return;
+    }
+    // SAFETY: plain syscall; a negative pgid addresses that process group.
     unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
+        libc::kill(-(pgid as i32), libc::SIGKILL);
     }
 }
+
+#[cfg(unix)]
+fn process_table() -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Process groups of all descendants of `root` in `ps -A -o pid=,ppid=,pgid=` output,
+/// never including 0, 1, `root`, or relay's own group `own`.
+#[cfg(unix)]
+fn descendant_groups(root: u32, ps_output: &str, own: u32) -> Vec<u32> {
+    if root <= 1 {
+        return Vec::new();
+    }
+    let mut children: std::collections::HashMap<u32, Vec<(u32, u32)>> =
+        std::collections::HashMap::new();
+    for line in ps_output.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(ppid), Some(pgid)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid), Ok(pgid)) =
+            (pid.parse::<u32>(), ppid.parse::<u32>(), pgid.parse::<u32>())
+        else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        children.entry(ppid).or_default().push((pid, pgid));
+    }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(root);
+    let mut stack = vec![root];
+    let mut groups = Vec::new();
+    while let Some(parent) = stack.pop() {
+        let Some(kids) = children.get(&parent) else {
+            continue;
+        };
+        for &(pid, pgid) in kids {
+            if seen.insert(pid) {
+                stack.push(pid);
+                if pgid > 1 && pgid != own && pgid != root && !groups.contains(&pgid) {
+                    groups.push(pgid);
+                }
+            }
+        }
+    }
+    groups
+}
+
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    let own = own_pgid();
+    if pid == own {
+        return;
+    }
+    // Look twice before killing the root group so children started during the first pass are
+    // caught before they lose their parent process id.
+    let mut killed = Vec::new();
+    for _ in 0..2 {
+        if let Some(table) = process_table() {
+            for pgid in descendant_groups(pid, &table, own) {
+                if !killed.contains(&pgid) {
+                    signal_group(pgid);
+                    killed.push(pgid);
+                }
+            }
+        }
+    }
+    signal_group(pid);
+}
+
+#[cfg(not(unix))]
+fn signal_group(_pgid: u32) {}
 
 #[cfg(not(unix))]
 fn kill_group(_pid: u32) {}
@@ -743,8 +837,10 @@ fn reap_or_stop(
 ) -> std::io::Result<Option<StopFlags>> {
     if let Some(status) = child.try_wait()? {
         // a background process it started (a dev server, a watcher) would otherwise hold the
-        // output pipe open and keep us waiting for ever
-        kill_group(child.id());
+        // output pipe open and keep us waiting for ever. The child is already reaped, so any
+        // descendant in another session has already been reparented to init; signal only its
+        // own group here instead of scanning `ps` for a dead (and possibly reused) pid.
+        signal_group(child.id());
         return Ok(Some(StopFlags::exited(status.code())));
     }
     let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -1698,6 +1794,8 @@ pub struct Worktree {
     pub own_commit: std::sync::Mutex<Option<String>>,
     /// The last [`Worktree::settle`] removed files that only a left-aside branch ignored.
     pub cleaned_ignored: AtomicBool,
+    /// Symlinks relay made in this worktree (`--link`), never removed by restores.
+    links: std::sync::Mutex<Vec<String>>,
 }
 
 /// Where the agent's work ended up, as checked after it stopped.
@@ -1723,11 +1821,70 @@ pub enum Settled {
 pub fn commit_failure(why: &str) -> String {
     if why.is_empty() {
         "a hook or setting refused the commit".to_string()
-    } else if why.starts_with("git ") && why.contains(" did not finish within ") {
+    } else if (why.starts_with("git ") && why.contains(" did not finish within "))
+        || why.ends_with(" are still being written")
+    {
         why.to_string()
     } else {
         format!("git said: {why}")
     }
+}
+
+fn still_being_written(lines: &[String]) -> String {
+    let files: Vec<&str> = lines
+        .iter()
+        .take(3)
+        .map(|l| l.get(3..).unwrap_or(l.as_str()).trim())
+        .collect();
+    format!("{} are still being written", files.join(", "))
+}
+
+fn finish_dirty_commit(
+    mut left: Vec<String>,
+    deadline: Duration,
+    step: Duration,
+    mut check: impl FnMut() -> Vec<String>,
+    mut commit: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    let start = Instant::now();
+    while !left.is_empty() && start.elapsed() < deadline {
+        std::thread::sleep(step.min(deadline.saturating_sub(start.elapsed())));
+        left = check();
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    commit()?;
+    let left = check();
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(still_being_written(&left))
+    }
+}
+
+fn clean_exclude_pattern(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('/');
+    for c in name.trim_end_matches('/').chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn checkout_destinations(reflog: &str) -> std::collections::HashSet<&str> {
+    reflog
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("checkout: moving from ")?
+                .split_once(" to ")
+                .map(|(_, dest)| dest)
+        })
+        .collect()
 }
 
 impl Worktree {
@@ -1917,6 +2074,7 @@ impl Worktree {
             checkpoints: std::sync::Mutex::new(Vec::new()),
             own_commit: std::sync::Mutex::new(None),
             cleaned_ignored: AtomicBool::new(false),
+            links: std::sync::Mutex::new(Vec::new()),
         };
         // A resumed run: in a sparse checkout, what earlier stages committed outside the cone
         // is not on disk yet.
@@ -2033,6 +2191,46 @@ impl Worktree {
             .collect()
     }
 
+    /// Record a symlink relay made in this worktree (`--link`), so restores never remove it.
+    pub fn record_link(&self, name: &str) {
+        let name = name.trim_end_matches('/');
+        if !name.is_empty() {
+            self.links.lock().unwrap().push(name.to_string());
+        }
+    }
+
+    /// Whether `path` (from `git status` or `ls-files`) is one of the links relay made, or inside it.
+    pub fn is_link(&self, path: &str) -> bool {
+        let links = self.links.lock().unwrap();
+        let path = path.trim_end_matches('/');
+        links.iter().any(|link| {
+            path == link
+                || path
+                    .strip_prefix(link.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        })
+    }
+
+    fn clean_with_links(&self, flags: &str, path: Option<&str>) {
+        let links = self.links.lock().unwrap().clone();
+        let patterns: Vec<String> = links.iter().map(|n| clean_exclude_pattern(n)).collect();
+        let mut args: Vec<&str> = Vec::new();
+        if path.is_some() {
+            args.push("--literal-pathspecs");
+        }
+        args.push("clean");
+        args.push(flags);
+        for p in &patterns {
+            args.push("-e");
+            args.push(p.as_str());
+        }
+        if let Some(p) = path {
+            args.push("--");
+            args.push(p);
+        }
+        git(&self.path, &args);
+    }
+
     /// Undo what a command changed since the last commit. Ignored files (build output, links),
     /// submodules and nested repositories are left alone.
     pub fn restore(&self) {
@@ -2041,7 +2239,7 @@ impl Worktree {
             &["reset", "-q", "--hard", "--no-recurse-submodules"],
         );
         self.check_out_committed_outside_cone();
-        git(&self.path, &["clean", "-fdq"]);
+        self.clean_with_links("-fdq", None);
     }
 
     /// In a sparse checkout a hard reset removes a file outside the cone that a stage committed:
@@ -2078,7 +2276,7 @@ impl Worktree {
     /// untracked is known to be what a command made.
     pub fn restore_all(&self) {
         self.restore();
-        git(&self.path, &["clean", "-ffdq"]);
+        self.clean_with_links("-ffdq", None);
     }
 
     /// Untracked paths git does not ignore, unquoted; a directory or nested repository is one.
@@ -2107,11 +2305,8 @@ impl Worktree {
     pub fn restore_after_check(&self, before: &[String]) {
         self.restore();
         for path in self.untracked_paths() {
-            if !before.contains(&path) {
-                git(
-                    &self.path,
-                    &["--literal-pathspecs", "clean", "-ffdq", "--", &path],
-                );
+            if !before.contains(&path) && !self.is_link(&path) {
+                self.clean_with_links("-ffdq", Some(&path));
             }
         }
     }
@@ -2166,7 +2361,20 @@ impl Worktree {
         let committed = self.checkpoint(label);
         let left = self.uncommitted_lines();
         if !left.is_empty() {
-            return Settled::CommitFailed(committed.err().unwrap_or_default());
+            match committed {
+                Err(why) => return Settled::CommitFailed(why),
+                Ok(()) => {
+                    if let Err(why) = finish_dirty_commit(
+                        left,
+                        Duration::from_secs(2),
+                        Duration::from_millis(200),
+                        || self.uncommitted_lines(),
+                        || self.checkpoint(label),
+                    ) {
+                        return Settled::CommitFailed(why);
+                    }
+                }
+            }
         }
         if at != self.branch {
             let sha = git(&self.path, &["rev-parse", "HEAD"]).trim().to_string();
@@ -2188,7 +2396,7 @@ impl Worktree {
                 // The tree was clean on the branch left: what is untracked now is only what
                 // its .gitignore hid, which the next stage must not commit.
                 let hidden = self.untracked_paths().len();
-                git(&self.path, &["clean", "-fdq"]);
+                self.clean_with_links("-fdq", None);
                 let removed = self.untracked_paths().len() < hidden;
                 self.cleaned_ignored.store(removed, Ordering::SeqCst);
                 return Settled::LeftAside(left);
@@ -2438,6 +2646,7 @@ impl Worktree {
         tip: &str,
     ) -> Option<String> {
         let visited = git(&self.path, &["reflog", "show", "--format=%gs", "HEAD"]);
+        let destinations = checkout_destinations(&visited);
         self.branch_names()
             .into_iter()
             .filter(|b| *b != self.branch)
@@ -2447,11 +2656,7 @@ impl Worktree {
                 Some((_, tip)) => git(&self.path, &["rev-parse", b]).trim() != tip,
                 None => !before.contains(b),
             })
-            .filter(|b| {
-                visited
-                    .lines()
-                    .any(|l| l.contains(&format!(" to {b}")) || l.ends_with(&format!(" {b}")))
-            })
+            .filter(|b| destinations.contains(b.as_str()))
             // Only the agent's own commits on top of the base (not a branch git made from a
             // remote one, which carries other people's work).
             .filter(|b| self.only_new_commits(b))
@@ -2573,20 +2778,30 @@ pub struct TaskResult {
 
 /// The arguments for one unattended turn of `agent` with `prompt`.
 pub fn unattended_argv(agent: &KnownAgent, prompt: &str) -> Vec<String> {
+    // A NUL byte stops Command::spawn on Unix; replace it and other control characters (except
+    // newline and tab) with spaces before building arguments.
+    let cleaned: String = prompt
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
     // A task that starts with '-' would be read as an option by the tool; one leading space keeps it
     // a plain argument (and means nothing to the model).
-    let safe;
-    let prompt = if prompt.starts_with('-') {
-        safe = format!(" {prompt}");
-        safe.as_str()
+    let prompt = if cleaned.starts_with('-') {
+        format!(" {cleaned}")
     } else {
-        prompt
+        cleaned
     };
     agent
         .unattended
         .unwrap_or(&[])
         .iter()
-        .map(|a| a.replace("{prompt}", prompt))
+        .map(|a| a.replace("{prompt}", &prompt))
         .collect()
 }
 
@@ -5268,5 +5483,152 @@ mod tests {
             "hello\n"
         );
         let _ = std::fs::remove_dir_all(&wt.path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendant_groups_collects_nested_sessions_and_skips_relay_and_system_groups() {
+        let ps = "\
+    1     0     1
+  100    50   100
+  101   100   100
+  102   101   200
+  103   102   201
+  104   100     0
+  105   100     1
+  106   100   999
+  300    50   300
+  301   300   301
+";
+        assert_eq!(descendant_groups(100, ps, 999), vec![200, 201]);
+        assert!(descendant_groups(1, ps, 999).is_empty());
+        assert!(descendant_groups(0, ps, 999).is_empty());
+    }
+
+    #[test]
+    fn settle_dirty_retry_and_still_being_written_reason() {
+        let lines = vec![
+            " M a.rs".to_string(),
+            "?? b.rs".to_string(),
+            " M c.rs".to_string(),
+            " M d.rs".to_string(),
+        ];
+        let mut checks = 0;
+        let mut commits = 0;
+        let err = finish_dirty_commit(
+            lines.clone(),
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                checks += 1;
+                lines.clone()
+            },
+            || {
+                commits += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(commits, 1);
+        assert_eq!(checks, 1);
+        assert_eq!(err, "a.rs, b.rs, c.rs are still being written");
+        assert_eq!(commit_failure(&err), err);
+
+        // Cleared during the second commit.
+        let committed = std::cell::Cell::new(false);
+        let ok = finish_dirty_commit(
+            vec![" M a.rs".to_string()],
+            Duration::ZERO,
+            Duration::ZERO,
+            || {
+                if committed.get() {
+                    Vec::new()
+                } else {
+                    vec![" M a.rs".to_string()]
+                }
+            },
+            || {
+                committed.set(true);
+                Ok(())
+            },
+        );
+        assert!(ok.is_ok());
+        assert!(committed.get());
+    }
+
+    #[test]
+    fn branch_it_made_matches_exact_checkout_destination() {
+        let repo = plain_repo();
+        let wt = Worktree::create(repo.path()).unwrap();
+        let tip = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
+        let before = wt.branch_names();
+
+        // Another relay made feature/part-1 and committed on it.
+        let other = Worktree::create(repo.path()).unwrap();
+        git(&other.path, &["checkout", "-q", "-b", "feature/part-1"]);
+        std::fs::write(other.path.join("p1.txt"), "1\n").unwrap();
+        git(&other.path, &["add", "-A"]);
+        git(&other.path, &["commit", "-q", "-m", "part 1"]);
+
+        // This worktree checked out feature/part-10 (prefix matches feature/part-1), then went back.
+        git(&wt.path, &["checkout", "-q", "-b", "feature/part-10"]);
+        std::fs::write(wt.path.join("p10.txt"), "10\n").unwrap();
+        git(&wt.path, &["add", "-A"]);
+        git(&wt.path, &["commit", "-q", "-m", "part 10"]);
+        git(&wt.path, &["checkout", "-q", &wt.branch]);
+
+        assert_eq!(
+            wt.branch_it_made(&before, &[], &tip).as_deref(),
+            Some("feature/part-10")
+        );
+
+        let log = "checkout: moving from main to feature/part-10\n\
+                   commit: move something to feature/part-1\n\
+                   rebase (finish): returning to refs/heads/feature/part-1";
+        let dests = checkout_destinations(log);
+        assert!(dests.contains("feature/part-10"));
+        assert!(!dests.contains("feature/part-1"));
+
+        other.discard();
+        wt.discard();
+    }
+
+    #[test]
+    fn unattended_argv_replaces_nul_and_control_chars_keeping_newline_and_tab() {
+        let claude = known("claude").unwrap();
+        let argv = unattended_argv(claude, "a\0b\x07c\x1bd\ne\tf\x7f");
+        assert!(argv.contains(&"a b c d\ne\tf ".to_string()), "{argv:?}");
+        let dashed = unattended_argv(claude, "-p\0ok");
+        assert!(dashed.contains(&" -p ok".to_string()), "{dashed:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_never_removes_recorded_links() {
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(target.path().join("x"), "ok").unwrap();
+        let repo = plain_repo();
+        let wt = Worktree::create(repo.path()).unwrap();
+        std::os::unix::fs::symlink(target.path(), wt.path.join("deps")).unwrap();
+        wt.record_link("deps");
+        std::fs::create_dir_all(wt.path.join("sub")).unwrap();
+        std::os::unix::fs::symlink(target.path(), wt.path.join("sub/venv")).unwrap();
+        wt.record_link("sub/venv");
+        std::fs::write(wt.path.join("junk.txt"), "j").unwrap();
+
+        wt.restore_after_check(&[]);
+        assert!(wt.path.join("deps").symlink_metadata().is_ok());
+        assert!(wt.path.join("sub/venv").symlink_metadata().is_ok());
+        assert!(!wt.path.join("junk.txt").exists());
+
+        std::fs::write(wt.path.join("junk2.txt"), "j").unwrap();
+        wt.restore_all();
+        assert!(wt.path.join("deps").symlink_metadata().is_ok());
+        assert!(wt.path.join("sub/venv").symlink_metadata().is_ok());
+        assert!(!wt.path.join("junk2.txt").exists());
+        assert!(wt.is_link("deps/"));
+        assert!(wt.is_link("deps/x"));
+        assert!(!wt.is_link("deps2"));
+        wt.discard();
     }
 }
