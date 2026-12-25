@@ -14,6 +14,7 @@ use pipishrimp_protocol::PermissionMode;
 
 const HELP_EXAMPLES: &str = "\
 Examples:
+  pipishrimp relay \"<task>\"      long task: pipishrimp relay - < task.md
   pipishrimp                         open the interactive chat (first run walks you through setup)
   pipishrimp -c                      continue this folder's latest chat (also: /sessions, /resume <id>)
   pipishrimp login                   choose a provider and save its API key
@@ -47,6 +48,10 @@ Examples:
 
 Exit codes for `run`: 0 ok/accepted, 1 failed/rejected, 2 usage error.
 Set PIPISHRIMP_VERBOSE=1 to see engine diagnostics on stderr.";
+
+const RELAY_HELP_HEADER: &str = "\
+Start:   pipishrimp relay \"<task>\"      long task: pipishrimp relay - < task.md
+Better:  add --accept '<command that passes only when the task is done>'";
 
 /// `pipishrimp --version`: the version, then the commit and target it was built from.
 const LONG_VERSION: &str = concat!(
@@ -406,18 +411,19 @@ enum Command {
     /// Check config, keychain, provider reachability and database location
     Doctor,
     /// Run a task through a chain of other coding agents, checking the result after each one
+    #[command(before_help = RELAY_HELP_HEADER)]
     Relay {
         /// The task; `-` reads it from stdin (not allowed with `--resume`)
-        #[arg(required_unless_present = "resume", conflicts_with = "resume")]
+        #[arg(conflicts_with = "resume")]
         prompt: Option<String>,
         /// Continue a previous relay run that ended without an accepted result (run id, unique prefix, or `last`)
         #[arg(long, value_name = "RUN")]
         resume: Option<String>,
         /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`); `agent:model` picks that agent's model, e.g. `agy:gemini-helium-high,claude:claude-sonnet-5-5`
-        #[arg(long, value_delimiter = ',', required_unless_present = "resume")]
+        #[arg(long, value_delimiter = ',')]
         chain: Option<Vec<String>>,
         /// A shell command that exits 0 when the work is right; run by pipishrimp after every stage (in the starting subdirectory, or the worktree root if missing there). relay commits the work before the check, so compare with `git diff --name-only $RELAY_BASE -- <paths>` (the run's base commit), not with HEAD or HEAD~1
-        #[arg(long, required_unless_present = "resume")]
+        #[arg(long)]
         accept: Option<String>,
         /// Run --accept over ssh in a reusable worktree `<PATH>-relay-check` next to an existing git checkout on HOST (PATH is absolute or relative to the remote home)
         #[arg(long, value_name = "HOST:PATH")]
@@ -426,7 +432,7 @@ enum Command {
         #[arg(long, value_name = "SECS",
               value_parser = clap::value_parser!(u64).range(1..))]
         accept_timeout: Option<u64>,
-        /// Seconds each agent may take (default 900)
+        /// Seconds each agent may take (default 2400)
         #[arg(long, value_name = "SECS",
               value_parser = clap::value_parser!(u64).range(1..))]
         stage_timeout: Option<u64>,
@@ -922,7 +928,14 @@ async fn real_main(cli: Cli) -> i32 {
             review,
             review_rounds,
         }) => {
-            use pipishrimp_cli::relay;
+            use pipishrimp_cli::{relay, relay_defaults};
+            use std::io::IsTerminal;
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let is_bare = resume.is_none() && (chain.is_none() || accept.is_none());
+            if is_bare && relay_defaults::in_relay() {
+                eprintln!("relay: {}", relay_defaults::NESTED_MSG);
+                std::process::exit(EXIT_USAGE);
+            }
             if resume.is_none()
                 && review_rounds.is_some()
                 && review.as_deref().is_none_or(|r| r == "none")
@@ -930,29 +943,86 @@ async fn real_main(cli: Cli) -> i32 {
                 eprintln!("relay: --review-rounds needs --review");
                 std::process::exit(EXIT_USAGE);
             }
-            // Read `-` from stdin before setting up the stop flag and signal handler so Ctrl-C
-            // still ends a relay waiting on stdin.
+            if resume.is_none() && accept.is_none() {
+                if review.as_deref().is_some_and(|r| r != "none") {
+                    eprintln!(
+                        "relay: --review needs --accept '<command>' (a review follows a passed check)"
+                    );
+                    std::process::exit(EXIT_USAGE);
+                }
+                if accept_host.is_some() {
+                    eprintln!(
+                        "relay: --accept-host needs --accept '<command>' (the command to run on that host)"
+                    );
+                    std::process::exit(EXIT_USAGE);
+                }
+            }
+            // Read `-` (or piped input with no task arg) from stdin before setting up the stop
+            // flag and signal handler so Ctrl-C still ends a relay waiting on stdin.
             let task = if resume.is_none() {
-                let prompt = prompt.unwrap_or_default();
-                if prompt == "-" {
-                    let mut text = String::new();
-                    if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-                    {
-                        eprintln!("relay: could not read the task from stdin: {e}");
+                match prompt {
+                    Some(p) if p == "-" => {
+                        let mut text = String::new();
+                        if let Err(e) =
+                            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                        {
+                            eprintln!("relay: could not read the task from stdin: {e}");
+                            std::process::exit(EXIT_USAGE);
+                        }
+                        text
+                    }
+                    Some(p) => {
+                        if is_bare {
+                            if let Err(e) = relay_defaults::check_bare_task(&p, &cwd) {
+                                eprintln!("relay: {e}");
+                                std::process::exit(EXIT_USAGE);
+                            }
+                        }
+                        p
+                    }
+                    None if std::io::stdin().is_terminal() => {
+                        eprintln!("relay: {}", relay_defaults::NO_TASK_MSG);
                         std::process::exit(EXIT_USAGE);
                     }
-                    text
-                } else {
-                    prompt
+                    None => match relay_defaults::read_stdin_with_timeout(
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        Ok(Some(text)) => text,
+                        Ok(None) => {
+                            eprintln!("relay: {}", relay_defaults::NO_TASK_MSG);
+                            std::process::exit(EXIT_USAGE);
+                        }
+                        Err(e) => {
+                            eprintln!("relay: could not read the task from stdin: {e}");
+                            std::process::exit(EXIT_USAGE);
+                        }
+                    },
                 }
             } else {
                 String::new()
             };
             let path = std::env::var_os("PATH").unwrap_or_default();
+            let log_root = pipishrimp_cli::relay_log::default_root();
+            let (picked_chain, chain_from, picked_note) = if resume.is_none() && chain.is_none() {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                match relay_defaults::pick_chain(&path, log_root.as_deref(), &cwd, now_secs) {
+                    Ok(picked) => {
+                        let specs = picked.iter().map(|p| p.spec.clone()).collect();
+                        let note = relay_defaults::format_picked(&picked);
+                        (Some(specs), Some("picked".to_string()), Some(note))
+                    }
+                    Err(e) => {
+                        eprintln!("relay: {e}");
+                        std::process::exit(EXIT_USAGE);
+                    }
+                }
+            } else {
+                (chain.clone(), Some("typed".to_string()), None)
+            };
             let stop = std::sync::Arc::new(relay::StopFlag::new());
             spawn_relay_signal_handler(stop.clone());
-            let cwd = std::env::current_dir().unwrap_or_default();
-            let log_root = pipishrimp_cli::relay_log::default_root();
             let code = if let Some(run_ref) = resume {
                 let req = relay::ResumeOptions {
                     run: run_ref,
@@ -978,10 +1048,14 @@ async fn real_main(cli: Cli) -> i32 {
                 .unwrap_or(2)
             } else {
                 let idle_secs = idle_timeout.unwrap_or(relay::DEFAULT_IDLE_TIMEOUT_SECS);
+                let unchecked = accept.is_none();
                 let opts = relay::RelayOptions {
                     task,
-                    chain: chain.unwrap_or_default(),
+                    chain: picked_chain.unwrap_or_default(),
                     accept: accept.unwrap_or_default(),
+                    unchecked,
+                    chain_from,
+                    picked_note,
                     accept_host,
                     accept_timeout: std::time::Duration::from_secs(
                         accept_timeout.unwrap_or(relay::DEFAULT_ACCEPT_TIMEOUT_SECS),
@@ -2135,10 +2209,10 @@ mod tests {
         .is_err());
         assert!(
             Cli::try_parse_from(["pipishrimp", "relay", "--chain", "agy", "--accept", "true"])
-                .is_err()
+                .is_ok()
         );
-        assert!(Cli::try_parse_from(["pipishrimp", "relay", "task", "--accept", "true"]).is_err());
-        assert!(Cli::try_parse_from(["pipishrimp", "relay", "task", "--chain", "agy"]).is_err());
+        assert!(Cli::try_parse_from(["pipishrimp", "relay", "task", "--accept", "true"]).is_ok());
+        assert!(Cli::try_parse_from(["pipishrimp", "relay", "task", "--chain", "agy"]).is_ok());
         let parsed = Cli::try_parse_from([
             "pipishrimp",
             "relay",

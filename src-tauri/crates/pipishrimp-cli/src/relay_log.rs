@@ -1044,6 +1044,7 @@ pub(crate) fn result_word(r: &Value) -> &'static str {
             "accepted (!)"
         }
         (Some(true), Some(true)) => "accepted",
+        (Some(true), _) if r["not_checked"].as_bool() == Some(true) => "not checked",
         (Some(true), _) if r["out_of_usage"].is_object() => "out of usage",
         (Some(true), _) => "not accepted",
         _ if is_interrupted(r) => "interrupted",
@@ -1305,7 +1306,7 @@ pub fn show<W: Write>(
         "task     {}",
         one_line(r["task"].as_str().unwrap_or(""), 200)
     );
-    let _ = writeln!(w, "accept   {}", r["accept"].as_str().unwrap_or(""));
+    let _ = writeln!(w, "accept   {}", r["accept"].as_str().unwrap_or("(none)"));
     if let Some(host) = r["accept_host"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(w, "check on {}", one_line(host, 200));
     }
@@ -1372,6 +1373,8 @@ pub fn show<W: Write>(
             } else {
                 "skipped".to_string()
             }
+        } else if s["not_checked"].as_bool() == Some(true) {
+            "not checked".to_string()
         } else if s["unproven"].as_bool() == Some(true) {
             "PASSED, but it also passed before any agent ran".to_string()
         } else if s["accepted"].as_bool() == Some(true) {
@@ -3130,5 +3133,61 @@ mod tests {
         .unwrap();
         assert!(root2.path().join("relay-0-0-2/run.json").is_file());
         assert!(root2.path().join("relay-0-0-2/stage1.agent.log").is_file());
+    }
+
+    #[test]
+    fn not_checked_run_and_stage_labels() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(
+            root.path(),
+            "relay/7-7-7",
+            json!({
+                "task": "unchecked task",
+                "accept": Value::Null,
+                "unchecked": true,
+                "chain": ["agy"],
+                "chain_from": "picked",
+                "worktree": "/no/such/wt",
+            }),
+        )
+        .unwrap();
+        log.stage(
+            1,
+            "done",
+            "",
+            "",
+            json!({
+                "agent": "agy",
+                "how": "finished",
+                "secs": 3,
+                "agent_secs": 3,
+                "files": 1,
+                "accepted": false,
+                "not_checked": true,
+            }),
+        );
+        log.set("not_checked", json!(true));
+        log.finish(false);
+
+        let all = runs(root.path());
+        assert_eq!(result_word(&all[0]), "not checked");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-7-7-7"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("(not checked)"), "{text}");
+        assert!(text.contains("accept   (none)"), "{text}");
+        assert!(text.contains("acceptance: not checked"), "{text}");
+        assert!(!text.contains("accepted"), "{text}");
     }
 }

@@ -539,6 +539,7 @@ impl<'a> Reviews<'a> {
         command
             .current_dir(work_dir)
             .env("RELAY_BASE", &wt.base)
+            .env("PIPISHRIMP_IN_RELAY", "1")
             .args(unattended_argv_with_model(agent, prompt, model));
         if let Some(extra) = agent.stream_args {
             command.args(extra);
@@ -729,6 +730,9 @@ mod tests {
                 task: "make state.txt say fixed".into(),
                 chain: vec!["agy".into()],
                 accept: "grep -q fixed state.txt".into(),
+                unchecked: false,
+                chain_from: None,
+                picked_note: None,
                 accept_host: None,
                 accept_timeout: Duration::from_secs(600),
                 stage_timeout: Duration::from_secs(120),

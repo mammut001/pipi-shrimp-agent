@@ -391,11 +391,14 @@ is signed in; relay uses each tool's own login.
 
 ### Handing a task to those tools: `pipishrimp relay`
 
-No API key or provider setup is needed: the agents use their own logins.
+No API key or provider setup is needed: the agents use their own logins. Both `--chain` and `--accept` are optional:
+without `--chain`, relay picks up to two agents (from your last qualifying run here, another repository, or installed
+agents in order `agy`, `cursor-agent`, `grok`, `claude`); without `--accept`, no check runs and a normal finish with
+changes exits 3 (`Finished, NOT CHECKED`).
 
 ```bash
-pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --accept "python3 check.py" \
-  --stage-timeout 2400
+pipishrimp relay "fix the failing test in calc.py"
+pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --accept "python3 check.py"
 ```
 
 The worktree has only tracked files: `node_modules`, `.venv` and other untracked files are not there. Add
@@ -440,14 +443,14 @@ is handed to the next agent and the chain stops. Relay's own commit of what an a
 hooks and is not signed; `git add` and `git commit` get 300 s each, and an `index.lock` a killed agent left in
 the relay worktree is removed first. A check that passes on work that was not taken is shown as
 `PASSED, but the work is not on the relay branch`, with the reason. `--stage-timeout` (default
-900 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
+2400 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
 what each agent is doing (`thinking, last: …` between tool calls, `waiting for the provider (retry 3/10)` while
 claude repeats a failed request), how long it has been quiet, and files changed so far. Runs of the current repository
 come first (`--here`, also on `relay-log`, shows only those), and with more than 4 the others get one line each. While relay commits and runs the
 acceptance command it says "checking the result". On 30 real runs, 29 chains named one agent and 8 acceptance
 commands already passed before any work: put a second agent in `--chain` when one is installed, and make
 `--accept` require something only the finished task makes true (a new name with `grep`, a new test) beside the
-build. The median task took 16 minutes, so `--stage-timeout 2400` suits a medium feature.
+build. The median task took 16 minutes, so `--stage-timeout` defaults to 2400 s.
 `--accept-timeout <seconds>` (default 600) limits each run of `--accept`; raise it for a long test suite.
 `--accept` gets no input (stdin is `/dev/null`), and its stderr is merged into stdout in the order printed.
 It runs with `sh` (dash on Debian and Ubuntu), also on `--accept-host`: use `bash -c '...'` for `pipefail`, `source`

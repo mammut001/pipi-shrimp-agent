@@ -56,7 +56,7 @@ when the pass needs a look (below).
   that changed nothing adds no commit. Do not use `git stash` in `--accept`: relay has already committed the work, so
   there is nothing to stash; to run something without the change use `git worktree add --detach <dir> $RELAY_BASE`.
 - **Time limits.** `--accept-timeout` (default 600 s) limits each run of `--accept`; raise it for a long test suite.
-  `--stage-timeout` (default 900 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
+  `--stage-timeout` (default 2400 s) is still the hard limit. `--idle-timeout` (default 600 s, `0`
   turns it off) stops an agent that prints events when no event arrives for that long and no command it started is
   still running. A long build the agent started keeps the stage alive. Stderr does not count as activity. An agent
   that ends without a final answer (for example it asked for a command nobody can approve) is treated like a silent
@@ -64,8 +64,7 @@ when the pass needs a look (below).
   already pass. A stage marked as a usage limit is not retried. When nothing could be taken from the worktree,
   there is no hand-over and the chain stops. Of those 30 runs, 29 used a chain of one agent, so a hang had nobody
   to take over: name a second agent when one is installed. Set `--stage-timeout` for the size of the task.
-  The median real task took 16 minutes, so the default 900 s is too short for a medium feature: 2400 is a sensible
-  value now that a hang is caught earlier.
+  The median real task took 16 minutes, so the default is 2400 s.
 - **Usage limits.** A stage stopped by a trustworthy usage-limit signal (the stream's own limit event, an error
   result's error field, a retry/error event, or stderr / plain non-event output of an agent that did not finish
   cleanly — never ordinary assistant text) is marked
