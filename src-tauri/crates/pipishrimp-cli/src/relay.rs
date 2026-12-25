@@ -16,7 +16,7 @@ use crate::relay_log::{self, RunLog};
 use crate::relay_remote::{self, AcceptHost, RemoteCheck};
 use pipishrimp_core::agent_stream::{
     format_local_time, json_string_value, next_local_time_unix, parse_line, starts_object,
-    AgentEvent, StreamState,
+    AgentEvent, StreamState, ITS_OWN_MODEL,
 };
 use pipishrimp_core::external::{
     capped_stat, clean_command, commit_failure, git, git_checked, run_limited,
@@ -754,6 +754,71 @@ fn stage_paths(paths: &[String]) -> String {
     out
 }
 
+/// A stream state that shows paths inside `worktree` without it.
+fn state_in(worktree: &std::path::Path) -> StreamState {
+    let mut state = StreamState::default();
+    state.in_worktree(&worktree.to_string_lossy());
+    if let Ok(real) = worktree.canonicalize() {
+        state.in_worktree(&real.to_string_lossy());
+    }
+    state
+}
+
+/// The longest a command moved to the background, with nobody waiting for it, holds the idle
+/// limit off.
+const BACKGROUND_SHELL_HOLD: Duration = Duration::from_secs(120);
+
+/// Whether the idle limit is off after this line; `held` is how long it still is when it is not.
+fn busy(state: &StreamState, held: &Cell<Duration>) -> bool {
+    let lone = state.only_background_shells();
+    held.set(if lone {
+        BACKGROUND_SHELL_HOLD
+    } else {
+        Duration::ZERO
+    });
+    state.tool_running() && !lone
+}
+
+/// What grok says it stopped when its wait for background work ran out.
+fn wait_ran_out(stderr: &str) -> Option<String> {
+    const MARK: &str = "the wait for background work ran out after ";
+    let line = stderr.lines().rev().find(|l| l.contains(MARK))?;
+    let what = line
+        .split_once('(')
+        .and_then(|(_, rest)| rest.rsplit_once(')'))
+        .map_or("grok did not name it", |(what, _)| what);
+    Some(relay_log::one_line(&printable(what), REASON_CHARS))
+}
+
+/// An agent that had answered and was only waiting for commands it left in the background has
+/// finished: `outcome` is made to say so, and the commands are returned.
+fn left_a_command(
+    agent: &str,
+    streams: bool,
+    state: &StreamState,
+    outcome: &mut Outcome,
+) -> Option<String> {
+    if !streams || outcome.cancelled {
+        return None;
+    }
+    let stopped = outcome.timed_out || outcome.stalled;
+    let what = if stopped {
+        state.commands_left_running().map(printable)?
+    } else if agent == "grok"
+        && outcome.exit == Some(1)
+        && state.ended_with_text()
+        && state.finished() != Some(false)
+    {
+        wait_ran_out(&outcome.stderr)?
+    } else {
+        return None;
+    };
+    outcome.exit = Some(0);
+    outcome.timed_out = false;
+    outcome.stalled = false;
+    Some(what)
+}
+
 /// How a limit key names one entry's exact model.
 fn exact_model_key(model: Option<&str>) -> String {
     model.map_or_else(|| "default-model".to_string(), |m| format!("model={m}"))
@@ -768,9 +833,9 @@ fn limit_blocks(key: &str, binary: &str, model: Option<&str>) -> bool {
         Some(("agy", "third-party")) => {
             binary == "agy" && !model.is_some_and(|m| m.to_ascii_lowercase().contains("gemini"))
         }
-        // A limit cursor-agent put on one model: that entry's exact one.
-        Some(("cursor-agent", of_model)) => {
-            binary == "cursor-agent" && of_model == exact_model_key(model)
+        // A limit put on one model by its name: that entry's exact one.
+        Some((of, of_model)) if of_model == "default-model" || of_model.starts_with("model=") => {
+            of == binary && of_model == exact_model_key(model)
         }
         Some((of, family)) => {
             of == binary && model.is_some_and(|m| m.to_ascii_lowercase().contains(family))
@@ -998,7 +1063,8 @@ fn failure_reason(stderr: &str, error_text: Option<&str>) -> Option<String> {
                         .iter()
                         .find_map(|l| json_string_value(l, "message"))
                 })
-                .flatten();
+                .flatten()
+                .map(|m| strip_ansi(&m));
             match message {
                 Some(message) => format!("{line} {message}"),
                 None => line.clone(),
@@ -1299,27 +1365,64 @@ fn refusal_line(spoken: &str) -> Option<String> {
         .lines()
         .find(|line| {
             let low = line.to_lowercase().replace('’', "'");
-            [
-                "limit reached",
-                "quota reached",
-                "out of usage",
-                "out of extra usage",
-                "quota exceeded",
-                "limit exceeded",
-            ]
-            .iter()
-            .any(|p| low.contains(p))
-                || ["you've", "you have", "you"].iter().any(|you| {
-                    ["hit", "reached"].iter().any(|verb| {
-                        low.split_once(&format!("{you} {verb} your "))
-                            .is_some_and(|(_, what)| {
-                                what.split(|c: char| !c.is_alphanumeric())
-                                    .any(|w| ["limit", "limits", "quota", "cap"].contains(&w))
-                            })
-                    })
-                })
+            let said: String = sentences(&low)
+                .into_iter()
+                .filter(|s| !is_conditional(s))
+                .collect();
+            says_refused(&said)
         })
         .map(|line| line.trim().chars().take(160).collect())
+}
+
+/// A period inside a word (`relay.rs`) ends no sentence.
+fn sentences(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        let end = rest
+            .char_indices()
+            .map(|(at, c)| (c, at + c.len_utf8()))
+            .find(|&(c, after)| {
+                matches!(c, '.' | '!' | '?')
+                    && !rest[after..].starts_with(|next: char| !next.is_whitespace())
+            })
+            .map_or(rest.len(), |(_, after)| after);
+        let (sentence, after) = rest.split_at(end);
+        out.push(sentence);
+        rest = after;
+    }
+    out
+}
+
+/// A sentence that says what would happen is not a refusal.
+fn is_conditional(sentence: &str) -> bool {
+    let first = sentence
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !c.is_alphanumeric())
+        .next();
+    matches!(first, Some("if" | "when" | "once" | "should"))
+}
+
+fn says_refused(low: &str) -> bool {
+    [
+        "limit reached",
+        "quota reached",
+        "out of usage",
+        "out of extra usage",
+        "quota exceeded",
+        "limit exceeded",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+        || ["you've", "you have", "you"].iter().any(|you| {
+            ["hit", "reached"].iter().any(|verb| {
+                low.split_once(&format!("{you} {verb} your "))
+                    .is_some_and(|(_, what)| {
+                        what.split(|c: char| !c.is_alphanumeric())
+                            .any(|w| ["limit", "limits", "quota", "cap"].contains(&w))
+                    })
+            })
+        })
 }
 
 /// What stops a retry when nothing was changed: a refusal in the agent's words, or a limit phrase
@@ -1702,6 +1805,14 @@ fn note_log<W: Write>(w: &mut W, log: &Option<RunLog>) {
             log.dir().display(),
             log.id().unwrap_or("last")
         );
+        if let Some(id) = log.id() {
+            for line in log.excluded() {
+                let _ = writeln!(
+                    w,
+                    "note: {line} stays in .git/info/exclude, so git hides it in your own checkout too, until: pipishrimp relay-clean {id} --yes"
+                );
+            }
+        }
         note_unwritten(w, log);
     }
 }
@@ -1724,6 +1835,13 @@ fn note_continue<W: Write>(w: &mut W, log: &Option<RunLog>) {
                 .unwrap_or_default();
             let _ = writeln!(w, "Continue:  pipishrimp relay --resume {id}{longer}");
         }
+    }
+}
+
+/// Right after the merge command of an accepted run.
+fn note_after_merge<W: Write>(w: &mut W, log: &Option<RunLog>) {
+    if let Some(id) = log.as_ref().and_then(|log| log.id()) {
+        let _ = writeln!(w, "After merging:  pipishrimp relay-clean {id} --yes");
     }
 }
 
@@ -1905,12 +2023,14 @@ fn stashed_in_a_relay(subject: &str) -> bool {
         return false;
     };
     let branch = rest.split(':').next().unwrap_or_default();
-    let parts: Vec<&str> = branch.split('-').collect();
-    branch.starts_with("relay/")
-        || (parts.len() == 3
-            && parts
-                .iter()
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+    let run = branch.strip_prefix("relay/").unwrap_or(branch);
+    let parts: Vec<&str> = run.split('-').collect();
+    // `<seconds since 1970>-<pid>-<count>`: the user's own branch can be named `2026-12-24`.
+    parts.len() == 3
+        && parts[0].len() >= 10
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Put back the user's stash entries missing since `before`, oldest first so the order stays.
@@ -2354,10 +2474,13 @@ fn run_inner_with_resume<W: Write>(
             return 2;
         }
     }
+    // The lines this run adds to `.git/info/exclude`: relay-clean takes them out again.
+    let mut excluded = Vec::new();
     for &name in &links {
         match link_into(&wt, name) {
             Ok(true) => {
                 wt.record_link(name);
+                excluded.push(format!("/{name}"));
                 let _ = writeln!(
                     w,
                     "note: added /{name} to .git/info/exclude of the repository"
@@ -2407,6 +2530,13 @@ fn run_inner_with_resume<W: Write>(
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
     if let (Some(plan), Some(c)) = (&resume, &carry) {
         let _ = writeln!(w, "resuming {}", plan.old_id);
+        if let Some(next) = &plan.continued_as {
+            let _ = writeln!(
+                w,
+                "note: {} was already continued as {next}; to go on from its work resume that one",
+                plan.old_id
+            );
+        }
         if plan.report_gone {
             let _ = writeln!(
                 w,
@@ -2534,6 +2664,9 @@ fn run_inner_with_resume<W: Write>(
             .trim(),
         });
         if let Some(obj) = meta.as_object_mut() {
+            if !excluded.is_empty() {
+                obj.insert("excluded".to_string(), json!(excluded));
+            }
             if let Some(host) = &accept_host {
                 obj.insert("accept_host".to_string(), json!(host.raw));
             }
@@ -2594,6 +2727,7 @@ fn run_inner_with_resume<W: Write>(
     let mut accepted_early = false;
     // Set when the stage we accepted ended with a non-zero exit code or a signal.
     let mut accepted_cut_off: Option<String> = None;
+    let mut accepted_left: Option<String> = None;
     // Work an agent left when its usage ran out and that no later agent finished cleanly.
     let mut ended_out_of_usage: Option<(String, String, Option<i64>)> = None;
     // True when the check already passed at the moment usage ran out; a later unclean pass then
@@ -3192,7 +3326,7 @@ fn run_inner_with_resume<W: Write>(
         let settings_before = shared_settings(&wt.repo);
         let tip_before = git(&wt.path, &["rev-parse", &wt.branch]).trim().to_string();
         let started = Instant::now();
-        let mut state = StreamState::default();
+        let mut state = state_in(&wt.path);
         // Kept before stdout is replaced by the final answer. A limit phrase in an earlier
         // message, a retry, or a line that is not an event would otherwise be thrown away.
         // Only the tail is kept: an agent that prints for the whole stage must not fill memory.
@@ -3205,6 +3339,7 @@ fn run_inner_with_resume<W: Write>(
         let mut plain_limit: Option<(String, i64, usize)> = None;
         let streams = f.agent.stream_args.is_some();
         let result_seen = Cell::new(false);
+        let idle_held = Cell::new(Duration::ZERO);
         // `live` must not outlive this block: the stage record below borrows `log` again.
         let watched = {
             let mut live = log.as_mut().map(|l| {
@@ -3221,7 +3356,7 @@ fn run_inner_with_resume<W: Write>(
                 opts.stage_timeout,
                 idle,
                 Some(stop.as_cancel()),
-                (&result_seen, opts.result_grace),
+                (&result_seen, opts.result_grace, &idle_held),
                 &mut |line| {
                     state.push_line(line);
                     let cur_progress = state.main_progress();
@@ -3254,12 +3389,13 @@ fn run_inner_with_resume<W: Write>(
                     let waiting = state.background_running();
                     result_seen.set(streams && state.finished().is_some() && !waiting);
                     if let Some(live) = live.as_mut() {
+                        live.doing(state.doing());
                         live.line(line, state.last_action(), state.tool_calls());
                     }
                     if !state.raw_piece() {
                         note_stdout_line(&mut spoken, &mut plain_lines, line);
                     }
-                    state.tool_running() || waiting
+                    busy(&state, &idle_held) || waiting
                 },
             )
         };
@@ -3313,10 +3449,12 @@ fn run_inner_with_resume<W: Write>(
             outcome.exit = Some(0);
             outcome.timed_out = false;
         }
+        let left_command = left_a_command(f.agent.binary, streams, &state, &mut outcome);
         // Exited 0 with events but no result: it stopped before answering (a headless run cannot
         // ask for approval, and the process then ends). Not a clean finish and not a stall.
         let ended_early = state.saw_events()
             && state.finished().is_none()
+            && left_command.is_none()
             && outcome.exit == Some(0)
             && !outcome.stalled
             && !outcome.timed_out;
@@ -3764,12 +3902,14 @@ fn run_inner_with_resume<W: Write>(
                 let m = m.to_ascii_lowercase();
                 m.contains("third-party usage limit") || m.contains("third-party quota reached")
             });
+        let own_model = state.usage_limit_model() == Some(ITS_OWN_MODEL);
         let limit_key = match state
             .usage_limit_model()
+            .filter(|_| !own_model)
             .or(third_party.then_some("third-party"))
         {
             Some(family) => format!("{}:{family}", f.agent.binary),
-            None if one_model => {
+            None if one_model || own_model => {
                 format!("{}:{}", f.agent.binary, exact_model_key(model.as_deref()))
             }
             None => f.agent.binary.to_string(),
@@ -4173,6 +4313,16 @@ fn run_inner_with_resume<W: Write>(
             );
         }
         if out_of_usage.is_some() {
+            // An entry that names the running model in full is out as well.
+            if let Some(running) = state.model().filter(|_| own_model) {
+                exhausted.insert(
+                    format!("{}:{}", f.agent.binary, exact_model_key(Some(running))),
+                    ExhaustedAgent {
+                        chain_index: None,
+                        resets_at,
+                    },
+                );
+            }
             exhausted.insert(
                 limit_key,
                 ExhaustedAgent {
@@ -4187,6 +4337,7 @@ fn run_inner_with_resume<W: Write>(
         if accepted {
             accepted_off_branch = off_branch;
             accepted_early = ended_early;
+            accepted_left = left_command;
             accepted_stop = if outcome.stalled {
                 Some("stalled")
             } else if outcome.timed_out {
@@ -4349,6 +4500,11 @@ fn run_inner_with_resume<W: Write>(
         } else if let Some(caution) = accepted_cut_off {
             cautions.push(caution);
         }
+        if let Some(what) = accepted_left {
+            cautions.push(format!(
+                "the accepted stage left a command running in the background ({what}); it was stopped"
+            ));
+        }
         cautions.append(&mut accepted_off_branch);
         if !settings_changed.is_empty() {
             cautions.push(settings_sentence("this run", &settings_changed));
@@ -4423,6 +4579,7 @@ fn run_inner_with_resume<W: Write>(
                 "Review:  git diff {base}..{branch}\n{keep} git merge {branch}   (worktree: {work})"
             );
         }
+        note_after_merge(w, &log);
         note_unsigned(w, &wt);
         note_log(w, &log);
         0
@@ -5037,7 +5194,9 @@ mod tests {
     #[test]
     fn the_skill_says_how_to_remove_a_worktree_with_submodules() {
         let skill = crate::skill_cmd::RELAY_SKILL;
-        assert!(skill.contains("`git -C <worktree> status --short` prints nothing, add `--force`"));
+        assert!(skill.contains("`pipishrimp relay-clean <id> --yes`"));
+        assert!(skill.contains("would be lost with `git worktree remove --force`"));
+        assert!(!skill.contains("add `--force`"));
     }
 
     #[test]
@@ -7790,6 +7949,8 @@ exit 0\n",
             text.contains("note: added /deps to .git/info/exclude of the repository"),
             "{text}"
         );
+        // No log here, so there is no run id to name in the closing note.
+        assert!(!text.contains("stays in .git/info/exclude"), "{text}");
         let exclude_path = r.path().join(".git/info/exclude");
         let exclude_text = std::fs::read_to_string(&exclude_path).unwrap();
         assert_eq!(
@@ -7962,6 +8123,87 @@ exit 0\n",
         assert!(text.contains("acceptance: PASSED"), "{text}");
         assert!(text.contains("did not exit; relay stopped it"), "{text}");
         assert!(!text.contains("no activity"), "{text}");
+    }
+
+    #[test]
+    fn a_time_limit_while_only_a_command_is_left_keeps_the_answer() {
+        let bin = tempfile::tempdir().unwrap();
+        let lines = [
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"dev server"}]}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Fixed."}"#,
+        ];
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "echo fixed > state.txt\ncat <<'EOF'\n{}\nEOF\nsleep 60",
+                lines.join("\n")
+            ),
+        );
+        let r = repo();
+        let o = opts(r.path(), &["claude"], Duration::from_secs(3));
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("left a command running in the background (dev server); it was stopped"),
+            "{text}"
+        );
+        assert!(!text.contains("still working"), "{text}");
+    }
+
+    #[test]
+    fn groks_wait_running_out_after_its_answer_is_a_normal_end() {
+        let text =
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Fixed."}]}}"#;
+        let mut state = StreamState::default();
+        state.push_line(text);
+        let stderr = "the wait for background work ran out after 120s and exit stopped 1 background task (npm run dev)\n";
+        let outcome = |exit| Outcome {
+            exit: Some(exit),
+            stdout: String::new(),
+            stderr: stderr.to_string(),
+            timed_out: false,
+            cancelled: false,
+            stalled: false,
+        };
+        let mut ended = outcome(1);
+        assert_eq!(
+            left_a_command("grok", true, &state, &mut ended).as_deref(),
+            Some("npm run dev")
+        );
+        assert_eq!(ended.exit, Some(0));
+        assert_eq!(
+            left_a_command("claude", true, &state, &mut outcome(1)),
+            None
+        );
+        state.push_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#);
+        assert_eq!(left_a_command("grok", true, &state, &mut outcome(1)), None);
+    }
+
+    #[test]
+    fn a_reason_from_a_json_message_has_no_escape_codes() {
+        let stderr = "API error: {\n  \"message\": \"\\u001b[31mno access\\u001b[0m\"\n}\n";
+        assert_eq!(
+            failure_reason(stderr, None).as_deref(),
+            Some("API error: { no access")
+        );
+    }
+
+    #[test]
+    fn a_conditional_sentence_is_not_a_refusal() {
+        for said in [
+            "If you hit your usage limit, relay retries it.",
+            "Done. When the rate limit reached, it waits.",
+            "- Once you've reached your quota, stop.",
+            "Should the limit exceeded case happen, it logs.",
+            "If relay.rs sees \"limit reached\", it retries.",
+            "If you set retry.max, the run stops when quota exceeded.",
+        ] {
+            assert_eq!(refusal_line(said), None, "{said}");
+        }
+        assert!(refusal_line("You've hit your usage limit. If you wait, it resets.").is_some());
     }
 
     #[test]
@@ -10923,6 +11165,10 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             "broken"
         );
 
+        // Without the accepted continuation's record, the first run can be resumed again.
+        let done = resumed["id"].as_str().unwrap();
+        std::fs::remove_dir_all(logs.path().join(done)).unwrap();
+
         // Remove pkg/app from the checkout and resume from <repo>/other (same repository).
         // Because the record has `subdir: "pkg/app"`, it still runs in pkg/app/.
         std::fs::remove_dir_all(r.path().join("pkg/app")).unwrap();
@@ -11092,6 +11338,9 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
 
         // Missing old worktree is fine.
         std::fs::remove_dir_all(&old_wt).unwrap();
+        // Without the accepted continuation's record, the first run can be resumed again.
+        let done = resumed["id"].as_str().unwrap();
+        std::fs::remove_dir_all(logs.path().join(done)).unwrap();
         let mut req2 = resume_req(&first_id, r.path(), logs.path());
         req2.chain = Some(vec!["cursor-agent".to_string()]);
         let mut out = Vec::new();
@@ -11493,6 +11742,9 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         );
         // Also verify remote preflight sees carried-over work directly via check command passing
         // only when a.txt exists (fails on original_base).
+        // Without the accepted continuation's record, the second run can be resumed again.
+        let done = r3["id"].as_str().unwrap();
+        std::fs::remove_dir_all(logs.path().join(done)).unwrap();
         let mut req3 = resume_req(&r2_id, r.path(), logs.path());
         req3.accept = Some("test -f a.txt && test -f b.txt".to_string());
         let mut out = Vec::new();
@@ -11630,6 +11882,15 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         );
     }
 
+    /// Without the accepted continuation's record, an older run can be resumed again.
+    fn forget_continuations(logs: &Path) {
+        for v in crate::relay_log::runs(logs) {
+            if v["resumed_from"].is_string() && v["accepted"] == true {
+                std::fs::remove_dir_all(logs.join(v["id"].as_str().unwrap())).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn resume_notes_commits_and_dirt_on_other_branch_or_detached_head() {
         let bin = tempfile::tempdir().unwrap();
@@ -11662,6 +11923,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         std::fs::write(old_wt.join("c2.txt"), "2\n").unwrap();
         git(&old_wt, &["add", "c2.txt"]);
         git(&old_wt, &["commit", "-q", "-m", "c2"]);
+        forget_continuations(logs.path());
         let mut out = Vec::new();
         assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
         let text = String::from_utf8(out).unwrap();
@@ -11680,6 +11942,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         git(&old_wt, &["commit", "-q", "-m", "d1"]);
         let detached_sha = git(&old_wt, &["rev-parse", "HEAD"]).trim().to_string();
         std::fs::write(old_wt.join("dirty.txt"), "dirty\n").unwrap();
+        forget_continuations(logs.path());
         let mut out = Vec::new();
         assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
         let text = String::from_utf8(out).unwrap();
@@ -11697,6 +11960,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             &["checkout", "-q", "-f", "-b", "same-dirty", &old_tip],
         );
         std::fs::write(old_wt.join("dirty2.txt"), "dirty\n").unwrap();
+        forget_continuations(logs.path());
         let mut out = Vec::new();
         assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
         let text = String::from_utf8(out).unwrap();
@@ -11773,6 +12037,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         git(&nested, &["init", "-q"]);
         git(&nested, &["add", "-A"]);
         git(&nested, &["commit", "-q", "-m", "nested"]);
+        forget_continuations(logs.path());
         let mut out = Vec::new();
         assert_eq!(run_resume(&mut out, bin.path().as_os_str(), &req), 0);
         let text2 = String::from_utf8(out).unwrap();
@@ -12114,6 +12379,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         assert!(!text.contains("stage 1"), "{text}");
 
         // Same case, but with an untracked file in A's old worktree -> an agent MUST run.
+        forget_continuations(logs.path());
         std::fs::write(&ssh_count, "0").unwrap();
         std::fs::write(wt_a.join("untracked.txt"), "extra\n").unwrap();
         let mut out = Vec::new();
@@ -12398,6 +12664,34 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             .into_iter()
             .find(|v| v["resumed_from"] == id)
             .unwrap()
+    }
+
+    #[test]
+    fn a_continued_run_says_so_and_is_not_resumed_over_an_accepted_one() {
+        let (logs, r) = (tempfile::tempdir().unwrap(), repo());
+        write_unaccepted_run(logs.path(), r.path(), "older", "true", "carried");
+        write_unaccepted_run(logs.path(), r.path(), "newer", "true", "carried");
+        let mut v = read_run_json(logs.path(), "newer");
+        v["resumed_from"] = json!("older");
+        v["accepted"] = json!(true);
+        v["finished"] = json!(true);
+        write_run_json(logs.path(), "newer", &v);
+
+        let mut out = Vec::new();
+        crate::relay_log::show(&mut out, logs.path(), r.path(), Some("older"), false, false);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("(continued as newer)"), "{text}");
+        let req = resume_req("older", r.path(), logs.path());
+        let why = relay_resume::prepare(&req, &fast_clock()).err().unwrap();
+        assert!(
+            why.starts_with("older was already continued as newer (accepted)"),
+            "{why}"
+        );
+
+        v["accepted"] = json!(false);
+        write_run_json(logs.path(), "newer", &v);
+        let (_, plan) = relay_resume::prepare(&req, &fast_clock()).unwrap();
+        assert_eq!(plan.continued_as.as_deref(), Some("newer"));
     }
 
     #[test]
@@ -13015,9 +13309,9 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
 
         // What an agent stashed in a relay's worktree is its own (or for the next agent).
         for own in [
-            "WIP on relay/17-2-0: ab x",
-            "On relay/17-2-0: y",
-            "WIP on 17-2-0: ab x",
+            "WIP on relay/1798162646-2-0: ab x",
+            "On relay/1798162646-2-0: y",
+            "WIP on 1798162646-2-0: ab x",
         ] {
             assert!(stashed_in_a_relay(own), "{own}");
         }
@@ -13025,6 +13319,8 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             "WIP on main: ab x",
             "On feature/relay/1: y",
             "On 1-2: y",
+            "WIP on 2026-12-24: ab x",
+            "On relay/my-idea: y",
             "relay/x",
         ] {
             assert!(!stashed_in_a_relay(users), "{users}");

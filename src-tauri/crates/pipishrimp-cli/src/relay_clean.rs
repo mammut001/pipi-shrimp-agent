@@ -2,8 +2,8 @@
 //!
 //! A relay run leaves a temporary worktree and a `relay/...` branch for review. Worktrees of runs older
 //! than a few days are removed (the branch keeps the work); a branch is deleted only when it holds
-//! nothing the user lacks: no commit beyond its base, or already merged into the repository's HEAD.
-//! A worktree that still has uncommitted work, or commits that exist only on a detached HEAD, is the
+//! nothing the user lacks: no commit beyond its base, or already merged into a branch that is not
+//! relay's. One named run is taken whatever its age. A worktree that still has uncommitted work, or commits that exist only on a detached HEAD, is the
 //! only copy: it and its branch stay, and the run is named so the user can look. Without `--yes` it
 //! only says what it would do.
 
@@ -14,10 +14,14 @@ use std::process::Command;
 use pipishrimp_core::external::{worktree_place, GIT_REPO_VARS};
 use serde_json::Value;
 
-use crate::relay_log::{ago, alive, is_interrupted, runs, still_running, try_runs};
+use crate::relay_log::{
+    ago, alive, is_interrupted, pick_run, runs, still_running, try_runs, write_private, RunPick,
+};
 use crate::relay_remote::sh_quote;
 
-const DEFAULT_DAYS: u64 = 3;
+pub(crate) const DEFAULT_DAYS: u64 = 3;
+/// Worktrees without a record named for each place.
+const MAX_ORPHANS: usize = 20;
 const STILL_RUNNING: &str = "its agent or check is still running; see `pipishrimp relay-status`";
 
 fn now() -> u64 {
@@ -96,7 +100,7 @@ fn hold_reason(repo: &Path, wt: &Path) -> Option<&'static str> {
         Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => return Some("could not read the worktree"),
     };
-    if !status.trim().is_empty() {
+    if !status.trim().is_empty() && !carried_over(wt) {
         return Some("uncommitted changes");
     }
     if let Some(reason) = nested_repo_reason(wt) {
@@ -107,6 +111,122 @@ fn hold_reason(repo: &Path, wt: &Path) -> Option<&'static str> {
         Some(false) => None,
         None => Some("could not read the worktree"),
     }
+}
+
+/// Whether a `--resume` of this worktree's run committed everything that is uncommitted here: each
+/// such path is the same in that commit, which a branch still reaches.
+fn carried_over(wt: &Path) -> bool {
+    let Some(branch) = git_ok(wt, &["rev-parse", "--abbrev-ref", "HEAD"]) else {
+        return false;
+    };
+    let id = branch.trim().replace('/', "-");
+    let subject = format!("relay resume: uncommitted changes from {id}");
+    let grep = format!("--grep={subject}");
+    let Some(commits) = git_ok(
+        wt,
+        &[
+            "log",
+            "--branches",
+            "--remotes",
+            "--fixed-strings",
+            &grep,
+            "--format=%H %s",
+        ],
+    ) else {
+        return false;
+    };
+    let Some(status) = git_ok(
+        wt,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    ) else {
+        return false;
+    };
+    commits
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, s)| *s == subject)
+        .any(|(commit, _)| {
+            status
+                .split('\0')
+                .filter(|entry| !entry.is_empty())
+                .all(|entry| match (entry.get(..2), entry.get(3..)) {
+                    (Some(xy), Some(path)) => same_as_in(wt, commit, xy, path),
+                    _ => false,
+                })
+        })
+}
+
+/// Whether `path`, on disk and where something is staged in the index too, is what `commit` holds.
+/// Deleted in both counts. Anything that cannot be told is not the same.
+fn same_as_in(wt: &Path, commit: &str, xy: &str, path: &str) -> bool {
+    // A name that is not UTF-8 was not read as it is.
+    if path.contains('\u{FFFD}') {
+        return false;
+    }
+    // `<mode> <type> <object>\t<path>` from a tree, `<mode> <object> <stage>\t<path>` from the index.
+    let entry = |text: &str, object: usize| {
+        let (meta, _) = text.split('\0').next()?.split_once('\t')?;
+        let fields: Vec<&str> = meta.split(' ').collect();
+        Some((fields.first()?.to_string(), fields.get(object)?.to_string()))
+    };
+    let Some(tree) = git_ok(
+        wt,
+        &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path],
+    ) else {
+        return false;
+    };
+    let committed = entry(&tree, 2);
+    if !xy.starts_with([' ', '?']) {
+        let args = ["--literal-pathspecs", "ls-files", "-s", "-z", "--", path];
+        let Some(index) = git_ok(wt, &args) else {
+            return false;
+        };
+        // An unmerged path has one entry for each side.
+        if index.matches('\0').count() > 1 || entry(&index, 1) != committed {
+            return false;
+        }
+    }
+    let file = wt.join(path);
+    let meta = match file.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound && committed.is_none(),
+    };
+    let Some((mode, object)) = committed else {
+        return false;
+    };
+    if meta.is_symlink() {
+        let target = std::fs::read_link(&file);
+        let blob = git_cmd(wt, &["cat-file", "blob", &object]);
+        mode == "120000"
+            && matches!((target, blob), (Ok(t), Some(b))
+                if b.status.success() && b.stdout == t.as_os_str().as_encoded_bytes())
+    } else {
+        meta.is_file()
+            && mode
+                == if executable(&meta) {
+                    "100755"
+                } else {
+                    "100644"
+                }
+            && git_ok(wt, &["hash-object", "--", path]).is_some_and(|h| h.trim() == object)
+    }
+}
+
+#[cfg(unix)]
+fn executable(meta: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// A repository inside the worktree is on the branch only as a pointer (a 160000 entry), so
@@ -276,11 +396,16 @@ fn worktree_is_locked(repo: &Path, wt: &Path) -> bool {
     false
 }
 
-/// Exact branch match against `git branch --merged HEAD --list <branch>` stdout.
-fn merged_lists_branch(stdout: &str, branch: &str) -> bool {
-    stdout
-        .lines()
-        .any(|l| l.trim_start_matches(['*', '+', ' ']).trim() == branch)
+/// A branch of the user's or of a remote, by its full ref name: not one of relay's.
+fn is_other_branch(name: &str) -> bool {
+    let short = match name.strip_prefix("refs/heads/") {
+        Some(branch) => Some(branch),
+        None => name
+            .strip_prefix("refs/remotes/")
+            .and_then(|r| r.split_once('/'))
+            .map(|(_, branch)| branch),
+    };
+    short.is_some_and(|b| !b.starts_with("relay/"))
 }
 
 /// Why `branch` can be deleted without losing commits, if git answers cleanly.
@@ -306,12 +431,21 @@ fn branch_delete_reason(repo: &Path, base: &str, branch: &str) -> Option<&'stati
             }
         }
     }
-    let merged = git_ok(repo, &["branch", "--merged", "HEAD", "--list", branch])?;
-    if merged_lists_branch(&merged, branch) {
-        Some("already merged into HEAD")
-    } else {
-        None
-    }
+    // HEAD does not count: detached on the branch's tip, it holds nothing.
+    let contains = format!("--contains=refs/heads/{branch}");
+    let refs = git_ok(
+        repo,
+        &[
+            "for-each-ref",
+            &contains,
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    refs.lines()
+        .any(is_other_branch)
+        .then_some("already merged")
 }
 
 /// `Some(true)` when nothing in `wt` is worth keeping: no tracked file, no untracked file that
@@ -416,7 +550,146 @@ fn left_running(root: &Path, r: &Value) -> bool {
             .is_some_and(|id| still_running(&root.join(id)).is_some())
 }
 
-fn classify_runs(root: &Path, all: &[Value], older_than_days: u64) -> (Vec<Plan>, Vec<Hold>) {
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+fn exclude_file(repo: &Path) -> Option<PathBuf> {
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "info/exclude",
+    ];
+    Some(PathBuf::from(git_ok(repo, &args)?.trim()))
+}
+
+fn has_worktree(r: &Value) -> bool {
+    r["worktree"]
+        .as_str()
+        .is_some_and(|w| Path::new(w).is_dir())
+}
+
+/// The lines `--link` added to `.git/info/exclude` that nothing needs once the worktree of `r` is
+/// gone: what `r` added, and what an earlier run without a worktree added for a path `r` linked.
+/// Each comes with the id of the run that recorded it. The worktrees of the runs in `gone` count
+/// as removed.
+fn spent_excludes(repo: &Path, all: &[Value], r: &Value, gone: &[&str]) -> Vec<(String, String)> {
+    let has_worktree =
+        |o: &Value| has_worktree(o) && !o["id"].as_str().is_some_and(|id| gone.contains(&id));
+    let linked: Vec<String> = strings(&r["link"]).map(|n| format!("/{n}")).collect();
+    let mine: Vec<&str> = strings(&r["excluded"]).collect();
+    if linked.is_empty() && mine.is_empty() {
+        return Vec::new();
+    }
+    let locked = |w: &str| worktree_is_locked(repo, Path::new(w));
+    if r["worktree"].as_str().is_some_and(locked) {
+        return Vec::new();
+    }
+    let Some(file) = exclude_file(repo) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return Vec::new();
+    };
+    let others: Vec<&Value> = all
+        .iter()
+        .filter(|o| o["id"] != r["id"])
+        .filter(|o| !o["link"].is_null() || !o["excluded"].is_null())
+        .filter(|o| {
+            run_repo(o)
+                .and_then(|repo| exclude_file(&repo))
+                .is_some_and(|f| same_path(&f, &file))
+        })
+        .collect();
+    let added = |o: &Value, line: &str| strings(&o["excluded"]).any(|l| l == line);
+    let needed = |line: &str| {
+        others.iter().any(|o| {
+            has_worktree(o)
+                && (added(o, line)
+                    || strings(&o["link"]).any(|n| line.strip_prefix('/') == Some(n)))
+        })
+    };
+    let own = mine.iter().map(|line| (line.to_string(), &r["id"]));
+    let inherited = linked
+        .iter()
+        .filter(|line| !mine.contains(&line.as_str()))
+        .filter_map(|line| {
+            let owner = others.iter().find(|o| !has_worktree(o) && added(o, line))?;
+            Some((line.clone(), &owner["id"]))
+        });
+    own.chain(inherited)
+        .filter(|(line, _)| !needed(line) && text.lines().any(|l| l == line))
+        .filter_map(|(line, id)| Some((line, id.as_str()?.to_string())))
+        .collect()
+}
+
+/// Take the last line that is `line` out of `file`, and leave every other byte as it is.
+fn remove_line(file: &Path, line: &str) -> std::io::Result<()> {
+    let bytes = std::fs::read(file)?;
+    let mut parts: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
+    let found = parts.iter().rposition(|part| {
+        let part = part.strip_suffix(b"\n").unwrap_or(part);
+        part.strip_suffix(b"\r").unwrap_or(part) == line.as_bytes()
+    });
+    if let Some(at) = found {
+        parts.remove(at);
+        std::fs::write(file, parts.concat())?;
+    }
+    Ok(())
+}
+
+/// The record no longer claims `line`: a line like it that the user writes later is theirs.
+fn forget_excluded(root: &Path, id: &str, line: &str) {
+    let path = root.join(id).join("run.json");
+    let Some(mut run) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return;
+    };
+    if let Some(list) = run["excluded"].as_array_mut() {
+        list.retain(|l| l.as_str() != Some(line));
+        let _ = write_private(&path, &run.to_string());
+    }
+}
+
+/// After [`carry_out`]: with `yes`, a worktree that stayed keeps its lines.
+fn drop_excluded<W: Write>(
+    w: &mut W,
+    root: &Path,
+    repo: &Path,
+    all: &[Value],
+    r: &Value,
+    gone: &[&str],
+    yes: bool,
+) {
+    if yes && has_worktree(r) {
+        return;
+    }
+    for (line, owner) in spent_excludes(repo, all, r, gone) {
+        if !yes {
+            let _ = writeln!(w, "  exclude   {line} in .git/info/exclude");
+        } else if exclude_file(repo).is_some_and(|file| remove_line(&file, &line).is_ok()) {
+            forget_excluded(root, &owner, &line);
+            let _ = writeln!(w, "  exclude   {line} removed from .git/info/exclude");
+        } else {
+            let _ = writeln!(w, "  kept      {line} (could not edit .git/info/exclude)");
+        }
+    }
+}
+
+/// `only` takes that run alone, whatever its age.
+fn classify_runs(
+    root: &Path,
+    all: &[Value],
+    only: Option<&str>,
+    older_than_days: u64,
+) -> (Vec<Plan>, Vec<Hold>) {
     let cutoff = now().saturating_sub(older_than_days.saturating_mul(86_400));
     let mut out = Vec::new();
     let mut holds = Vec::new();
@@ -425,8 +698,10 @@ fn classify_runs(root: &Path, all: &[Value], older_than_days: u64) -> (Vec<Plan>
             continue;
         };
         let started = r["started"].as_u64().unwrap_or(u64::MAX);
-        if started > cutoff {
-            continue; // too recent to judge
+        match only {
+            Some(only) if only != id => continue,
+            None if started > cutoff => continue, // too recent to judge
+            _ => {}
         }
         // A dead or interrupted process will not finish. Unknown stays until we can tell.
         if r["finished"].as_bool() != Some(true) && !is_interrupted(r) && alive(r) != Some(false) {
@@ -493,7 +768,10 @@ fn classify_runs(root: &Path, all: &[Value], older_than_days: u64) -> (Vec<Plan>
         let base = r["base"].as_str().unwrap_or("");
         let delete_branch =
             branch_delete_reason(repo, base, branch).map(|why| (branch.to_string(), why));
-        if remove_worktree.is_some() || delete_branch.is_some() {
+        if remove_worktree.is_some()
+            || delete_branch.is_some()
+            || !spent_excludes(repo, all, r, &[]).is_empty()
+        {
             out.push(Plan {
                 id: id.to_string(),
                 remove_worktree,
@@ -505,7 +783,7 @@ fn classify_runs(root: &Path, all: &[Value], older_than_days: u64) -> (Vec<Plan>
 }
 
 pub fn plan(root: &Path, older_than_days: u64) -> Vec<Plan> {
-    classify_runs(root, &runs(root), older_than_days).0
+    classify_runs(root, &runs(root), None, older_than_days).0
 }
 
 /// Checked again here: the tree can change after [`plan`].
@@ -625,6 +903,28 @@ fn shell_word(path: &Path) -> String {
     }
 }
 
+/// How to remove `o`, by hand.
+fn write_orphan_advice<W: Write>(w: &mut W, o: &Orphan) {
+    // Asked first: without its `.git`, git may answer for a repository further up.
+    if git_is_gone(&o.path) && only_directories(&o.path) == Some(true) {
+        let _ = writeln!(
+            w,
+            "    (emptied by the system; delete it: rm -r {})",
+            shell_word(&o.path)
+        );
+        return;
+    }
+    let _ = match &o.repo {
+        Some(repo) => writeln!(
+            w,
+            "    git -C {} worktree remove {}",
+            shell_word(repo),
+            shell_word(&o.path)
+        ),
+        None => writeln!(w, "    (its repository was not found)"),
+    };
+}
+
 /// Print the plan; with `yes` also carry it out. Returns the exit code.
 pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) -> i32 {
     // Unit tests share the temp directory: what others leave there is not theirs to see.
@@ -635,6 +935,45 @@ pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) ->
         vec![worktree_place(), std::env::temp_dir()]
     };
     run_in(w, root, &places, older_than_days, yes)
+}
+
+/// `pipishrimp relay-clean <run>`: that run alone, looked up as `relay-log` does.
+pub fn run_one<W: Write>(w: &mut W, root: &Path, which: &str, yes: bool) -> i32 {
+    let all = match try_runs(root) {
+        Ok(all) => all,
+        Err(e) => {
+            eprintln!("relay-clean: cannot read {}: {e}", root.display());
+            return 2;
+        }
+    };
+    let r = match pick_run(&all, which) {
+        RunPick::One(r) => r,
+        RunPick::None => {
+            let _ = writeln!(w, "relay-clean: no run matches `{which}`");
+            return 1;
+        }
+        RunPick::Many => {
+            let _ = writeln!(w, "relay-clean: `{which}` matches more than one run");
+            return 1;
+        }
+    };
+    let id = r["id"].as_str().unwrap_or("?");
+    let going =
+        r["finished"].as_bool() != Some(true) && !is_interrupted(r) && alive(r) != Some(false);
+    let refused = if left_running(root, r) {
+        Some(STILL_RUNNING)
+    } else if !going {
+        None
+    } else if alive(r) == Some(true) {
+        Some("it is still running; see `pipishrimp relay-status`")
+    } else {
+        Some("it cannot be shown to have stopped (no process info)")
+    };
+    if let Some(why) = refused {
+        let _ = writeln!(w, "relay-clean: {id}: {why}");
+        return 1;
+    }
+    report(w, root, &all, Some(id), &[], DEFAULT_DAYS, yes)
 }
 
 fn run_in<W: Write>(
@@ -651,20 +990,38 @@ fn run_in<W: Write>(
             return 2;
         }
     };
-    let (plans, holds) = classify_runs(root, &all, older_than_days);
-    let unrecorded: Vec<Orphan> = places
+    report(w, root, &all, None, places, older_than_days, yes)
+}
+
+fn report<W: Write>(
+    w: &mut W,
+    root: &Path,
+    all: &[Value],
+    only: Option<&str>,
+    places: &[PathBuf],
+    older_than_days: u64,
+    yes: bool,
+) -> i32 {
+    let (plans, holds) = classify_runs(root, all, only, older_than_days);
+    let unrecorded: Vec<Vec<Orphan>> = places
         .iter()
         .enumerate()
         .filter(|(at, place)| !places[..*at].iter().any(|p| same_path(p, place)))
-        .flat_map(|(_, place)| orphans(place, &all))
+        .map(|(_, place)| orphans(place, all))
+        .filter(|found| !found.is_empty())
         .collect();
     if plans.is_empty() && holds.is_empty() && unrecorded.is_empty() {
-        let _ = writeln!(w, "nothing to clean (runs older than {older_than_days} day(s) with a worktree or a branch that holds nothing new)");
+        let _ = match only {
+            Some(id) => writeln!(w, "nothing to clean for {id} (no worktree, and no branch that holds nothing new)"),
+            None => writeln!(w, "nothing to clean (runs older than {older_than_days} day(s) with a worktree or a branch that holds nothing new)"),
+        };
         return 0;
     }
     for h in &holds {
         let _ = writeln!(w, "{}  kept {} ({})", h.id, h.path, h.reason);
     }
+    // Without `yes` nothing is removed, but the plans before this one would have been.
+    let mut gone: Vec<&str> = Vec::new();
     for p in &plans {
         let r: &Value = all
             .iter()
@@ -681,43 +1038,41 @@ fn run_in<W: Write>(
             continue;
         }
         carry_out(w, &repo.to_string_lossy(), base, p, yes);
+        drop_excluded(w, root, &repo, all, r, &gone, yes);
+        if !yes && p.remove_worktree.is_some() {
+            gone.push(&p.id);
+        }
     }
     if !unrecorded.is_empty() {
         let _ = writeln!(
             w,
             "Worktrees no run record names (relay-clean does not remove them):"
         );
-        for o in &unrecorded {
+        for (o, more) in unrecorded.iter().flat_map(|found| {
+            let more = found.len().saturating_sub(MAX_ORPHANS);
+            let shown = found.len() - more;
+            found
+                .iter()
+                .take(shown)
+                .enumerate()
+                .map(move |(at, o)| (o, if at + 1 == shown { more } else { 0 }))
+        }) {
             let _ = writeln!(w, "  {}  ({})", o.path.display(), ago(o.made));
-            // Asked first: without its `.git`, git may answer for a repository further up.
-            if git_is_gone(&o.path) && only_directories(&o.path) == Some(true) {
-                let _ = writeln!(
-                    w,
-                    "    (emptied by the system; delete it: rm -r {})",
-                    shell_word(&o.path)
-                );
-                continue;
+            write_orphan_advice(w, o);
+            if more > 0 {
+                let _ = writeln!(w, "  ... and {more} more");
             }
-            let _ = match &o.repo {
-                Some(repo) => writeln!(
-                    w,
-                    "    git -C {} worktree remove {}",
-                    shell_word(repo),
-                    shell_word(&o.path)
-                ),
-                None => writeln!(w, "    (its repository was not found)"),
-            };
         }
     }
     if !yes && !plans.is_empty() {
-        let days = if older_than_days == DEFAULT_DAYS {
-            String::new()
-        } else {
-            format!(" --days {older_than_days}")
+        let args = match only {
+            Some(id) => format!(" {id}"),
+            None if older_than_days == DEFAULT_DAYS => String::new(),
+            None => format!(" --days {older_than_days}"),
         };
         let _ = writeln!(
             w,
-            "\nThis was a preview. Run `pipishrimp relay-clean{days} --yes` to do it. Branches that hold work you have not merged are never deleted. Worktrees with uncommitted changes are kept, and so are their branches."
+            "\nThis was a preview. Run `pipishrimp relay-clean{args} --yes` to do it. Branches that hold work you have not merged are never deleted. Worktrees with uncommitted changes are kept, and so are their branches."
         );
     }
     0
@@ -1567,14 +1922,11 @@ mod tests {
 
     #[test]
     fn branch_checks_do_not_walk_up_or_match_substrings() {
-        assert!(!merged_lists_branch(
-            "warning: refname 'relay/1-1-0' is ambiguous\n",
-            "relay/1-1-0"
-        ));
-        assert!(!merged_lists_branch("  relay/1-1-0-extra\n", "relay/1-1-0"));
-        assert!(merged_lists_branch("* relay/1-1-0\n", "relay/1-1-0"));
-        assert!(merged_lists_branch("+ relay/1-1-0\n", "relay/1-1-0"));
-        assert!(merged_lists_branch("  relay/1-1-0\n", "relay/1-1-0"));
+        assert!(is_other_branch("refs/heads/main"));
+        assert!(is_other_branch("refs/remotes/origin/fix/relay/x"));
+        assert!(!is_other_branch("refs/heads/relay/1-1-0"));
+        assert!(!is_other_branch("refs/remotes/origin/relay/1-1-0"));
+        assert!(!is_other_branch("refs/tags/v1"));
 
         // A recorded subdirectory is resolved by `run_repo`; the checks themselves never climb.
         let parent = repo();
@@ -1944,5 +2296,163 @@ mod tests {
         run(&mut out, root.path(), 0, false);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("relay-clean --days 0 --yes"), "{text}");
+    }
+
+    fn patch(root: &Path, id: &str, key: &str, value: Value) {
+        let p = root.join(id).join("run.json");
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        v[key] = value;
+        std::fs::write(p, v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_named_run_is_taken_whatever_its_age_and_a_running_one_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let (wa, wb) = (tmp.path().join("wa"), tmp.path().join("wb"));
+        for (wt, branch) in [(&wa, "relay/1-1-0"), (&wb, "relay/2-2-0")] {
+            worktree_at(r.path(), wt, branch);
+            record(root.path(), r.path(), branch, wt.to_str().unwrap(), 0);
+        }
+        let mut out = Vec::new();
+        assert_eq!(run_one(&mut out, root.path(), "relay/1-1-0", false), 0);
+        let text = String::from_utf8(out).unwrap();
+        let last = text.trim_end().lines().last().unwrap();
+        assert!(
+            last.contains("`pipishrimp relay-clean relay-1-1-0 --yes`"),
+            "{text}"
+        );
+        assert!(wa.exists() && !text.contains("relay-2-2-0"), "{text}");
+        assert_eq!(
+            run_one(&mut Vec::new(), root.path(), "relay-1-1-0", true),
+            0
+        );
+        assert!(!wa.exists() && wb.exists());
+
+        patch(root.path(), "relay-2-2-0", "finished", json!(false));
+        let mut out = Vec::new();
+        assert_eq!(run_one(&mut out, root.path(), "relay-2-2-0", true), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("still running") && wb.exists(), "{text}");
+    }
+
+    #[test]
+    fn a_detached_head_on_the_branch_tip_does_not_make_it_merged() {
+        let r = repo();
+        let base = g(r.path(), &["rev-parse", "main"]).trim().to_string();
+        g(r.path(), &["checkout", "-q", "-b", "relay/1-1-0"]);
+        std::fs::write(r.path().join("b"), "work").unwrap();
+        g(r.path(), &["add", "-A"]);
+        g(r.path(), &["commit", "-q", "-m", "agent work"]);
+        g(r.path(), &["checkout", "-q", "--detach"]);
+        assert_eq!(branch_delete_reason(r.path(), &base, "relay/1-1-0"), None);
+        g(r.path(), &["branch", "mine"]);
+        assert_eq!(
+            branch_delete_reason(r.path(), &base, "relay/1-1-0"),
+            Some("already merged")
+        );
+    }
+
+    #[test]
+    fn an_excluded_line_goes_with_the_last_worktree_that_needs_it() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let (wa, wb) = (tmp.path().join("wa"), tmp.path().join("wb"));
+        for (wt, branch) in [(&wa, "relay/1-1-0"), (&wb, "relay/2-2-0")] {
+            worktree_at(r.path(), wt, branch);
+            record(root.path(), r.path(), branch, wt.to_str().unwrap(), 10);
+            let id = branch.replace('/', "-");
+            patch(root.path(), &id, "link", json!(["deps"]));
+        }
+        patch(root.path(), "relay-1-1-0", "excluded", json!(["/deps"]));
+        let exclude = r.path().join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "# mine\r\n/deps\nlast").unwrap();
+
+        assert_eq!(
+            run_one(&mut Vec::new(), root.path(), "relay-1-1-0", true),
+            0
+        );
+        assert_eq!(std::fs::read(&exclude).unwrap(), b"# mine\r\n/deps\nlast");
+        let mut out = Vec::new();
+        assert_eq!(run_one(&mut out, root.path(), "relay-2-2-0", true), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("/deps removed from"), "{text}");
+        assert_eq!(std::fs::read(&exclude).unwrap(), b"# mine\r\nlast");
+    }
+
+    #[test]
+    fn the_preview_names_an_excluded_line_that_two_removed_worktrees_shared() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        for (wt, branch) in [("wa", "relay/1-1-0"), ("wb", "relay/2-2-0")] {
+            let wt = tmp.path().join(wt);
+            worktree_at(r.path(), &wt, branch);
+            record(root.path(), r.path(), branch, wt.to_str().unwrap(), 10);
+            patch(
+                root.path(),
+                &branch.replace('/', "-"),
+                "link",
+                json!(["deps"]),
+            );
+        }
+        patch(root.path(), "relay-1-1-0", "excluded", json!(["/deps"]));
+        let exclude = r.path().join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "/deps\n").unwrap();
+
+        for (yes, line) in [
+            (false, "exclude   /deps in .git/info/exclude"),
+            (true, "exclude   /deps removed from .git/info/exclude"),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(run_in(&mut out, root.path(), &[], 1, yes), 0);
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(text.matches(line).count(), 1, "{text}");
+        }
+        assert_eq!(std::fs::read(&exclude).unwrap(), b"");
+    }
+
+    #[test]
+    fn changes_a_continuation_committed_do_not_keep_the_old_worktree() {
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+        worktree_at(r.path(), &old, "relay/1-1-0");
+        worktree_at(r.path(), &new, "relay/2-2-0");
+        for wt in [&old, &new] {
+            std::fs::remove_file(wt.join("a")).unwrap();
+            std::fs::write(wt.join("half.rs"), "fn half() {}\n").unwrap();
+        }
+        g(&new, &["add", "-A"]);
+        let subject = "relay resume: uncommitted changes from relay-1-1-0";
+        g(&new, &["commit", "-q", "-m", subject]);
+        assert_eq!(hold_reason(r.path(), &old), None);
+        std::fs::write(old.join("half.rs"), "fn more() {}\n").unwrap();
+        assert_eq!(hold_reason(r.path(), &old), Some("uncommitted changes"));
+    }
+
+    #[test]
+    fn a_long_list_of_worktrees_without_a_record_is_cut_short() {
+        let (root, place) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for n in 0..MAX_ORPHANS + 3 {
+            // No process has this id.
+            let name = format!("pipishrimp-relay-100-2147483632-{n}");
+            std::fs::create_dir(place.path().join(name)).unwrap();
+        }
+        let mut out = Vec::new();
+        run_in(
+            &mut out,
+            root.path(),
+            &[place.path().to_path_buf()],
+            3,
+            false,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("emptied by the system").count(), MAX_ORPHANS);
+        assert!(text.contains("... and 3 more"), "{text}");
     }
 }

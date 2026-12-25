@@ -8,7 +8,6 @@ use super::{
     CLOSING_FAILING, CLOSING_PASSED, STASH_NOTE,
 };
 use crate::relay_log::{self, RunLog};
-use pipishrimp_core::agent_stream::StreamState;
 use pipishrimp_core::external::{
     clean_command, git, git_checked, run_watched_until_result, unattended_argv_with_model, Found,
     Outcome, Worktree,
@@ -17,7 +16,7 @@ use serde_json::{json, Value};
 use std::cell::Cell;
 use std::io::Write;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Of the findings passed on, and of the author's answer, at most this many characters.
 const FINDINGS_CHARS: usize = 8000;
@@ -547,10 +546,11 @@ impl<'a> Reviews<'a> {
         let idle = agent.stream_args.and(opts.idle_timeout);
         let streams = agent.stream_args.is_some();
         let started = Instant::now();
-        let mut state = StreamState::default();
+        let mut state = super::state_in(&wt.path);
         let mut spoken = TailText::default();
         let mut plain_lines = TailText::default();
         let result_seen = Cell::new(false);
+        let idle_held = Cell::new(Duration::ZERO);
         let watched = {
             let mut live = log
                 .as_mut()
@@ -563,18 +563,19 @@ impl<'a> Reviews<'a> {
                 opts.stage_timeout,
                 idle,
                 Some(stop.as_cancel()),
-                (&result_seen, opts.result_grace),
+                (&result_seen, opts.result_grace, &idle_held),
                 &mut |line| {
                     state.push_line(line);
                     let waiting = state.background_running();
                     result_seen.set(streams && state.finished().is_some() && !waiting);
                     if let Some(live) = live.as_mut() {
+                        live.doing(state.doing());
                         live.line(line, state.last_action(), state.tool_calls());
                     }
                     if !state.raw_piece() {
                         note_stdout_line(&mut spoken, &mut plain_lines, line);
                     }
-                    state.tool_running() || waiting
+                    super::busy(&state, &idle_held) || waiting
                 },
             )
         };
@@ -602,13 +603,14 @@ impl<'a> Reviews<'a> {
             outcome.exit = Some(0);
             outcome.timed_out = false;
         }
+        let left = super::left_a_command(agent.binary, streams, &state, &mut outcome);
         let plain = plain_lines.into_string();
         let text = if state.saw_events() {
             stage_text(&state.final_text(), &plain)
         } else {
             outcome.stdout
         };
-        let unfinished = state.saw_events() && state.finished().is_none();
+        let unfinished = state.saw_events() && state.finished().is_none() && left.is_none();
         let clean = outcome.exit == Some(0)
             && !outcome.stalled
             && !outcome.timed_out

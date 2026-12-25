@@ -76,6 +76,9 @@ pub const KNOWN: &[KnownAgent] = &[
             "auto",
             "--sandbox",
             "workspace",
+            // By default it waits 600 s for commands it left running, then exits 1.
+            "--background-wait-timeout",
+            "120",
         ]),
         stream_args: Some(&["--output-format", "stream-json"]),
         model_flag: Some("--model"),
@@ -302,8 +305,16 @@ fn process_table() -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Process groups of all descendants of `root` in `ps -A -o pid=,ppid=,pgid=` output,
-/// never including 0, 1, `root`, or relay's own group `own`.
+/// Whether the process group still has a member.
+#[cfg(unix)]
+fn group_exists(pgid: u32) -> bool {
+    // SAFETY: plain syscall; signal 0 only asks.
+    pgid > 1 && pgid <= i32::MAX as u32 && unsafe { libc::kill(-(pgid as i32), 0) == 0 }
+}
+
+/// Process groups of all descendants of the members of group `root` in
+/// `ps -A -o pid=,ppid=,pgid=` output, never including 0, 1, `root`, or relay's own group `own`.
+/// The member that `root` is named after can be gone.
 #[cfg(unix)]
 fn descendant_groups(root: u32, ps_output: &str, own: u32) -> Vec<u32> {
     if root <= 1 {
@@ -311,6 +322,7 @@ fn descendant_groups(root: u32, ps_output: &str, own: u32) -> Vec<u32> {
     }
     let mut children: std::collections::HashMap<u32, Vec<(u32, u32)>> =
         std::collections::HashMap::new();
+    let mut stack = Vec::new();
     for line in ps_output.lines() {
         let mut parts = line.split_whitespace();
         let (Some(pid), Some(ppid), Some(pgid)) = (parts.next(), parts.next(), parts.next()) else {
@@ -325,10 +337,11 @@ fn descendant_groups(root: u32, ps_output: &str, own: u32) -> Vec<u32> {
             continue;
         }
         children.entry(ppid).or_default().push((pid, pgid));
+        if pgid == root {
+            stack.push(pid);
+        }
     }
-    let mut seen = std::collections::HashSet::new();
-    seen.insert(root);
-    let mut stack = vec![root];
+    let mut seen: std::collections::HashSet<u32> = stack.iter().copied().collect();
     let mut groups = Vec::new();
     while let Some(parent) = stack.pop() {
         let Some(kids) = children.get(&parent) else {
@@ -587,12 +600,15 @@ pub fn run_watched(
 /// `result` is set, silence is no longer a stall. A child still alive after the grace that goes with
 /// the flag (restarted by every further line) is stopped with its group, and the second value
 /// returned is true. Its outcome has no exit code and neither `stalled` nor `timed_out`.
+///
+/// The second cell `on_line` keeps is how long the idle limit is still held off after a line it
+/// returned false for: zero, unless something nobody waits for is running.
 pub fn run_watched_until_result(
     command: Command,
     limit: Duration,
     idle: Option<Duration>,
     cancel: Option<&AtomicBool>,
-    result: (&Cell<bool>, Duration),
+    result: (&Cell<bool>, Duration, &Cell<Duration>),
     on_line: &mut dyn FnMut(&str) -> bool,
 ) -> std::io::Result<(Outcome, bool)> {
     watch_child(command, limit, idle, cancel, Some(result), on_line)
@@ -603,7 +619,7 @@ fn watch_child(
     limit: Duration,
     idle: Option<Duration>,
     cancel: Option<&AtomicBool>,
-    result: Option<(&Cell<bool>, Duration)>,
+    result: Option<(&Cell<bool>, Duration, &Cell<Duration>)>,
     on_line: &mut dyn FnMut(&str) -> bool,
 ) -> std::io::Result<(Outcome, bool)> {
     let mut child = spawn_grouped(command)?;
@@ -837,10 +853,13 @@ fn reap_or_stop(
 ) -> std::io::Result<Option<StopFlags>> {
     if let Some(status) = child.try_wait()? {
         // a background process it started (a dev server, a watcher) would otherwise hold the
-        // output pipe open and keep us waiting for ever. The child is already reaped, so any
-        // descendant in another session has already been reparented to init; signal only its
-        // own group here instead of scanning `ps` for a dead (and possibly reused) pid.
-        signal_group(child.id());
+        // output pipe open and keep us waiting for ever. The child is already reaped: what it
+        // started itself in another session belongs to init now and is not found, but its group
+        // keeps the number, so what a member that is left started there is.
+        #[cfg(unix)]
+        if group_exists(child.id()) {
+            kill_group(child.id());
+        }
         return Ok(Some(StopFlags::exited(status.code())));
     }
     let cancelled = cancel.is_some_and(|c| c.load(Ordering::Relaxed));
@@ -874,7 +893,7 @@ struct Watch<'a> {
     stdout: &'a mut String,
     on_line: &'a mut dyn FnMut(&str) -> bool,
     idle_since: &'a mut Option<Instant>,
-    result: Option<(&'a Cell<bool>, Duration)>,
+    result: Option<(&'a Cell<bool>, Duration, &'a Cell<Duration>)>,
     /// The last line seen while the final result stands.
     finished_at: Option<Instant>,
 }
@@ -887,7 +906,9 @@ impl Watch<'_> {
             hand_over(stdout, &raw, on_line)
         };
         *self.idle_since = since;
-        if let Some((seen, _)) = self.result {
+        if let Some((seen, _, held)) = self.result {
+            // An instant still to come has no elapsed time.
+            *self.idle_since = since.map(|at| at + held.get());
             self.finished_at = seen.get().then(Instant::now);
         }
     }
@@ -933,7 +954,7 @@ fn watch_loop(watch: &mut Watch<'_>) -> std::io::Result<StopFlags> {
         if watch.claim_queued() {
             continue;
         }
-        if let (Some(at), Some((_, grace))) = (watch.finished_at, watch.result) {
+        if let (Some(at), Some((_, grace, _))) = (watch.finished_at, watch.result) {
             if at.elapsed() >= grace {
                 kill_like_limit(watch.child);
                 return Ok(StopFlags::lingered());
@@ -3966,6 +3987,8 @@ mod tests {
                 "auto",
                 "--sandbox",
                 "workspace",
+                "--background-wait-timeout",
+                "120",
                 "--model",
                 "grok-4.7",
             ]
@@ -3981,6 +4004,8 @@ mod tests {
                 "auto",
                 "--sandbox",
                 "workspace",
+                "--background-wait-timeout",
+                "120",
             ]
         );
     }
@@ -5060,7 +5085,7 @@ mod tests {
             Duration::from_secs(20),
             Some(Duration::from_millis(100)),
             None,
-            (&seen, Duration::from_millis(500)),
+            (&seen, Duration::from_millis(500), &Cell::default()),
             &mut |line| {
                 seen.set(seen.get() || line == "done");
                 false
@@ -5503,6 +5528,42 @@ mod tests {
         assert_eq!(descendant_groups(100, ps, 999), vec![200, 201]);
         assert!(descendant_groups(1, ps, 999).is_empty());
         assert!(descendant_groups(0, ps, 999).is_empty());
+        // The leader has ended; a wrapper in its group is left.
+        let ps = "101 1 100\n102 101 200\n103 1 300\n";
+        assert_eq!(descendant_groups(100, ps, 999), vec![200]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_in_a_group_of_its_own_ends_with_the_child() {
+        // `set -m` gives a background command its own process group.
+        for (script, limit) in [
+            ("set -m; sleep 300 & echo $! >pid; wait", 2),
+            (
+                "bash -c 'set -m; sleep 300 & echo $! >pid; wait' & until [ -s pid ]; do sleep 0.1; done",
+                20,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut command = Command::new("bash");
+            command.args(["-c", script]).current_dir(dir.path());
+            let outcome = run_limited(command, Duration::from_secs(limit), None).unwrap();
+            assert_eq!(outcome.timed_out, limit == 2, "{script}");
+            let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+            let left = || {
+                let out = Command::new("ps")
+                    .args(["-o", "stat=", "-p", pid.trim()])
+                    .output()
+                    .unwrap();
+                let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                !stat.is_empty() && !stat.starts_with('Z')
+            };
+            let since = Instant::now();
+            while left() && since.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!left(), "{script}: sleep {pid} still runs");
+        }
     }
 
     #[test]

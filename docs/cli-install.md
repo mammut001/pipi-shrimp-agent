@@ -409,8 +409,9 @@ ends. If not, the next agent in the chain gets the task plus a handoff made of f
 changed (from git; a long list is cut short), the real acceptance output, and the previous agent's last words labelled as an unverified claim
 (left out when it crashed or hit `--stage-timeout`). At the end you get the branch to review (`git diff`) and keep
 (`git merge`). Relay's commits are unsigned. If you sign your commits (`commit.gpgsign`), make one commit of your own
-with `git diff --cached --quiet && git merge --squash <branch> && git commit` (it stops when something is staged), then delete the branch with `git branch -D` (after removing its
-worktree). A doubtful pass is printed as `Accepted, but check these first:` (the check already passed before any
+with `git diff --cached --quiet && git merge --squash <branch> && git commit` (it stops when something is staged). After
+merging, `pipishrimp relay-clean <id> --yes` (relay prints it) removes that run's worktree; after a squash merge,
+delete the branch with `git branch -D` then. A doubtful pass is printed as `Accepted, but check these first:` (the check already passed before any
 agent, the agent was cut off while still working, or no file changed).
 The worktrees are in `$PIPI_SHRIMP_DATA_DIR/relay-worktrees/` when that is set, else
 `~/pipishrimp-relay-worktrees/` (the temp directory only when neither can be used or it would lie inside your
@@ -426,7 +427,10 @@ fails, goes quiet, runs out of time or hits a limit and another should pick up w
 
 **Silence and status.** `--idle-timeout <seconds>` defaults to 600; `0` turns it off. If no event arrives for that
 long while no command of the agent is running, that agent is stopped. A long build it started pauses the clock.
-cursor-agent waits at most 120 s for commands it left running in the background, then they are stopped.
+cursor-agent and grok wait at most 120 s for commands they left running in the background, then they are stopped.
+A command cursor-agent moved to the background and is not waiting for holds the idle limit off for 120 s at most.
+When claude or grok had already answered and only such commands were left, the stage counts as finished, and an
+accepted run says which command was stopped.
 Stderr does not count as activity. An agent that ends without a final answer (for example it asked for a command
 nobody can approve) is treated like a silent one. On that stop, the next agent takes over, and the last agent in
 the chain is tried once more, only when the acceptance check does not already pass. A stage marked as a usage
@@ -437,7 +441,8 @@ hooks and is not signed; `git add` and `git commit` get 300 s each, and an `inde
 the relay worktree is removed first. A check that passes on work that was not taken is shown as
 `PASSED, but the work is not on the relay branch`, with the reason. `--stage-timeout` (default
 900 s) is still the hard limit. `pipishrimp relay-status` (optional id; `--json`) shows which relays are running,
-what each agent is doing, how long it has been quiet, and files changed so far. Runs of the current repository
+what each agent is doing (`thinking, last: …` between tool calls, `waiting for the provider (retry 3/10)` while
+claude repeats a failed request), how long it has been quiet, and files changed so far. Runs of the current repository
 come first (`--here`, also on `relay-log`, shows only those), and with more than 4 the others get one line each. While relay commits and runs the
 acceptance command it says "checking the result". On 30 real runs, 29 chains named one agent and 8 acceptance
 commands already passed before any work: put a second agent in `--chain` when one is installed, and make
@@ -471,7 +476,7 @@ events). `stageN.accept.log` holds what the acceptance command printed. A stage 
 (the stream's own limit event, an error result's error field, a retry/error event, or stderr / plain non-event output of an agent that did not finish cleanly — never ordinary assistant text) is marked `(out of usage: "...")`, is not accepted even when `--accept`
 passes, and hands off truthfully to the next agent in `--chain` (skipping later entries with the same agent binary
 until the limit resets; Claude's per-model weekly limits, `seven_day_opus` and `seven_day_sonnet`, skip only entries
-that name that model; cursor-agent's limit that says to `switch to a different model` skips only cursor-agent entries
+that name that model; any other `seven_day_*` limit of Claude skips entries with exactly the same model; cursor-agent's limit that says to `switch to a different model` skips only cursor-agent entries
 with exactly the same model; agy's `third-party usage limit` (or
 `third-party quota reached`) skips only agy entries that do not name a `gemini` model,
 including entries with no model). If nobody is left and `--accept` passes, relay prints
@@ -562,15 +567,20 @@ be written (a full disk), relay says so.
   own branch has its commits moved onto the relay branch (in a later stage, a branch that does not build on the
   earlier stages' work is named and not taken, and the relay branch stays as it was); a pass with no file changed is one of the cautions above.
 - When no stage passes, the end of the acceptance output is printed.
-- `pipishrimp relay-clean [--days 3] [--yes]` previews (or with `--yes` does) removing worktrees of runs older
-  than that many days (finished, or interrupted and the process is dead) and the branches that hold nothing the
-  user lacks (no commit of their own, only commits with the same files as the base, or already merged). It never runs
+- `pipishrimp relay-clean [<run>] [--days 3] [--yes]` previews (or with `--yes` does) removing what runs left.
+  `<run>` (id, branch name or `last`, as for `relay-log`) takes exactly that run whatever its age, for the run you
+  just merged; a run that is still going is refused (exit 1), and `--days` cannot be combined with it. What
+  relay-clean keeps would be lost with `git worktree remove --force`. Without `<run>` it takes worktrees of runs
+  older than that many days (finished, or interrupted and the process is dead) and the branches that hold nothing the
+  user lacks (no commit of their own, only commits with the same files as the base, or contained in another local or
+  remote branch that is not `relay/*`; HEAD itself does not count). A line `--link` added to `.git/info/exclude` goes
+  with the last worktree that needs it. It never runs
   `git worktree prune`, so your own worktrees stay registered. A branch with unmerged work is never deleted. A
   worktree with uncommitted changes, or whose state cannot be read, or a detached HEAD with commits that are
   not on any branch, is kept together with its branch, and relay-clean prints the path and the reason. So is one
   with a repository made inside it, or a submodule with commits on no remote, and the run of a killed relay whose
   agent or check is still running (`relay-status`). Ignored
-  files do not count as changes. It also lists, without removing them, worktree directories that no run record names
+  files do not count as changes, nor do uncommitted changes that a `--resume` of that run committed unchanged. It also lists, without removing them (at most 20 for each place), worktree directories that no run record names
   (path, age, and the `git worktree remove` command), also in the temp directory, where versions before 0.1.15
   made them. A run whose process cannot be checked is left alone. After `--yes` removes a
   worktree, a stripped record goes the next time a relay starts.
@@ -593,7 +603,9 @@ under two minutes each; agy in six, in ten minutes; Claude Haiku 5.5 in five, in
 this repository).
 
 - A resume is a new run: new id, branch, worktree and record (`resumed_from`). The old branch, worktree, index
-  and record are only read.
+  and record are only read. `relay-log` and `relay-status` show an older run that did not get there as
+  `continued as <id>` (`continued_as` in `--json`). Resuming it again is refused (exit 2) when the continuation is
+  running or was accepted, and noted when it was not.
 - The task comes from the old record; giving a `PROMPT` is an error. Every other option keeps the old run's
   value unless you give it again. The run works in the same repository and subdirectory, wherever you start it.
 - It refuses (exit 2) a run that is unknown, ambiguous, still running, already accepted (it prints the

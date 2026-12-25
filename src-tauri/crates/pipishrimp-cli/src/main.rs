@@ -482,8 +482,10 @@ enum Command {
     /// Remove the worktrees and empty branches that old `relay` runs left (a preview unless `--yes`)
     #[command(name = "relay-clean")]
     RelayClean {
+        /// One run (id, branch name or `last`), whatever its age
+        run: Option<String>,
         /// Only runs older than this many days
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 3, conflicts_with = "run")]
         days: u64,
         /// Do it (without this it only prints what it would do)
         #[arg(long)]
@@ -1006,17 +1008,16 @@ async fn real_main(cli: Cli) -> i32 {
             };
             std::process::exit(code);
         }
-        Some(Command::RelayClean { days, yes }) => {
+        Some(Command::RelayClean { run, days, yes }) => {
             let Some(root) = pipishrimp_cli::relay_log::default_root() else {
                 eprintln!("relay-clean: no data directory available (set PIPI_SHRIMP_DATA_DIR)");
                 std::process::exit(2);
             };
-            std::process::exit(pipishrimp_cli::relay_clean::run(
-                &mut std::io::stdout(),
-                &root,
-                days,
-                yes,
-            ));
+            let out = &mut std::io::stdout();
+            std::process::exit(match run {
+                Some(run) => pipishrimp_cli::relay_clean::run_one(out, &root, &run, yes),
+                None => pipishrimp_cli::relay_clean::run(out, &root, days, yes),
+            });
         }
         Some(Command::Skill { action }) => match action {
             SkillAction::Install { dir, force } => {

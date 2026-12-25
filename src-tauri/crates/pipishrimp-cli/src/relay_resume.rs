@@ -48,6 +48,8 @@ pub(crate) struct ResumePlan {
     pub report_gone: bool,
     /// A review's findings the old run had not seen accepted: the reviewer and the text.
     pub from_review: Option<(String, String)>,
+    /// A run that already went on from this one and did not get there.
+    pub continued_as: Option<String>,
 }
 
 impl ResumePlan {
@@ -671,6 +673,25 @@ pub(crate) fn prepare(
     };
     let old = select_run(root, &req.cwd, &req.run)?;
     let old_id = check_resumable(&old)?;
+    let all = relay_log::runs(root);
+    let mut continued_as = None;
+    if let Some(next) = relay_log::continuation(&all, &old_id) {
+        let id = next["id"].as_str().unwrap_or("?");
+        match relay_log::result_word(next) {
+            "accepted" | "accepted (!)" => {
+                let branch = next["branch"].as_str().unwrap_or("?");
+                return Err(format!(
+                    "{old_id} was already continued as {id} (accepted); merge it with: git merge {branch}"
+                ));
+            }
+            "running" => {
+                return Err(format!(
+                    "{old_id} was already continued as {id} (running); follow it with: pipishrimp relay-status {id}"
+                ));
+            }
+            _ => continued_as = Some(id.to_string()),
+        }
+    }
     if old["finished"].as_bool() != Some(true) {
         if let Some((pgid, what)) = relay_log::still_running(&root.join(&old_id)) {
             return Err(format!(
@@ -775,6 +796,7 @@ pub(crate) fn prepare(
         adopted_candidates: adopted,
         report_gone: has_stage && effective_old["logs_pruned"].as_bool() == Some(true),
         from_review: super::relay_review::pending_findings(root, [&old, &effective_old]),
+        continued_as,
     };
     Ok((opts, plan))
 }

@@ -64,6 +64,10 @@ pub enum AgentEvent {
     Other,
 }
 
+/// [`StreamState::usage_limit_model`] for a model's own limit that names no family: it covers
+/// the exact model that was running.
+pub const ITS_OWN_MODEL: &str = "its-own";
+
 /// The events in one output line; empty when the line is not a JSON object.
 ///
 /// A recognised line that carries nothing to report (the user prompt, thinking) is also empty.
@@ -85,7 +89,8 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
                 }
                 StreamEvent::Finished { ok, text, .. } => Some(AgentEvent::Finished { ok, text }),
                 StreamEvent::AgySilentError => None,
-                StreamEvent::Background(_)
+                StreamEvent::Background { .. }
+                | StreamEvent::ApiRetry(_)
                 | StreamEvent::ShellEnded { .. }
                 | StreamEvent::ShellsAborted => Some(AgentEvent::Other),
                 StreamEvent::ShellBackgrounded { .. } | StreamEvent::NewRound => None,
@@ -124,6 +129,18 @@ pub struct StreamState {
     usage_limit_resets_at: Option<i64>,
     /// The model family the rejected limit covers, when it is not the whole plan.
     usage_limit_model: Option<&'static str>,
+    /// The result texts of the rounds before the current one, oldest first.
+    earlier: String,
+    /// The model the agent last said it runs.
+    model: Option<String>,
+    /// The main agent's last step was text, not a tool call or its end.
+    text_last: bool,
+    /// The descriptions of the background tasks, when every one is a command.
+    background_commands: Option<String>,
+    /// `3/10` after an `api_retry` event with nothing newer.
+    api_retry: Option<String>,
+    /// The worktree's own paths, longest first; taken out of action lines.
+    roots: Vec<String>,
     /// Set by the result event. `ok` is the verdict; the string is the result text.
     result: Option<(bool, String)>,
     /// Explicit error field (or non-agy error result text) for a failed result.
@@ -177,6 +194,7 @@ impl StreamState {
             self.raw_piece = true;
         }
         if let Parsed::Known(events) = parsed {
+            self.api_retry = None;
             // Known, even when this particular line has no event to apply (a user prompt).
             self.saw_events = true;
             for event in events {
@@ -189,12 +207,17 @@ impl StreamState {
                         model,
                     } => {
                         self.push_retry_text(&message);
-                        // A limit on the whole plan is not narrowed by a later one for a model.
-                        if self.usage_limit.is_none() || self.usage_limit_model.is_some() {
+                        // A limit on the whole plan is not replaced by a later one for a model.
+                        // Message, reset time and model belong together; the same limit said again
+                        // without a reset time keeps the one it had.
+                        let known = self.usage_limit.is_some();
+                        if !known || model.is_none() || self.usage_limit_model.is_some() {
+                            let again = known && self.usage_limit_model == model;
+                            let had = self.usage_limit_resets_at.filter(|_| again);
                             self.usage_limit_model = model;
+                            self.usage_limit = Some(message);
+                            self.usage_limit_resets_at = resets_at.or(had);
                         }
-                        self.usage_limit = Some(message);
-                        self.usage_limit_resets_at = resets_at.or(self.usage_limit_resets_at);
                     }
                     StreamEvent::RateLimitAllowed => {
                         if self.result.is_none() {
@@ -213,7 +236,17 @@ impl StreamState {
                         text,
                         error_text,
                     } => self.on_finished(ok, text, error_text),
-                    StreamEvent::Background(waiting) => self.background = waiting,
+                    StreamEvent::Background {
+                        names,
+                        commands_only,
+                    } => {
+                        let names = names.map(|n| self.within(&n));
+                        self.background = names.as_deref().map(|n| action_line("waiting for", n));
+                        self.background_commands = names
+                            .filter(|_| commands_only)
+                            .map(|n| cut_start(&one_line(&n), ACTION_CAP));
+                    }
+                    StreamEvent::ApiRetry(retry) => self.api_retry = Some(retry),
                     StreamEvent::AgySilentError => self.silent_error = self.result.is_none(),
                     StreamEvent::ShellBackgrounded { id, shell } => {
                         self.on_shell_backgrounded(&id, shell)
@@ -224,7 +257,9 @@ impl StreamState {
                     StreamEvent::ShellsAborted => self.on_shells_aborted(),
                     // The agent went on after a result, so that was not its last one.
                     StreamEvent::NewRound => {
-                        self.result = None;
+                        if let Some((_, text)) = self.result.take() {
+                            self.keep_round(&text);
+                        }
                         self.result_error_text = None;
                     }
                 }
@@ -250,6 +285,62 @@ impl StreamState {
     /// Claude Code has background tasks and will start another round when one ends.
     pub fn background_running(&self) -> bool {
         self.background.is_some()
+    }
+
+    /// The background commands a successful answer left running, when nothing else is open.
+    pub fn commands_left_running(&self) -> Option<&str> {
+        self.background_commands
+            .as_deref()
+            .filter(|_| self.finished() == Some(true) && !self.tool_running())
+    }
+
+    /// Only shells moved to the background are open: nobody is waiting for them.
+    pub fn only_background_shells(&self) -> bool {
+        !self.open.is_empty() && self.open.iter().all(|t| t.shell.is_some())
+    }
+
+    /// The main agent's last step was text: it was not in the middle of a tool call.
+    pub fn ended_with_text(&self) -> bool {
+        self.text_last && !self.open.iter().any(|t| t.shell.is_none())
+    }
+
+    /// What `relay-status` says instead of the last action, when that is not what goes on.
+    pub fn doing(&self) -> Option<String> {
+        if let Some(retry) = &self.api_retry {
+            return Some(format!("waiting for the provider (retry {retry})"));
+        }
+        let last = self.last_action()?;
+        let running = self
+            .open
+            .iter()
+            .any(|t| t.shell.is_none() || t.action == last);
+        let done =
+            !running && !self.silent_error && self.result.is_none() && self.background.is_none();
+        done.then(|| format!("thinking, last: {last}"))
+    }
+
+    /// Take `path`, the worktree, out of the action lines from here on.
+    pub fn in_worktree(&mut self, path: &str) {
+        let path = path.trim_end_matches('/');
+        if !path.is_empty() {
+            self.roots.push(path.to_string());
+            // `/private/var/x` before `/var/x`, which it contains.
+            self.roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
+        }
+    }
+
+    fn within(&self, detail: &str) -> String {
+        let mut out = detail.to_string();
+        for root in &self.roots {
+            if out == *root {
+                return ".".to_string();
+            }
+            out = out.replace(&format!("{root}/"), "");
+        }
+        if out.is_empty() && !detail.is_empty() {
+            out.push('.');
+        }
+        out
     }
 
     /// Tool calls started so far.
@@ -297,7 +388,7 @@ impl StreamState {
         self.usage_limit_resets_at
     }
 
-    /// `opus` or `sonnet` when the rejected limit covers that model only.
+    /// `opus`, `sonnet` or [`ITS_OWN_MODEL`] when the rejected limit covers one model only.
     pub fn usage_limit_model(&self) -> Option<&'static str> {
         self.usage_limit_model
     }
@@ -316,12 +407,31 @@ impl StreamState {
         self.result.as_ref().map(|(ok, _)| *ok)
     }
 
-    /// The result event's text when it is non-empty. An empty result is not an answer:
+    /// The model the agent last said it runs.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    fn keep_round(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.earlier.is_empty() {
+            self.earlier.push_str("\n\n");
+        }
+        self.earlier.push_str(text);
+        trim_tail(&mut self.earlier, TEXT_CAP);
+    }
+
+    /// The result event's text when it is non-empty, after those of earlier rounds. An empty result is not an answer:
     /// the assistant text so far, plus retry messages, as when no result has arrived.
     pub fn final_text(&self) -> String {
         if let Some((_, text)) = &self.result {
             if !text.is_empty() {
-                return text.clone();
+                if self.earlier.is_empty() {
+                    return text.clone();
+                }
+                return format!("{}\n\n{text}", self.earlier);
             }
         }
         let assistant = &self.assistant[tail_start(&self.assistant, TEXT_CAP)..];
@@ -340,11 +450,16 @@ impl StreamState {
 
     fn apply(&mut self, event: AgentEvent, subagent: bool) {
         match event {
-            AgentEvent::Started { .. } | AgentEvent::Other => {}
+            AgentEvent::Started { model } => self.model = model.or(self.model.take()),
+            AgentEvent::Other => {}
             AgentEvent::ToolStarted { id, name, detail } => {
+                self.text_last &= subagent;
                 self.on_tool_started(id, name, detail, subagent)
             }
-            AgentEvent::ToolFinished { id } => self.on_tool_finished(&id),
+            AgentEvent::ToolFinished { id } => {
+                self.text_last &= subagent;
+                self.on_tool_finished(&id)
+            }
             AgentEvent::Text(text) => {
                 // Main-agent text after a rejection means the agent went on.
                 if !subagent && self.result.is_none() && !text.is_empty() {
@@ -352,6 +467,7 @@ impl StreamState {
                 }
                 if !text.is_empty() {
                     self.silent_error = false;
+                    self.text_last |= !subagent;
                 }
                 self.add_text(&text)
             }
@@ -409,7 +525,7 @@ impl StreamState {
             }
             return;
         }
-        let action = action_line(&name, &detail);
+        let action = action_line(&name, &self.within(&detail));
         if !idless {
             if let Some(pos) = self.open.iter().position(|t| !t.idless && t.id == id) {
                 self.open[pos].action.clone_from(&action);
@@ -468,7 +584,7 @@ impl StreamState {
         self.tool_calls += 1;
         self.silent_error = false;
         if self.open.is_empty() {
-            self.last_action = Some(action_line(&name, &detail));
+            self.last_action = Some(action_line(&name, &self.within(&detail)));
         }
     }
 
@@ -488,11 +604,18 @@ impl StreamState {
             return;
         };
         let newest = pos + 1 == self.open.len();
-        self.open.remove(pos);
+        let ended = self.open.remove(pos);
+        let shell = ended.shell.is_some();
         // The tool we were showing just finished. Point at one that is still running.
-        // When nothing is left, keep the action of the tool that just ended.
-        if newest {
-            let next = self.open.last().map(|current| current.action.clone());
+        // When nothing is left, keep the action of the tool that just ended. A newer action is
+        // not given up for a command in the background.
+        if newest && (!shell || self.last_action.as_ref() == Some(&ended.action)) {
+            let next = self
+                .open
+                .iter()
+                .rev()
+                .find(|t| shell || t.shell.is_none())
+                .map(|current| current.action.clone());
             if let Some(next) = next {
                 self.last_action = Some(next);
             }
@@ -608,8 +731,14 @@ enum StreamEvent {
         text: String,
         error_text: Option<String>,
     },
-    /// The complete list of background tasks, as a status line.
-    Background(Option<String>),
+    /// The complete list of background tasks: their descriptions, `None` when there are none.
+    Background {
+        names: Option<String>,
+        /// Every one of them is a command, not a sub-agent.
+        commands_only: bool,
+    },
+    /// Claude Code is trying a failed request again: `3/10`.
+    ApiRetry(String),
     /// cursor-agent moved a running shell to the background; the call `id` stays open.
     ShellBackgrounded {
         id: String,
@@ -731,9 +860,18 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
                     model: model_of(value.get("model")),
                 }),
             ]),
-            Some("background_tasks_changed") => {
-                Parsed::Known(vec![StreamEvent::Background(waiting_line(value))])
-            }
+            Some("background_tasks_changed") => Parsed::Known(vec![background_tasks(value)]),
+            Some("api_retry") => Parsed::Known(vec![match value.get("attempt") {
+                Some(attempt) => {
+                    let mut retry = id_str(Some(attempt));
+                    let max = id_str(value.get("max_retries"));
+                    if !max.is_empty() {
+                        retry = format!("{retry}/{max}");
+                    }
+                    StreamEvent::ApiRetry(retry)
+                }
+                None => StreamEvent::Public(AgentEvent::Other),
+            }]),
             Some("task_notification") => Parsed::Known(vec![StreamEvent::ShellEnded {
                 task_id: id_str(value.get("task_id")),
                 title: shell_text(value.get("title")),
@@ -775,7 +913,10 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
         )]),
         "tool_call" => match backgrounded_shell(value) {
             Some(event) => Parsed::Known(vec![event]),
-            None => public_events(tool_call_events(value)),
+            None => {
+                let events = tool_call_events(value).into_iter().map(StreamEvent::Public);
+                Parsed::Known(events.chain(awaited_shell(value)).collect())
+            }
         },
         "retry" => public_events(vec![AgentEvent::Retry(retry_message(value))]),
         "result" => {
@@ -824,6 +965,7 @@ fn rate_limit(value: &Value) -> StreamEvent {
     let model = match field("rateLimitType").and_then(Value::as_str) {
         Some("seven_day_opus") => Some("opus"),
         Some("seven_day_sonnet") => Some("sonnet"),
+        Some(kind) if kind.starts_with("seven_day_") => Some(ITS_OWN_MODEL),
         _ => None,
     };
     if let Some(kind) = field("rateLimitType").and_then(Value::as_str) {
@@ -978,16 +1120,43 @@ fn from_subagent(value: &Value) -> bool {
         .is_some_and(|id| !id.is_null())
 }
 
-fn waiting_line(value: &Value) -> Option<String> {
-    let tasks = value.get("tasks").and_then(Value::as_array)?;
-    if tasks.is_empty() {
+fn background_tasks(value: &Value) -> StreamEvent {
+    let tasks = value
+        .get("tasks")
+        .and_then(Value::as_array)
+        .filter(|tasks| !tasks.is_empty());
+    let names = tasks.map(|tasks| {
+        let names: Vec<&str> = tasks
+            .iter()
+            .filter_map(|task| task.get("description").and_then(Value::as_str))
+            .collect();
+        names.join(", ")
+    });
+    let commands_only = tasks.is_some_and(|tasks| {
+        tasks.iter().all(|task| {
+            task.get("task_type")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == "local_bash")
+        })
+    });
+    StreamEvent::Background {
+        names,
+        commands_only,
+    }
+}
+
+/// cursor-agent's `await` came back with the background command finished.
+fn awaited_shell(value: &Value) -> Option<StreamEvent> {
+    if value.get("subtype").and_then(Value::as_str) != Some("completed") {
         return None;
     }
-    let names: Vec<&str> = tasks
-        .iter()
-        .filter_map(|task| task.get("description").and_then(Value::as_str))
-        .collect();
-    Some(action_line("waiting for", &names.join(", ")))
+    let call = value.pointer("/tool_call/awaitToolCall")?;
+    call.pointer("/result/success/complete")
+        .filter(|v| !v.is_null() && v.as_bool() != Some(false))?;
+    Some(StreamEvent::ShellEnded {
+        task_id: id_str(call.pointer("/args/taskId")),
+        title: String::new(),
+    })
 }
 
 fn content_events(value: &Value, assistant: bool) -> Vec<AgentEvent> {
@@ -1690,7 +1859,7 @@ mod tests {
 {"event": "result", "result": {"conversation_id": "e5eafc32-e5fd-4cb8-811e-b42d75c66a00", "status": "SUCCESS", "response": "done\n", "duration_seconds": 13.87977, "num_turns": 1, "usage": {"input_tokens": 31736, "output_tokens": 828, "thinking_tokens": 557, "cache_read_tokens": 23665, "total_tokens": 32564}}}"#;
 
     #[test]
-    fn a_claude_round_after_a_background_task_replaces_the_first_result() {
+    fn a_claude_round_after_a_background_task_keeps_the_first_result() {
         let mut state = StreamState::default();
         let first = [
             r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ba5m6kki7","task_type":"local_bash","description":"Run delayed write","start_time":1797977284975}]}"#,
@@ -1718,7 +1887,7 @@ mod tests {
         state.push_line(r#"{"type":"result","subtype":"success","is_error":false,"result":"done2.txt holds finished."}"#);
         state.push_line(r#"{"type":"system","subtype":"task_summary"}"#);
         assert_eq!(state.finished(), Some(true));
-        assert_eq!(state.final_text(), "done2.txt holds finished.");
+        assert_eq!(state.final_text(), "Started.\n\ndone2.txt holds finished.");
     }
 
     #[test]
@@ -2515,6 +2684,125 @@ mod tests {
         assert!(!state.tool_running());
         assert_eq!(state.tool_calls(), 3);
         assert_eq!(parse_line(timeout), vec![AgentEvent::Other]);
+    }
+
+    #[test]
+    fn a_successful_answer_with_only_commands_open_names_them() {
+        let tasks = |kind: &str| {
+            format!(
+                r#"{{"type":"system","subtype":"background_tasks_changed","tasks":[{{"task_id":"b1","task_type":"{kind}","description":"Start the dev server"}}]}}"#
+            )
+        };
+        for (kind, ok, left) in [
+            ("local_bash", true, Some("Start the dev server")),
+            ("local_bash", false, None),
+            ("local_agent", true, None),
+        ] {
+            let mut state = StreamState::default();
+            state.push_line(&tasks(kind));
+            assert_eq!(state.commands_left_running(), None);
+            state.push_line(&format!(
+                r#"{{"type":"result","is_error":{},"result":"done"}}"#,
+                !ok
+            ));
+            assert_eq!(state.commands_left_running(), left, "{kind} {ok}");
+        }
+    }
+
+    #[test]
+    fn an_await_that_completes_closes_its_background_command() {
+        let mut state = backgrounded(&[("s", "sleep 20", serde_json::json!({"shellId": 41}))]);
+        assert!(state.only_background_shells());
+        let await_line = |subtype: &str, outcome: &str| {
+            serde_json::json!({
+                "type": "tool_call",
+                "subtype": subtype,
+                "call_id": "w",
+                "tool_call": {"awaitToolCall": {
+                    "args": {"taskId": "41"},
+                    "result": {"success": {outcome: {}}}
+                }}
+            })
+            .to_string()
+        };
+        state.push_line(&await_line("started", "stillRunning"));
+        assert!(!state.only_background_shells());
+        state.push_line(&await_line("completed", "stillRunning"));
+        assert!(state.only_background_shells());
+        // A newer action stays the last one; the command in the background does not come back.
+        assert_ne!(state.last_action(), Some("shell: sleep 20"));
+        state.push_line(&await_line("completed", "complete"));
+        assert!(!state.tool_running());
+    }
+
+    #[test]
+    fn a_models_own_weekly_limit_is_not_the_plans() {
+        for (kind, model) in [
+            ("seven_day_overage_included", Some(ITS_OWN_MODEL)),
+            ("seven_day_something_new", Some(ITS_OWN_MODEL)),
+            ("seven_day_opus", Some("opus")),
+            ("seven_day", None),
+            ("five_hour", None),
+        ] {
+            let mut state = StreamState::default();
+            state.push_line(&format!(
+                r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","rateLimitType":"{kind}"}}}}"#
+            ));
+            assert_eq!(state.usage_limit_model(), model, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_limits_message_reset_time_and_model_stay_together() {
+        let plan = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797991200,"rateLimitType":"five_hour"}}"#;
+        let model = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1798500000,"rateLimitType":"seven_day_opus"}}"#;
+        for lines in [[plan, model], [model, plan]] {
+            let mut state = StreamState::default();
+            lines.iter().for_each(|line| state.push_line(line));
+            assert_eq!(state.usage_limit_model(), None);
+            assert_eq!(state.usage_limit_resets_at(), Some(1797991200));
+            assert!(state.usage_limit().unwrap().contains("five_hour"));
+        }
+    }
+
+    #[test]
+    fn a_finished_call_or_a_failing_request_is_what_the_agent_is_doing() {
+        let mut state = StreamState::default();
+        state.push_line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"cargo test"}}]}}"#);
+        assert_eq!(state.doing(), None);
+        state.push_line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t"}]}}"#,
+        );
+        assert_eq!(
+            state.doing().as_deref(),
+            Some("thinking, last: Bash: cargo test")
+        );
+        state.push_line(r#"{"type":"system","subtype":"api_retry","attempt":3,"max_retries":10}"#);
+        assert_eq!(
+            state.doing().as_deref(),
+            Some("waiting for the provider (retry 3/10)")
+        );
+        state.push_line(
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
+        );
+        assert!(state.doing().unwrap().starts_with("thinking"));
+    }
+
+    #[test]
+    fn the_worktrees_path_is_taken_out_before_the_line_is_cut() {
+        let root = format!("/private/var/{}", "w".repeat(150));
+        let mut state = StreamState::default();
+        state.in_worktree(&root);
+        for (path, shown) in [
+            (format!("{root}/src/a.rs"), "Read: src/a.rs"),
+            (format!("{root}/"), "Read: ."),
+            (root.clone(), "Read: ."),
+        ] {
+            state.push_line(&format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","name":"Read","input":{{"file_path":"{path}"}}}}]}}}}"#
+            ));
+            assert_eq!(state.last_action(), Some(shown));
+        }
     }
 
     #[test]
