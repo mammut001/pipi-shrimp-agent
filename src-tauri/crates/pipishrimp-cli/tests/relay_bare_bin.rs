@@ -367,7 +367,8 @@ fn resume_unchecked_without_and_with_accept() {
     assert_eq!(rec2["not_checked"], true);
     assert!(rec2["accept"].is_null());
 
-    // Resume with --accept becomes a normal checked run.
+    // Resume with --accept becomes a checked run. The check already passes on the carried-over
+    // work and never ran without it, so the verdict says so.
     let (code3, out3, err3) = e.run(&[
         "relay",
         "--resume",
@@ -376,7 +377,11 @@ fn resume_unchecked_without_and_with_accept() {
         "grep -q fixed state.txt",
     ]);
     assert_eq!(code3, 0, "stdout:\n{out3}\nstderr:\n{err3}");
-    assert!(out3.contains("Accepted."), "{out3}");
+    assert!(
+        out3.contains("Accepted, but check these first:")
+            && out3.contains("was never run without the change"),
+        "{out3}"
+    );
     let rec3 = e.latest_run_json();
     assert_eq!(rec3["accepted"], true);
     assert_eq!(rec3["accept"], "grep -q fixed state.txt");
