@@ -821,7 +821,7 @@ fn followup_on_accepted_run_carries_work_prompt_and_caution() {
     e.stand_in(
         "agy",
         &format!(
-            "printf '%s' \"$2\" > '{}'; cat state.txt > '{}'; echo accents > extra.txt",
+            "printf '%s' \"$2\" > '{}'; cat state.txt > '{}'; echo accents >> extra.txt",
             prompt_file.display(),
             seen_file.display()
         ),
@@ -993,15 +993,23 @@ fn followup_without_branch_exits_2_telling_to_start_new_relay() {
     ]);
     assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
     let id1 = find_id(&out1).to_string();
-    let branch = e.latest_run_json()["branch"].as_str().unwrap().to_string();
-
-    let status = Command::new("git")
-        .current_dir(e.repo.path())
-        .env("HOME", e.home.path())
-        .args(["branch", "-D", &branch])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let rec1 = e.latest_run_json();
+    let (branch, worktree) = (
+        rec1["branch"].as_str().unwrap(),
+        rec1["worktree"].as_str().unwrap(),
+    );
+    for args in [
+        &["worktree", "remove", "--force", worktree][..],
+        &["branch", "-D", branch],
+    ] {
+        let status = Command::new("git")
+            .current_dir(e.repo.path())
+            .env("HOME", e.home.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
 
     let (code2, out2, err2) = e.run(&["relay", "--resume", &id1, "more work", "--foreground"]);
     assert_eq!(code2, 2, "stdout:\n{out2}\nstderr:\n{err2}");
@@ -1355,7 +1363,7 @@ fn pycache_and_tool_caches_print_no_ignored_note() {
     e.stand_in(
         "agy",
         "echo fixed > state.txt; mkdir -p pkg/__pycache__ .pytest_cache .mypy_cache .ruff_cache; \
-         echo x > pkg/__pycache__/m.cpython-311.pyc; echo x > .pytest_cache/a; \
+         echo x > pkg/m.py; echo x > pkg/__pycache__/m.cpython-311.pyc; echo x > .pytest_cache/a; \
          echo x > .mypy_cache/b; echo x > .ruff_cache/c; echo x > stray.pyc",
     );
     let (code, out, err) = e.run(&[
