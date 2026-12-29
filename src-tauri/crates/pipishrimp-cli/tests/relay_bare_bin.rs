@@ -1854,7 +1854,10 @@ fn followup_binary_conflict_ignored_warns_and_resolved_clears() {
         git_out(e.repo.path(), &["add", "logo.png"]);
         git_out(e.repo.path(), &["commit", "-q", "-m", "add logo"]);
 
-        e.stand_in("agy", "printf 'PNG\\000relay' > logo.png; echo fixed > state.txt");
+        e.stand_in(
+            "agy",
+            "printf 'PNG\\000relay' > logo.png; echo fixed > state.txt",
+        );
         let (code1, out1, err1) = e.run(&[
             "relay",
             "update logo and state",
@@ -2088,7 +2091,10 @@ fn followup_conflict_persists_across_plain_resumes_b_c_d() {
         "grep -q relay state.txt",
     ]);
     assert_eq!(code_d, 0, "stdout:\n{out_d}\nstderr:\n{err_d}");
-    assert!(out_d.contains("Accepted, but check these first:"), "{out_d}");
+    assert!(
+        out_d.contains("Accepted, but check these first:"),
+        "{out_d}"
+    );
     assert!(
         out_d.contains("conflict markers are still in state.txt"),
         "{out_d}"
@@ -2141,7 +2147,10 @@ fn followup_ignores_rerere_with_autoupdate() {
         .args(["merge", "--no-commit", "--no-ff", "--no-edit", &user_tip])
         .status()
         .unwrap();
-    assert!(!merge_status.success(), "expected conflict to record rerere");
+    assert!(
+        !merge_status.success(),
+        "expected conflict to record rerere"
+    );
     std::fs::write(e.repo.path().join("state.txt"), "rerere-resolved\n").unwrap();
     git_out(e.repo.path(), &["add", "state.txt"]);
     git_out(e.repo.path(), &["commit", "--no-edit", "-q"]);
@@ -2234,9 +2243,6 @@ fn followup_conflict_does_not_commit_post_checkout_hook_file() {
         &["log", "--name-only", "--format=", new_branch],
     );
     assert!(!files.contains(".envrc"), "{files}");
-    let tree = git_out(
-        e.repo.path(),
-        &["ls-tree", "-r", "--name-only", new_branch],
-    );
+    let tree = git_out(e.repo.path(), &["ls-tree", "-r", "--name-only", new_branch]);
     assert!(!tree.contains(".envrc"), "{tree}");
 }
