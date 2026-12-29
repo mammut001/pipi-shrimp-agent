@@ -335,6 +335,9 @@ fn stop_summary(id: &str, run: &Value) -> String {
     let has_commits = git_dir.and_then(|dir| branch_has_commits(dir, base, branch));
     let has_changes = worktree_has_changes(Path::new(worktree));
     match (has_commits, has_changes) {
+        (Some(true), Some(true)) => format!(
+            "Stopped {id}. Earlier work is on {branch}; the latest changes are only in the worktree {worktree}, not committed yet; Continue takes them along."
+        ),
         (Some(false), Some(true)) => format!(
             "Stopped {id}. Its work is in the worktree {worktree}, not committed yet; Continue takes it along."
         ),
@@ -901,6 +904,15 @@ mod tests {
             stop_summary("relay-1-0-0", &run),
             format!(
                 "Stopped relay-1-0-0. Its work is kept on relay/1-0-0 ({}).",
+                wt.display()
+            )
+        );
+
+        std::fs::write(wt.join("latest.txt"), "dirty again\n").unwrap();
+        assert_eq!(
+            stop_summary("relay-1-0-0", &run),
+            format!(
+                "Stopped relay-1-0-0. Earlier work is on relay/1-0-0; the latest changes are only in the worktree {}, not committed yet; Continue takes them along.",
                 wt.display()
             )
         );

@@ -871,6 +871,52 @@ const CLOSING_UNCHECKED: &str =
     "Continue from the current state of the files. Do not redo work that is already right. \
      Finish without changes if nothing is missing.";
 
+fn format_accept_section(
+    acceptance_output: &str,
+    accept_passed: bool,
+    facts: &PacketFacts<'_>,
+    on_work: bool,
+) -> String {
+    let mut check = String::new();
+    if let Some(command) = facts.accept {
+        let cut = match command.char_indices().nth(PACKET_COMMAND_CHARS) {
+            Some((at, _)) => format!("{} (cut)", &command[..at]),
+            None => command.to_string(),
+        };
+        check.push_str(&format!("Acceptance command: {cut}\n"));
+        if command.contains("RELAY_BASE") {
+            if let Some(base) = facts.base {
+                check.push_str(&format!(
+                    "In it, RELAY_BASE is {base}; set it when you run the command yourself.\n"
+                ));
+            }
+        }
+        if facts.accept_remote {
+            check.push_str("(It runs on another machine and may not work here.)\n");
+        }
+    }
+    if let Some(ended) = facts.accept_ended {
+        check.push_str(&format!("It ended: {ended}\n"));
+    }
+    let trimmed = acceptance_output.trim();
+    let output = if trimmed.is_empty() {
+        "(it printed nothing)".to_string()
+    } else if accept_passed {
+        tail(trimmed, 2500)
+    } else {
+        failed_output(trimmed)
+    };
+    let state = if accept_passed {
+        "already passes"
+    } else {
+        "still failing"
+    };
+    let where_label = if on_work { " on that work" } else { "" };
+    format!(
+        "{check}Result of running the acceptance command{where_label} (run by the relay, {state}):\n{output}"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handoff_packet_with_facts(
     task: &str,
@@ -918,43 +964,7 @@ fn handoff_packet_with_facts(
             "\nThe work is already committed; to see it: git diff {base} HEAD"
         ));
     }
-    let mut check = String::new();
-    if let Some(command) = facts.accept {
-        let cut = match command.char_indices().nth(PACKET_COMMAND_CHARS) {
-            Some((at, _)) => format!("{} (cut)", &command[..at]),
-            None => command.to_string(),
-        };
-        check.push_str(&format!("Acceptance command: {cut}\n"));
-        if command.contains("RELAY_BASE") {
-            if let Some(base) = facts.base {
-                check.push_str(&format!(
-                    "In it, RELAY_BASE is {base}; set it when you run the command yourself.\n"
-                ));
-            }
-        }
-        if facts.accept_remote {
-            check.push_str("(It runs on another machine and may not work here.)\n");
-        }
-    }
-    if let Some(ended) = facts.accept_ended {
-        check.push_str(&format!("It ended: {ended}\n"));
-    }
-    let trimmed = acceptance_output.trim();
-    let output = if trimmed.is_empty() {
-        "(it printed nothing)".to_string()
-    } else if accept_passed {
-        tail(trimmed, 2500)
-    } else {
-        failed_output(trimmed)
-    };
-    let state = if accept_passed {
-        "already passes"
-    } else {
-        "still failing"
-    };
-    let accept_section = format!(
-        "{check}Result of running the acceptance command on that work (run by the relay, {state}):\n{output}"
-    );
+    let accept_section = format_accept_section(acceptance_output, accept_passed, facts, true);
     let mut claim = match claim {
         Some(text) if !text.trim().is_empty() => {
             let text = text.trim();
@@ -1759,10 +1769,101 @@ fn same_check_key(text: &str) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// Relative directory (with a trailing `/`) of a leading `cd <dir>` followed by `&&` or `;`
+/// in an acceptance command (plain or quoted, relative, no variables).
+fn leading_cd(command: &str) -> Option<String> {
+    let s = command.trim_start();
+    let rest = s.strip_prefix("cd")?;
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let (raw, after) = match rest.as_bytes().first()? {
+        b'\'' => {
+            let end = rest[1..].find('\'')?;
+            let inner = &rest[1..1 + end];
+            if inner.contains(['$', '`']) {
+                return None;
+            }
+            (inner, &rest[2 + end..])
+        }
+        b'"' => {
+            let end = rest[1..].find('"')?;
+            let inner = &rest[1..1 + end];
+            if inner.contains(['$', '`', '\\']) {
+                return None;
+            }
+            (inner, &rest[2 + end..])
+        }
+        _ => {
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '&'))
+                .unwrap_or(rest.len());
+            let word = &rest[..end];
+            if word.is_empty()
+                || word.contains(['$', '`', '\\', '\'', '"', '|', '<', '>', '(', ')'])
+            {
+                return None;
+            }
+            (word, &rest[end..])
+        }
+    };
+    let after = after.trim_start();
+    if !after.starts_with("&&") && !after.starts_with(';') {
+        return None;
+    }
+    if raw.is_empty() || raw == "-" || raw.starts_with('/') || raw.starts_with('~') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for c in std::path::Path::new(raw).components() {
+        match c {
+            std::path::Component::Normal(p) => parts.push(p.to_str()?),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| format!("{}/", parts.join("/")))
+}
+
+/// Normalize a relative path for `git cat-file -e <base>:<path>` (drops `.` and resolves `..`).
+fn normalize_git_rel(path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in std::path::Path::new(path).components() {
+        match c {
+            std::path::Component::Normal(p) => parts.push(p.to_str()?),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 /// True when a shell's exit-127 message names a relative path containing `/` (for example
 /// `./check.sh` or `scripts/test.sh`), which the task itself may create. One that the user's
-/// `checkout` has (ignored by git, like `node_modules/.bin/jest`) is not the task's to create.
-fn missing_relative_program(output: &str, checkout: &std::path::Path) -> bool {
+/// checkout has (ignored by git, like `node_modules/.bin/jest`) is not the task's to create,
+/// unless `base` has it too (meaning the relay's own work removed it).
+fn missing_relative_program(
+    output: &str,
+    repo: &std::path::Path,
+    base: &str,
+    prefix: &str,
+    accept: &str,
+) -> bool {
+    let cd = leading_cd(accept);
+    let checkout = repo.join(prefix);
+    let has_in_base = |rel: &str| {
+        if base.is_empty() {
+            return false;
+        }
+        let Some(norm) = normalize_git_rel(&format!("{prefix}{rel}")) else {
+            return false;
+        };
+        git_checked(repo, &["cat-file", "-e", &format!("{base}:{norm}")]).is_some()
+    };
     let is_rel_path = |tok: &str| {
         let tok = tok
             .trim()
@@ -1773,10 +1874,17 @@ fn missing_relative_program(output: &str, checkout: &std::path::Path) -> bool {
             .unwrap_or(tok)
             .trim()
             .trim_matches(|c| matches!(c, '\'' | '"' | '`'));
-        !tok.is_empty()
-            && !tok.starts_with('/')
-            && tok.contains('/')
-            && !checkout.join(tok).exists()
+        if tok.is_empty() || tok.starts_with('/') || !tok.contains('/') {
+            return false;
+        }
+        let candidates: Vec<String> = match &cd {
+            Some(dir) => vec![format!("{dir}{tok}"), tok.to_string()],
+            None => vec![tok.to_string()],
+        };
+        if let Some(found) = candidates.iter().find(|rel| checkout.join(rel).exists()) {
+            return has_in_base(found);
+        }
+        true
     };
     output.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
@@ -1990,13 +2098,20 @@ fn is_ignored(dir: &std::path::Path, name: &str) -> bool {
     run_limited(c, Duration::from_secs(30), None).is_ok_and(|o| o.exit == Some(0))
 }
 
-/// Ignored dependency directories of the user's checkout, at its top and where relay was started
-/// (`prefix`), that the worktree does not have and `--link` does not name.
+/// Ignored dependency directories of the user's checkout, at its top, where relay was started
+/// (`prefix`), and below a leading `cd <dir>` in `accept`, that the worktree does not have and
+/// `--link` does not name.
 #[cfg(unix)]
-fn unlinked_dependencies(wt: &Worktree, prefix: &str, links: &[&str]) -> Vec<String> {
-    let mut places = vec![""];
+fn unlinked_dependencies(wt: &Worktree, prefix: &str, accept: &str, links: &[&str]) -> Vec<String> {
+    let mut places = vec![String::new()];
     if !prefix.is_empty() {
-        places.push(prefix);
+        places.push(prefix.to_string());
+    }
+    if let Some(cd) = leading_cd(accept) {
+        let cd_place = format!("{prefix}{cd}");
+        if !places.contains(&cd_place) {
+            places.push(cd_place);
+        }
     }
     places
         .iter()
@@ -2027,7 +2142,12 @@ fn not_linked_note(name: &str) -> String {
 }
 
 #[cfg(not(unix))]
-fn unlinked_dependencies(_wt: &Worktree, _prefix: &str, _links: &[&str]) -> Vec<String> {
+fn unlinked_dependencies(
+    _wt: &Worktree,
+    _prefix: &str,
+    _accept: &str,
+    _links: &[&str],
+) -> Vec<String> {
     Vec::new()
 }
 
@@ -4022,7 +4142,6 @@ fn run_inner_with_resume<W: Write>(
             }
             None => wt.work_dir_for(&opts.repo),
         };
-    let checkout_dir = wt.repo.join(&prefix);
     let mut work_dir_choice = WorkDirChoice::new(&wt.path, &prefix, missing_prefix);
     let remote_subdir = if work_dir != wt.path {
         prefix.as_str()
@@ -4383,7 +4502,7 @@ fn run_inner_with_resume<W: Write>(
     let inherited_followup_from = resume.as_ref().and_then(|p| p.followup_from.clone());
     let followup_diff_base = inherited_followup_from.as_deref().or(normalized.as_deref());
     if opts.unchecked {
-        for name in unlinked_dependencies(&wt, &prefix, &links) {
+        for name in unlinked_dependencies(&wt, &prefix, &opts.accept, &links) {
             let _ = writeln!(w, "{}", not_linked_note(&name));
         }
     } else {
@@ -4492,7 +4611,14 @@ fn run_inner_with_resume<W: Write>(
                 Ok(o) if !o.cancelled
                     && !o.timed_out
                     && !matches!(o.exit, None | Some(0 | 126))
-                    && (o.exit != Some(127) || missing_relative_program(&o.output(), &checkout_dir))
+                    && (o.exit != Some(127)
+                        || missing_relative_program(
+                            &o.output(),
+                            &wt.repo,
+                            &origin_base,
+                            &prefix,
+                            &opts.accept,
+                        ))
             );
         if pre_failed {
             if let Ok(o) = &pre_outcome {
@@ -4517,7 +4643,7 @@ fn run_inner_with_resume<W: Write>(
         if let Ok(o) = &pre_outcome {
             if !o.cancelled && !o.timed_out && o.exit == Some(127) {
                 let out = o.output();
-                if !missing_relative_program(&out, &checkout_dir) {
+                if !missing_relative_program(&out, &wt.repo, &origin_base, &prefix, &opts.accept) {
                     let line =
                         last_check_line(&out).unwrap_or_else(|| "(it printed nothing)".to_string());
                     pre_exit_127 = Some((same_check_key(&out), line));
@@ -4597,7 +4723,13 @@ fn run_inner_with_resume<W: Write>(
             Ok(o)
                 if matches!(o.exit, Some(126) | Some(127))
                     && !(o.exit == Some(127)
-                        && missing_relative_program(&o.output(), &checkout_dir)) =>
+                        && missing_relative_program(
+                            &o.output(),
+                            &wt.repo,
+                            &origin_base,
+                            &prefix,
+                            &opts.accept,
+                        )) =>
             {
                 let _ = writeln!(
                     w,
@@ -4628,7 +4760,7 @@ fn run_inner_with_resume<W: Write>(
             _ => {}
         }
         if failed_untouched {
-            for name in unlinked_dependencies(&wt, &prefix, &links) {
+            for name in unlinked_dependencies(&wt, &prefix, &opts.accept, &links) {
                 let _ = writeln!(w, "{}", not_linked_note(&name));
             }
         }
@@ -4682,6 +4814,7 @@ fn run_inner_with_resume<W: Write>(
     // The work the check passed on before it was last reviewed.
     let mut accepted_commit: Option<String> = None;
     let went_on = resume.is_some();
+    let carried_over = carry.as_ref().is_some_and(|c| c.carried_over);
     if let Some(plan) = resume {
         if accepted_without_agent {
             // Who a review's findings go to is told what the last agent did.
@@ -4692,9 +4825,9 @@ fn run_inner_with_resume<W: Write>(
             // Work carried over is work to check, whatever this run's agents manage.
             some_stage_worked = has_changes;
             if plan.has_stage || has_changes {
-                let mut last = plan.make_previous(pre_accept_passed);
+                let mut last = plan.make_previous_with_carry(pre_accept_passed, carried_over);
                 // Carried-over edits are not in the old record's list of paths.
-                if carry.as_ref().is_some_and(|c| c.carried_over) {
+                if carried_over {
                     last.changed = None;
                 }
                 previous = Some(last);
@@ -4941,11 +5074,48 @@ fn run_inner_with_resume<W: Write>(
         }
         stage += 1;
         let merge_note = build_brought_in_note(&wt, brought_in.as_ref(), &open_conflicts);
+        let no_prior_work = previous.as_ref().is_some_and(|p| !p.worked)
+            && !some_stage_worked
+            && !carried_over
+            && wt.changed_files().is_empty();
         let prompt = match &previous {
             None => match &merge_note {
                 Some(note) => format!("{}\n\n{note}", opts.task),
                 None => opts.task.clone(),
             },
+            Some(prev) if no_prior_work => {
+                let mut packet = match &merge_note {
+                    Some(note) => format!("{}\n\n{note}", opts.task),
+                    None => opts.task.clone(),
+                };
+                if !opts.unchecked
+                    && (accept_ended.is_some() || !acceptance_output.trim().is_empty())
+                {
+                    let check = format_accept_section(
+                        &acceptance_output,
+                        prev.accept_passed,
+                        &PacketFacts {
+                            base: Some(&wt.base),
+                            accept: Some(opts.accept.as_str()),
+                            accept_remote: accept_host.is_some(),
+                            accept_ended: accept_ended.as_deref(),
+                            ..PacketFacts::default()
+                        },
+                        false,
+                    );
+                    packet.push_str("\n\n");
+                    packet.push_str(&check);
+                }
+                let packet = if !opts.unchecked && accept_timed_out {
+                    attach_stopped_note(packet, &opts.task, opts.accept_timeout)
+                } else {
+                    packet
+                };
+                match &review_section {
+                    Some(section) => relay_review::add_findings(packet, section),
+                    None => packet,
+                }
+            }
             Some(prev) => {
                 // An empty report is still a finish. Ending without a final answer, with an
                 // error result, or out of usage is not.
@@ -6206,7 +6376,9 @@ fn run_inner_with_resume<W: Write>(
                 )
             });
         }
-        let empty_blocked = stage_could_not_work;
+        // One that used tools before its error did look at the task: the next agent hears of it.
+        let used_tools = tool_calls > 0 && out_of_usage.is_none() && !signed_out;
+        let empty_blocked = stage_could_not_work && !used_tools;
         let keep_previous = empty_blocked && previous.as_ref().is_some_and(|p| p.worked);
         // When an agent finished normally and changed files but the check failed, give the same
         // agent up to `--repair` more rounds before moving on.
@@ -6418,7 +6590,7 @@ fn run_inner_with_resume<W: Write>(
             .map(|b| {
                 let shown: Vec<String> = b.undone.iter().map(|p| printable(p)).collect();
                 format!(
-                    "{} has undone the earlier work in: {}; this round started without it",
+                    "{} has undone the earlier work in: {}; this round started without it, so it is missing unless you asked for it again",
                     printable(&b.branch),
                     some_of(&shown)
                 )
@@ -7727,7 +7899,13 @@ mod tests {
         assert_eq!(code, 0, "{text}");
         assert!(text.contains("s limit; see --stage-timeout"));
         let prompt = std::fs::read_to_string(rec.path().join("p.txt")).unwrap();
-        assert!(prompt.contains("did not finish normally"));
+        assert!(!prompt.contains("This is stage"), "{prompt}");
+        assert!(!prompt.contains("previous agent"), "{prompt}");
+        assert!(!prompt.contains("did not finish normally"), "{prompt}");
+        assert!(
+            prompt.contains("Acceptance command: grep -q fixed state.txt"),
+            "{prompt}"
+        );
     }
 
     #[test]
@@ -9031,7 +9209,13 @@ mod tests {
             "{text}"
         );
         let prompt = std::fs::read_to_string(rec.path().join("p.txt")).unwrap();
-        assert!(prompt.contains("did not finish normally"), "{prompt}");
+        assert!(!prompt.contains("This is stage"), "{prompt}");
+        assert!(!prompt.contains("previous agent"), "{prompt}");
+        assert!(!prompt.contains("did not finish normally"), "{prompt}");
+        assert!(
+            prompt.contains("Acceptance command: grep -q fixed state.txt"),
+            "{prompt}"
+        );
         let run = &crate::relay_log::runs(logs.path())[0];
         assert_eq!(run["stages"][0]["stalled"], true);
         assert_eq!(run["stages"][0]["tool_calls"], 0);
@@ -9073,7 +9257,10 @@ mod tests {
         assert!(!text.contains("stage 3"), "{text}");
         let second = std::fs::read_to_string(rec.path().join("second.txt")).unwrap();
         assert!(
-            second.contains("did not finish normally") && second.contains("stage 2"),
+            !second.contains("This is stage")
+                && !second.contains("previous agent")
+                && !second.contains("did not finish normally")
+                && second.contains("Acceptance command: grep -q fixed state.txt"),
             "{second}"
         );
     }
@@ -10216,17 +10403,17 @@ exit 0\n",
         );
         let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
         assert!(
-            prompt.contains("did not finish normally")
-                && prompt.contains("ran out of its plan's usage part way"),
+            !prompt.contains("This is stage")
+                && !prompt.contains("previous agent")
+                && !prompt.contains("did not finish normally")
+                && !prompt.contains("ran out of its plan's usage")
+                && !prompt.contains("The agent's last error output:")
+                && !prompt.contains("boom details"),
             "{prompt}"
         );
         assert!(
-            !prompt.contains("What the previous agent said")
-                && !prompt.contains("usage limit reached"),
-            "{prompt}"
-        );
-        assert!(
-            prompt.contains("The agent's last error output:") && prompt.contains("boom details"),
+            prompt.contains("Acceptance command: grep -q fixed state.txt")
+                && prompt.contains("Result of running the acceptance command"),
             "{prompt}"
         );
         let run_rec = &crate::relay_log::runs(logs.path())[0];
@@ -13463,7 +13650,16 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             &resume_req(id, r.path(), logs.path()),
         );
         let prompts = std::fs::read_to_string(rec.path().join("prompts.txt")).unwrap();
-        assert!(prompts.contains("ran out of its plan's usage"), "{prompts}");
+        assert!(
+            !prompts.contains("This is stage")
+                && !prompts.contains("previous agent")
+                && !prompts.contains("ran out of its plan's usage"),
+            "{prompts}"
+        );
+        assert!(
+            prompts.contains("Acceptance command: grep -q fixed state.txt"),
+            "{prompts}"
+        );
     }
 
     #[test]
@@ -14223,7 +14419,11 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         assert!(text.contains("skipping agy"), "{text}");
         let prompt = std::fs::read_to_string(rec.path().join("prompt.txt")).unwrap();
         assert!(
-            prompt.contains("ran out of its plan's usage") && prompt.contains("agy"),
+            !prompt.contains("This is stage")
+                && !prompt.contains("previous agent")
+                && !prompt.contains("ran out of its plan's usage")
+                && prompt.contains("Acceptance command: grep -q fixed state.txt")
+                && prompt.contains("Result of running the acceptance command"),
             "{prompt}"
         );
 
@@ -17845,7 +18045,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
     #[test]
     fn missing_relative_accept_script_is_not_treated_as_cannot_run() {
         let checkout = tempfile::tempdir().unwrap();
-        let missing = |text: &str| missing_relative_program(text, checkout.path());
+        let missing = |text: &str| missing_relative_program(text, checkout.path(), "", "", "");
         assert!(missing("/bin/sh: 1: ./check.sh: not found"));
         assert!(missing("/bin/sh: ./check.sh: No such file or directory"));
         assert!(missing(
@@ -17860,6 +18060,66 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         std::fs::create_dir(checkout.path().join("tools")).unwrap();
         std::fs::write(checkout.path().join("tools/run"), "").unwrap();
         assert!(!missing("/bin/sh: 1: ./tools/run: not found"));
+
+        assert_eq!(
+            leading_cd("cd web && node_modules/.bin/jest").as_deref(),
+            Some("web/")
+        );
+        assert_eq!(leading_cd("cd a/b; ./x").as_deref(), Some("a/b/"));
+        assert_eq!(leading_cd("cd \"a b\" && ./x").as_deref(), Some("a b/"));
+        assert_eq!(leading_cd("cd 'a b' ; ./x").as_deref(), Some("a b/"));
+        assert_eq!(leading_cd("cd ./web/ && ./x").as_deref(), Some("web/"));
+        assert_eq!(leading_cd("cd /abs && ./x"), None);
+        assert_eq!(leading_cd("cd $DIR && ./x"), None);
+        assert_eq!(leading_cd("cd \"$DIR\" && ./x"), None);
+        assert_eq!(leading_cd("cd '$DIR' && ./x"), None);
+        assert_eq!(leading_cd("cd ../other && ./x"), None);
+        assert_eq!(leading_cd("cd - && ./x"), None);
+        assert_eq!(leading_cd("cd . && ./x"), None);
+        assert_eq!(leading_cd("cdrom && ./x"), None);
+
+        // Under a leading `cd`, an ignored file only in checkout is not the task's to create,
+        // while a script absent from both checkout and base still is.
+        std::fs::create_dir_all(checkout.path().join("web/node_modules/.bin")).unwrap();
+        std::fs::write(checkout.path().join("web/node_modules/.bin/jest"), "").unwrap();
+        assert!(!missing_relative_program(
+            "/bin/sh: 1: node_modules/.bin/jest: not found",
+            checkout.path(),
+            "",
+            "",
+            "cd web && node_modules/.bin/jest",
+        ));
+        assert!(missing_relative_program(
+            "/bin/sh: 1: ./check.sh: not found",
+            checkout.path(),
+            "",
+            "",
+            "cd web && ./check.sh",
+        ));
+
+        // When the base commit tracks the path, relay's own work removed it -> returns true.
+        let tracked = repo();
+        std::fs::create_dir_all(tracked.path().join("sub/tools")).unwrap();
+        std::fs::write(tracked.path().join("sub/tools/run"), "#!/bin/sh\nexit 0\n").unwrap();
+        git(tracked.path(), &["add", "sub/tools/run"]);
+        git(tracked.path(), &["commit", "-q", "-m", "add tools/run"]);
+        let tracked_base = git(tracked.path(), &["rev-parse", "HEAD"])
+            .trim()
+            .to_string();
+        assert!(missing_relative_program(
+            "/bin/sh: 1: ./tools/run: not found",
+            tracked.path(),
+            &tracked_base,
+            "sub/",
+            "./tools/run",
+        ));
+        assert!(missing_relative_program(
+            "/bin/sh: 1: ./run: not found",
+            tracked.path(),
+            &tracked_base,
+            "sub/",
+            "cd tools; ./run",
+        ));
 
         let bin = tempfile::tempdir().unwrap();
         let logs = tempfile::tempdir().unwrap();
@@ -18489,5 +18749,286 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         );
         let starts = std::fs::read_to_string(&grok_starts).unwrap();
         assert_eq!(starts.lines().count(), 1, "{starts}");
+    }
+
+    #[test]
+    fn removed_tracked_accept_script_stays_ordinary_failure_after_resume() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        std::fs::create_dir(r.path().join("tools")).unwrap();
+        let tool = r.path().join("tools/run");
+        std::fs::write(&tool, "#!/bin/sh\ngrep -q fixed state.txt\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        git(r.path(), &["add", "tools/run"]);
+        git(r.path(), &["commit", "-q", "-m", "add tools/run"]);
+
+        // Stage 1 deletes the tracked script and fails.
+        script(bin.path(), "agy", "rm tools/run");
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.accept = "./tools/run".into();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_inner(
+                &mut out,
+                bin.path().as_os_str(),
+                &o,
+                &StopFlag::new(),
+                &fast_clock(),
+            ),
+            1
+        );
+        let a_id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // On resume with an agent that cannot work, exit 127 must still be treated as an ordinary
+        // failed check because the original base commit tracks `tools/run`.
+        script(bin.path(), "grok", &fails_with(NOT_SIGNED_IN));
+        let mut req = resume_req(&a_id, r.path(), logs.path());
+        req.chain = Some(vec!["grok".into()]);
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(!text.contains("could not run (exit 127)"), "{text}");
+        assert!(!text.contains("The check cannot run here"), "{text}");
+        assert!(
+            !text.contains("--accept '<a command that works>'"),
+            "{text}"
+        );
+        assert!(text.contains("No stage passed"), "{text}");
+        assert!(text.contains("Change it:"), "{text}");
+    }
+
+    #[test]
+    fn leading_cd_accept_reports_ignored_program_and_unlinked_deps() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        std::fs::write(r.path().join(".gitignore"), "web/node_modules/\n").unwrap();
+        std::fs::create_dir_all(r.path().join("web")).unwrap();
+        std::fs::write(r.path().join("web/package.json"), "{}\n").unwrap();
+        git(r.path(), &["add", ".gitignore", "web/package.json"]);
+        git(
+            r.path(),
+            &["commit", "-q", "-m", "add web and ignore node_modules"],
+        );
+        std::fs::create_dir_all(r.path().join("web/node_modules/.bin")).unwrap();
+        let jest = r.path().join("web/node_modules/.bin/jest");
+        std::fs::write(&jest, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&jest, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        script(bin.path(), "grok", &fails_with(NOT_SIGNED_IN));
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(60));
+        o.accept = "cd web && node_modules/.bin/jest".into();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("note: the acceptance command could not run (exit 127)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: web/node_modules is not in the relay worktree; --link web/node_modules links yours in"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn empty_blocked_followup_and_interrupted_carry_over_prompts() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        // Follow-up resume after a run whose only stage could not work keeps follow-up text,
+        // acceptance command, and result, without handoff boilerplate or error output.
+        git(r.path(), &["branch", "relay/blocked", &base]);
+        write_run_json(
+            logs.path(),
+            "relay-blocked",
+            &json!({
+                "id": "relay-blocked", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["grok"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/blocked", "worktree": "/no/such/wt",
+                "stages": [{
+                    "n": 1, "agent": "grok", "how": "exit 1", "exit": 1,
+                    "files": 0, "tool_calls": 0, "could_not_work": true,
+                    "error_text": "Error: Not signed in.", "accepted": false,
+                }],
+            }),
+        );
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "printf '%s' \"$2\" > '{}/followup.txt'; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let mut req_fu = resume_req("relay-blocked", r.path(), logs.path());
+        req_fu.chain = Some(vec!["cursor-agent".into()]);
+        req_fu.followup = Some("also keep docs updated".into());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_resume_inner(
+                &mut out,
+                bin.path().as_os_str(),
+                &req_fu,
+                &StopFlag::new(),
+                &fast_clock(),
+            ),
+            0
+        );
+        let fu_prompt = std::fs::read_to_string(rec.path().join("followup.txt")).unwrap();
+        assert!(!fu_prompt.contains("This is stage"), "{fu_prompt}");
+        assert!(!fu_prompt.contains("previous agent"), "{fu_prompt}");
+        assert!(!fu_prompt.contains("Not signed in"), "{fu_prompt}");
+        assert!(fu_prompt.contains("also keep docs updated"), "{fu_prompt}");
+        assert!(
+            fu_prompt.contains("Acceptance command: grep -q fixed state.txt"),
+            "{fu_prompt}"
+        );
+        assert!(
+            fu_prompt.contains("Result of running the acceptance command"),
+            "{fu_prompt}"
+        );
+
+        // Resume after an empty interrupted stage skips back to the worked agent when clean,
+        // and keeps the interrupted agent when its worktree had uncommitted edits carried over.
+        let r2 = repo();
+        let logs2 = tempfile::tempdir().unwrap();
+        let base2 = git(r2.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_b = wt_parent.path().join("wt-b");
+        git(r2.path(), &["branch", "relay/a", &base2]);
+        let a_dir = logs2.path().join("relay-a");
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::write(a_dir.join("stage1.agent.log"), "agy-worked-report\n").unwrap();
+        write_run_json(
+            logs2.path(),
+            "relay-a",
+            &json!({
+                "id": "relay-a", "started": 1_000, "finished": true, "accepted": false,
+                "task": "make state.txt say fixed", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r2.path().display().to_string(),
+                "base": base2, "branch": "relay/a", "worktree": "",
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "finished", "exit": 0,
+                    "files": 1, "tool_calls": 2, "changed_paths": "a.txt",
+                    "agent_log": "stage1.agent.log", "accepted": false,
+                }],
+            }),
+        );
+        git(
+            r2.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/b",
+                wt_b.to_str().unwrap(),
+                "relay/a",
+            ],
+        );
+        write_run_json(
+            logs2.path(),
+            "relay-b",
+            &json!({
+                "id": "relay-b", "resumed_from": "relay-a", "started": 1_001,
+                "finished": false, "interrupted": true,
+                "task": "make state.txt say fixed", "chain": ["claude"],
+                "accept": "grep -q fixed state.txt", "repo": r2.path().display().to_string(),
+                "base": base2, "branch": "relay/b", "worktree": wt_b.display().to_string(),
+                "stages": [{
+                    "n": 1, "agent": "claude", "how": "stopped (SIGTERM)", "exit": null,
+                    "files": 0, "tool_calls": 0, "interrupted": true, "accepted": false,
+                }],
+            }),
+        );
+        // Clean worktree: skips `claude` and hands `agy`'s report to `cursor-agent`.
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "printf '%s' \"$2\" > '{}/clean.txt'; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let mut req_clean = resume_req("relay-b", r2.path(), logs2.path());
+        req_clean.chain = Some(vec!["cursor-agent".into()]);
+        let mut out = Vec::new();
+        assert_eq!(
+            run_resume_inner(
+                &mut out,
+                bin.path().as_os_str(),
+                &req_clean,
+                &StopFlag::new(),
+                &fast_clock(),
+            ),
+            0
+        );
+        let clean_prompt = std::fs::read_to_string(rec.path().join("clean.txt")).unwrap();
+        assert!(
+            clean_prompt.contains("The previous agent (agy) worked on it first"),
+            "{clean_prompt}"
+        );
+        assert!(clean_prompt.contains("agy-worked-report"), "{clean_prompt}");
+        assert!(!clean_prompt.contains("(claude)"), "{clean_prompt}");
+
+        // Dirty worktree: carried-over edits belong to `claude`, so `claude` stays previous.
+        std::fs::write(wt_b.join("wip.txt"), "uncommitted\n").unwrap();
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "printf '%s' \"$2\" > '{}/dirty.txt'; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let mut req_dirty = resume_req("relay-b", r2.path(), logs2.path());
+        req_dirty.chain = Some(vec!["cursor-agent".into()]);
+        let mut out = Vec::new();
+        assert_eq!(
+            run_resume_inner(
+                &mut out,
+                bin.path().as_os_str(),
+                &req_dirty,
+                &StopFlag::new(),
+                &fast_clock(),
+            ),
+            0
+        );
+        let dirty_prompt = std::fs::read_to_string(rec.path().join("dirty.txt")).unwrap();
+        assert!(
+            dirty_prompt.contains("The previous agent (claude) worked on it first"),
+            "{dirty_prompt}"
+        );
+        assert!(
+            !dirty_prompt.contains("agy-worked-report"),
+            "{dirty_prompt}"
+        );
     }
 }

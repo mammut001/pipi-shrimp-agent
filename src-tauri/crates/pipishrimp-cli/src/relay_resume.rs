@@ -39,6 +39,9 @@ pub(crate) struct ResumePlan {
     pub can_accept_without_agent_base: bool,
     pub has_stage: bool,
     pub last_stage: Option<LastStageInfo>,
+    /// Last stage of `effective_old` when it was an empty interrupted stage, used when uncommitted
+    /// edits from its worktree are carried over into this resume.
+    pub carried_over_stage: Option<LastStageInfo>,
     pub exhausted: HashMap<String, ExhaustedAgent>,
     pub ended_out_of_usage: Option<(String, String, Option<i64>)>,
     pub out_of_usage_passed: bool,
@@ -92,7 +95,22 @@ pub(crate) fn followup_guard_task(
 
 impl ResumePlan {
     pub(crate) fn make_previous(&self, accept_passed: bool) -> PreviousRun {
-        match &self.last_stage {
+        self.make_previous_with_carry(accept_passed, false)
+    }
+
+    pub(crate) fn make_previous_with_carry(
+        &self,
+        accept_passed: bool,
+        carried_over: bool,
+    ) -> PreviousRun {
+        let picked = if carried_over {
+            self.carried_over_stage
+                .as_ref()
+                .or(self.last_stage.as_ref())
+        } else {
+            self.last_stage.as_ref()
+        };
+        match picked {
             Some(last) => PreviousRun {
                 name: last.name.clone(),
                 outcome: Outcome {
@@ -573,23 +591,65 @@ fn find_origin_base(root: &Path, old: &Value, old_id: &str) -> Option<String> {
     oldest_base
 }
 
-fn is_empty_blocked_stage(stage: &Value) -> bool {
-    stage["could_not_work"].as_bool() == Some(true)
-        || (stage["files"].as_u64() == Some(0)
-            && (stage["out_of_usage"].as_bool() == Some(true)
-                || stage["needs_sign_in"].as_bool() == Some(true)))
+fn is_empty_interrupted_stage(stage: &Value) -> bool {
+    stage["interrupted"].as_bool() == Some(true)
+        && stage["files"].as_u64() == Some(0)
+        && stage["tool_calls"].as_u64() == Some(0)
 }
 
-/// Last stage that is not a could-not-work, out-of-usage, or needs-sign-in stage, walking back
-/// through `resumed_from` while a run has only such stages (or none). When every stage found is
-/// of that kind, falls back to the last stage of `effective_old`.
-///
-/// Returns `(stage, log_dir, carried_between, logs_pruned)`.
+fn is_empty_blocked_stage(stage: &Value) -> bool {
+    // One that used tools before its error did look at the task.
+    let used_tools = stage["tool_calls"].as_u64().is_some_and(|n| n > 0)
+        && stage["out_of_usage"].as_bool() != Some(true)
+        && stage["needs_sign_in"].as_bool() != Some(true);
+    (stage["could_not_work"].as_bool() == Some(true) && !used_tools)
+        || (stage["files"].as_u64() == Some(0)
+            && (stage["out_of_usage"].as_bool() == Some(true)
+                || stage["needs_sign_in"].as_bool() == Some(true)
+                || (stage["interrupted"].as_bool() == Some(true)
+                    && stage["tool_calls"].as_u64() == Some(0))))
+}
+
+struct PrevStage {
+    stage: Value,
+    log_dir: PathBuf,
+    carried_since: bool,
+    pruned: bool,
+    worked: bool,
+}
+
+fn last_stage_info(log_dir: &Path, s: &Value, carried_since: bool, worked: bool) -> LastStageInfo {
+    let name = s["agent"].as_str().unwrap_or("previous agent").to_string();
+    let (stdout, stderr) = read_old_stage_log(log_dir, s);
+    let clean_finish = is_clean_normal_stage(s);
+    let out_of_usage = s["out_of_usage"].as_bool() == Some(true);
+    LastStageInfo {
+        name,
+        stdout,
+        stderr,
+        clean_finish,
+        out_of_usage,
+        how: s["how"]
+            .as_str()
+            .filter(|h| !clean_finish && *h != "finished")
+            .map(str::to_string),
+        changed: (!carried_since)
+            .then(|| s["changed_paths"].as_str().map(str::to_string))
+            .flatten(),
+        error_text: s["error_text"].as_str().map(str::to_string),
+        worked,
+    }
+}
+
+/// Last stage that is not a could-not-work, out-of-usage, needs-sign-in, or empty interrupted
+/// stage (unless uncommitted changes were carried over from it), walking back through
+/// `resumed_from` while a run has only such stages (or none). When every stage found is of that
+/// kind, falls back to the last stage of `effective_old`.
 fn find_previous_stage(
     root: &Path,
     effective_old: &Value,
     effective_id: &str,
-) -> Option<(Value, PathBuf, bool, bool)> {
+) -> Option<PrevStage> {
     let mut cur = effective_old.clone();
     let mut cur_id = effective_id.to_string();
     let mut carried_between = false;
@@ -597,9 +657,17 @@ fn find_previous_stage(
     seen.insert(cur_id.clone());
     loop {
         if let Some(stages) = cur["stages"].as_array() {
-            if let Some(s) = stages.iter().rev().find(|s| !is_empty_blocked_stage(s)) {
+            if let Some(s) = stages.iter().rev().find(|s| {
+                !is_empty_blocked_stage(s) || (carried_between && is_empty_interrupted_stage(s))
+            }) {
                 let pruned = cur["logs_pruned"].as_bool() == Some(true);
-                return Some((s.clone(), root.join(&cur_id), carried_between, pruned));
+                return Some(PrevStage {
+                    stage: s.clone(),
+                    log_dir: root.join(&cur_id),
+                    carried_since: carried_between,
+                    pruned,
+                    worked: true,
+                });
             }
         }
         if cur["carried_over"].as_bool() == Some(true) {
@@ -625,7 +693,13 @@ fn find_previous_stage(
     }
     let last = effective_old["stages"].as_array().and_then(|s| s.last())?;
     let pruned = effective_old["logs_pruned"].as_bool() == Some(true);
-    Some((last.clone(), root.join(effective_id), false, pruned))
+    Some(PrevStage {
+        stage: last.clone(),
+        log_dir: root.join(effective_id),
+        carried_since: false,
+        pruned,
+        worked: !is_empty_blocked_stage(last),
+    })
 }
 
 /// Walk all stages in order like the live relay loop: set by an out-of-usage stage, cleared by a
@@ -1031,30 +1105,17 @@ pub(crate) fn prepare(
     let stages = effective_old["stages"].as_array().map(Vec::as_slice);
     let has_stage = stages.is_some_and(|s| !s.is_empty());
     let prev_stage = find_previous_stage(root, &effective_old, effective_id);
-    let report_gone = prev_stage.as_ref().is_some_and(|(_, _, _, pruned)| *pruned);
-    let last_stage = prev_stage.map(|(s, log_dir, carried_since, _)| {
-        let name = s["agent"].as_str().unwrap_or("previous agent").to_string();
-        let (stdout, stderr) = read_old_stage_log(&log_dir, &s);
-        let clean_finish = is_clean_normal_stage(&s);
-        let out_of_usage = s["out_of_usage"].as_bool() == Some(true);
-        let empty_blocked = is_empty_blocked_stage(&s);
-        LastStageInfo {
-            name,
-            stdout,
-            stderr,
-            clean_finish,
-            out_of_usage,
-            how: s["how"]
-                .as_str()
-                .filter(|h| !clean_finish && *h != "finished")
-                .map(str::to_string),
-            changed: (!carried_since)
-                .then(|| s["changed_paths"].as_str().map(str::to_string))
-                .flatten(),
-            error_text: s["error_text"].as_str().map(str::to_string),
-            worked: !empty_blocked,
-        }
-    });
+    let report_gone = prev_stage.as_ref().is_some_and(|p| p.pruned);
+    let last_stage =
+        prev_stage.map(|p| last_stage_info(&p.log_dir, &p.stage, p.carried_since, p.worked));
+    let carried_over_stage = stages
+        .and_then(|ss| {
+            ss.iter()
+                .rev()
+                .find(|s| !is_empty_blocked_stage(s) || is_empty_interrupted_stage(s))
+        })
+        .filter(|s| is_empty_interrupted_stage(s))
+        .map(|s| last_stage_info(&root.join(effective_id), s, true, true));
     let (ended_out_of_usage, replayed_passed) = replay_out_of_usage(
         stages.unwrap_or(&[]),
         effective_old.get("out_of_usage"),
@@ -1085,6 +1146,7 @@ pub(crate) fn prepare(
         can_accept_without_agent_base: can_accept,
         has_stage,
         last_stage,
+        carried_over_stage,
         exhausted,
         ended_out_of_usage,
         out_of_usage_passed,
@@ -3814,10 +3876,96 @@ mod tests {
             "files": 0,
             "out_of_usage": true,
         })));
+        assert!(is_empty_blocked_stage(&serde_json::json!({
+            "files": 0,
+            "tool_calls": 0,
+            "interrupted": true,
+        })));
+        assert!(!is_empty_blocked_stage(&serde_json::json!({
+            "files": 0,
+            "tool_calls": 3,
+            "could_not_work": true,
+        })));
+        assert!(is_empty_blocked_stage(&serde_json::json!({
+            "files": 0,
+            "tool_calls": 3,
+            "could_not_work": true,
+            "needs_sign_in": true,
+        })));
+        assert!(!is_empty_blocked_stage(&serde_json::json!({
+            "files": 0,
+            "tool_calls": 1,
+            "interrupted": true,
+        })));
+        assert!(!is_empty_blocked_stage(&serde_json::json!({
+            "files": 1,
+            "tool_calls": 0,
+            "interrupted": true,
+        })));
+        assert!(!is_empty_blocked_stage(&serde_json::json!({
+            "files": 0,
+            "interrupted": true,
+        })));
         assert!(!is_empty_blocked_stage(&serde_json::json!({
             "files": 1,
             "out_of_usage": false,
         })));
+    }
+
+    #[test]
+    fn find_previous_stage_skips_empty_interrupted_unless_carried_over() {
+        let root = tempfile::tempdir().unwrap();
+        let a_dir = root.path().join("run-a");
+        let b_dir = root.path().join("run-b");
+        let c_dir = root.path().join("run-c");
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::create_dir_all(&b_dir).unwrap();
+        std::fs::create_dir_all(&c_dir).unwrap();
+        let a = serde_json::json!({
+            "id": "run-a",
+            "stages": [{
+                "n": 1,
+                "agent": "agy",
+                "files": 1,
+                "tool_calls": 2,
+                "how": "finished",
+            }],
+        });
+        let b = serde_json::json!({
+            "id": "run-b",
+            "resumed_from": "run-a",
+            "stages": [{
+                "n": 1,
+                "agent": "claude",
+                "files": 0,
+                "tool_calls": 0,
+                "interrupted": true,
+                "how": "stopped (SIGTERM)",
+            }],
+        });
+        std::fs::write(a_dir.join("run.json"), serde_json::to_vec(&a).unwrap()).unwrap();
+        std::fs::write(b_dir.join("run.json"), serde_json::to_vec(&b).unwrap()).unwrap();
+
+        // Without carry-over, empty interrupted stage is skipped back to `agy`.
+        let found = find_previous_stage(root.path(), &b, "run-b").unwrap();
+        assert_eq!(found.stage["agent"], "agy");
+        assert_eq!(found.log_dir, a_dir);
+        assert!(found.worked);
+        assert!(!found.carried_since);
+
+        // When a later run recorded `carried_over: true`, the interrupted stage is kept.
+        let c = serde_json::json!({
+            "id": "run-c",
+            "resumed_from": "run-b",
+            "carried_over": true,
+            "stages": [],
+        });
+        std::fs::write(c_dir.join("run.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+        let found_carried = find_previous_stage(root.path(), &c, "run-c").unwrap();
+        assert_eq!(found_carried.stage["agent"], "claude");
+        assert_eq!(found_carried.log_dir, b_dir);
+        assert!(found_carried.worked);
+        assert!(found_carried.carried_since);
     }
 
     #[test]
@@ -3847,6 +3995,7 @@ mod tests {
             can_accept_without_agent_base: false,
             has_stage: false,
             last_stage: None,
+            carried_over_stage: None,
             exhausted: HashMap::new(),
             ended_out_of_usage: None,
             out_of_usage_passed: false,

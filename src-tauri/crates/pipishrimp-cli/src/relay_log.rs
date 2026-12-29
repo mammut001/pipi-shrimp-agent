@@ -871,11 +871,18 @@ pub(crate) fn alive(run: &Value) -> Option<bool> {
     pid_alive(run)
 }
 
-/// ` --accept-timeout <2x>` when the last stage's check stopped at its limit.
+/// ` --accept-timeout <2x>` when the last stage with a check result stopped at its limit.
 pub(crate) fn accept_timeout_flag(run: &Value) -> Option<String> {
     run["stages"]
         .as_array()
-        .and_then(|s| s.last())
+        .and_then(|stages| {
+            stages.iter().rev().find(|s| {
+                s["accept_timed_out"].as_bool() == Some(true)
+                    || (s["interrupted"].as_bool() != Some(true)
+                        && s["not_checked"].as_bool() != Some(true)
+                        && s["could_not_work"].as_bool() != Some(true))
+            })
+        })
         .filter(|last| last["accept_timed_out"].as_bool() == Some(true))
         .and_then(|_| run["accept_timeout"].as_u64())
         .map(|secs| format!(" --accept-timeout {}", secs.max(1).saturating_mul(2)))
@@ -1600,6 +1607,63 @@ mod tests {
         assert_eq!(
             continue_command(&cleared).as_deref(),
             Some("Continue:  pipishrimp relay --resume relay-3-0-0")
+        );
+
+        for skipped in [
+            json!({ "interrupted": true, "accept_timed_out": false }),
+            json!({ "not_checked": true, "accept_timed_out": false }),
+            json!({ "could_not_work": true, "accept_timed_out": false }),
+        ] {
+            let after_timeout = json!({
+                "id": "relay-3-0-0",
+                "accept_timeout": 120,
+                "stages": [
+                    { "accept_timed_out": true },
+                    skipped,
+                ],
+            });
+            assert_eq!(
+                accept_timeout_flag(&after_timeout).as_deref(),
+                Some(" --accept-timeout 240"),
+                "{after_timeout}"
+            );
+            assert_eq!(
+                continue_command(&after_timeout).as_deref(),
+                Some("Continue:  pipishrimp relay --resume relay-3-0-0 --accept-timeout 240")
+            );
+        }
+
+        let cleared_then_interrupted = json!({
+            "id": "relay-3-0-0",
+            "accept_timeout": 120,
+            "stages": [
+                { "accept_timed_out": true },
+                { "accept_timed_out": false },
+                { "interrupted": true, "accept_timed_out": false },
+            ],
+        });
+        assert_eq!(accept_timeout_flag(&cleared_then_interrupted), None);
+
+        let only_skipped = json!({
+            "id": "relay-3-0-0",
+            "accept_timeout": 120,
+            "stages": [
+                { "interrupted": true, "accept_timed_out": false },
+            ],
+        });
+        assert_eq!(accept_timeout_flag(&only_skipped), None);
+
+        let could_not_work_timed_out = json!({
+            "id": "relay-3-0-0",
+            "accept_timeout": 120,
+            "stages": [
+                { "accept_timed_out": false },
+                { "could_not_work": true, "accept_timed_out": true },
+            ],
+        });
+        assert_eq!(
+            accept_timeout_flag(&could_not_work_timed_out).as_deref(),
+            Some(" --accept-timeout 240")
         );
     }
 

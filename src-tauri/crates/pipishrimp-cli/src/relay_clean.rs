@@ -15,7 +15,8 @@ use pipishrimp_core::external::{worktree_place, GIT_REPO_VARS};
 use serde_json::Value;
 
 use crate::relay_log::{
-    ago, alive, is_interrupted, pick_run, runs, still_running, try_runs, write_private, RunPick,
+    ago, alive, continued_as, is_interrupted, pick_run, runs, still_running, try_runs,
+    write_private, RunPick,
 };
 use crate::relay_remote::sh_quote;
 
@@ -1033,18 +1034,45 @@ fn inside_worktree_note(
     repo: &Path,
     r: &Value,
     p: &Plan,
-    base: &str,
     cwd: Option<&Path>,
+    named: Option<&Value>,
+    continued: bool,
 ) -> Option<String> {
     let wt = p.remove_worktree.as_deref()?;
     if !cwd.is_some_and(|dir| is_inside(dir, Path::new(wt))) {
         return None;
     }
-    let then = match (p.delete_branch.is_none(), r["branch"].as_str()) {
-        (true, Some(branch)) if matches!(kept_branch_status(repo, r, base, branch), Some(None)) => {
-            format!(", then: git merge --no-edit {branch}")
+    let then = match named {
+        Some(target) => {
+            let same_run = target["id"] == r["id"];
+            let target_base = target["base"].as_str().unwrap_or("");
+            match (
+                !same_run || p.delete_branch.is_none(),
+                target["branch"].as_str(),
+            ) {
+                (true, Some(branch))
+                    if matches!(
+                        kept_branch_status(repo, target, target_base, branch),
+                        Some(None)
+                    ) =>
+                {
+                    format!(", then: git merge --no-edit {branch}")
+                }
+                _ => String::new(),
+            }
         }
-        _ => String::new(),
+        None => {
+            let base = r["base"].as_str().unwrap_or("");
+            match (p.delete_branch.is_none(), r["branch"].as_str()) {
+                (true, Some(branch))
+                    if !continued
+                        && matches!(kept_branch_status(repo, r, base, branch), Some(None)) =>
+                {
+                    format!(", then: git merge --no-edit {branch}")
+                }
+                _ => String::new(),
+            }
+        }
     };
     let checkout = if repo.ends_with(".git") {
         repo.parent().unwrap_or(repo)
@@ -1189,7 +1217,10 @@ fn report_in<W: Write>(
         let _ = writeln!(w, "{}  kept {} ({})", h.id, h.path, h.reason);
     }
     // For a single run, check all plans before removing anything in its lineage.
-    if only.is_some() {
+    if let Some(ids) = only {
+        let named = ids
+            .first()
+            .and_then(|id| all.iter().find(|r| r["id"].as_str() == Some(id.as_str())));
         let mut inside_notes = Vec::new();
         for p in &plans {
             let r: &Value = all
@@ -1199,8 +1230,7 @@ fn report_in<W: Write>(
             let Some(repo) = run_repo(r) else {
                 continue;
             };
-            let base = r["base"].as_str().unwrap_or("");
-            if let Some(note) = inside_worktree_note(&repo, r, p, base, cwd) {
+            if let Some(note) = inside_worktree_note(&repo, r, p, cwd, named.or(Some(r)), false) {
                 inside_notes.push(note);
             }
         }
@@ -1223,7 +1253,9 @@ fn report_in<W: Write>(
             continue;
         };
         let base = r["base"].as_str().unwrap_or("");
-        if let Some(note) = inside_worktree_note(&repo, r, p, base, cwd) {
+        if let Some(note) =
+            inside_worktree_note(&repo, r, p, cwd, None, continued_as(all, r).is_some())
+        {
             let _ = writeln!(w, "{note}");
             inside_ids.push(&p.id);
             continue;
@@ -2964,5 +2996,140 @@ mod tests {
         assert!(dtext.contains(&expected_unmerged), "{dtext}");
         assert!(wa.exists());
         assert!(!wb.exists() && !wc.exists());
+    }
+
+    #[test]
+    fn inside_worktree_note_uses_named_branch_and_omits_then_when_continued() {
+        let r = tempfile::tempdir().unwrap();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        g(r.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(r.path().join("f.txt"), "base\n").unwrap();
+        g(r.path(), &["add", "f.txt"]);
+        g(r.path(), &["commit", "-q", "-m", "base"]);
+
+        let w1 = wt_parent.path().join("w1");
+        let w2 = wt_parent.path().join("w2");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-0-0",
+                w1.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(w1.join("a.txt"), "round1\n").unwrap();
+        g(&w1, &["add", "a.txt"]);
+        g(&w1, &["commit", "-q", "-m", "round1"]);
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/2-0-0",
+                w2.to_str().unwrap(),
+                "relay/1-0-0",
+            ],
+        );
+        std::fs::write(w2.join("b.txt"), "round2\n").unwrap();
+        g(&w2, &["add", "b.txt"]);
+        g(&w2, &["commit", "-q", "-m", "round2"]);
+
+        let base = String::from_utf8(
+            Command::new("git")
+                .current_dir(r.path())
+                .args(["rev-parse", "main"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let old = now().saturating_sub(10 * 86_400);
+        let r1 = serde_json::json!({
+            "id": "relay-1-0-0",
+            "repo": r.path().display().to_string(),
+            "base": base,
+            "branch": "relay/1-0-0",
+            "worktree": w1.display().to_string(),
+            "finished": true,
+            "accepted": false,
+            "started": old,
+        });
+        let r2 = serde_json::json!({
+            "id": "relay-2-0-0",
+            "resumed_from": "relay-1-0-0",
+            "repo": r.path().display().to_string(),
+            "base": base,
+            "branch": "relay/2-0-0",
+            "worktree": w2.display().to_string(),
+            "finished": true,
+            "accepted": false,
+            "started": old + 1,
+        });
+        std::fs::create_dir_all(root.path().join("relay-1-0-0")).unwrap();
+        std::fs::create_dir_all(root.path().join("relay-2-0-0")).unwrap();
+        std::fs::write(
+            root.path().join("relay-1-0-0/run.json"),
+            serde_json::to_vec(&r1).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("relay-2-0-0/run.json"),
+            serde_json::to_vec(&r2).unwrap(),
+        )
+        .unwrap();
+
+        let all = runs(root.path());
+        let checkout = shell_word(&top_level(r.path().to_path_buf()));
+
+        // `relay-clean relay-2-0-0` while inside `relay-1-0-0`'s worktree names `relay/2-0-0`.
+        let mut named_out = Vec::new();
+        let ncode = report_in(
+            &mut named_out,
+            root.path(),
+            &all,
+            Some(&["relay-2-0-0".to_string(), "relay-1-0-0".to_string()]),
+            &[],
+            DEFAULT_DAYS,
+            false,
+            Some(&w1),
+        );
+        assert_eq!(ncode, 0);
+        let ntext = String::from_utf8(named_out).unwrap();
+        assert!(
+            ntext.contains(&format!(
+                "relay-1-0-0: you are inside its worktree. Go to your checkout first: cd {checkout}, then: git merge --no-edit relay/2-0-0"
+            )),
+            "{ntext}"
+        );
+        assert!(
+            !ntext.contains("git merge --no-edit relay/1-0-0"),
+            "{ntext}"
+        );
+
+        // `--days` while inside `relay-1-0-0`'s worktree omits `, then:` because `relay-2-0-0`
+        // continues it.
+        let mut days_out = Vec::new();
+        let dcode = run_in_with_cwd(&mut days_out, root.path(), &[], 3, false, Some(&w1));
+        assert_eq!(dcode, 0);
+        let dtext = String::from_utf8(days_out).unwrap();
+        let line = dtext
+            .lines()
+            .find(|l| l.starts_with("relay-1-0-0: you are inside its worktree."))
+            .unwrap_or_else(|| panic!("{dtext}"));
+        assert_eq!(
+            line,
+            format!(
+                "relay-1-0-0: you are inside its worktree. Go to your checkout first: cd {checkout}"
+            )
+        );
     }
 }
