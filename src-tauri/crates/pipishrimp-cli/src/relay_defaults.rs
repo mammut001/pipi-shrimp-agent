@@ -1,7 +1,7 @@
 //! Default chain picking and input guards for bare `pipishrimp relay` calls.
 
 use crate::{relay, relay_log};
-use pipishrimp_core::external::scan;
+use pipishrimp_core::external::{scan, Found};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -94,46 +94,42 @@ fn set_aside_agents(all: &[Value], now_secs: i64) -> HashSet<String> {
     out
 }
 
-/// The first agent in `FALLBACK_ORDER` that is installed with an unattended mode, is not in
-/// `tried`, and is neither out of usage nor recently found not signed in.
-pub fn untried_agent(
+/// The next installed agent in `pick_chain`'s order whose binary is not in `tried` and that is
+/// neither recorded as out of usage (with a future `resets_at`) nor marked out of usage by
+/// `is_exhausted`. Agents recently recorded as not signed in stay last, not left out.
+pub fn next_agent(
     path_var: &OsStr,
     log_root: Option<&Path>,
+    repo: &Path,
     tried: &[&str],
+    is_exhausted: impl Fn(&str) -> bool,
     now_secs: i64,
-) -> Option<String> {
+) -> Option<PickedAgent> {
     let found = scan(path_var);
     let all = log_root.map(relay_log::runs).unwrap_or_default();
-    let set_aside = set_aside_agents(&all, now_secs);
-    FALLBACK_ORDER
-        .iter()
-        .find(|&&binary| {
-            !tried.contains(&binary)
-                && !set_aside.contains(binary)
-                && found
-                    .iter()
-                    .any(|f| f.agent.binary == binary && f.agent.unattended.is_some())
-                && relay::resolve_chain(&[binary.to_string()], &found).is_ok()
+    let exhausted = exhausted_agents(&all, now_secs);
+    ordered_candidates(&found, &all, repo, now_secs)
+        .into_iter()
+        .find(|p| {
+            let bin = chain_binary(&p.spec);
+            !tried.contains(&bin) && !exhausted.contains(bin) && !is_exhausted(&p.spec)
         })
-        .map(|binary| binary.to_string())
 }
 
-/// Choose up to two agents when `--chain` is omitted:
+/// Ordered candidate agents for `pick_chain` and `next_agent`:
 /// 1. newest qualifying run of this repository
 /// 2. newest qualifying run in any repository in the same data directory
 /// 3. installed agents with an unattended mode in `FALLBACK_ORDER`
 ///
 /// Keeps the first entry per binary, drops entries not on PATH or refused by `resolve_chain`,
-/// moves agents whose newest stage is out of usage with a future `resets_at`, or failed less
-/// than 24 hours ago because the agent was not signed in, to the end, and takes the first two.
-pub fn pick_chain(
-    path_var: &OsStr,
-    log_root: Option<&Path>,
+/// and moves agents whose newest stage is out of usage with a future `resets_at`, or failed
+/// less than 24 hours ago because the agent was not signed in, to the end.
+fn ordered_candidates(
+    found: &[Found],
+    all: &[Value],
     repo: &Path,
     now_secs: i64,
-) -> Result<Vec<PickedAgent>, String> {
-    let found = scan(path_var);
-    let all = log_root.map(relay_log::runs).unwrap_or_default();
+) -> Vec<PickedAgent> {
     let mut here = relay_log::Here::new(repo);
 
     let mut raw: Vec<PickedAgent> = Vec::new();
@@ -173,21 +169,33 @@ pub fn pick_chain(
             continue;
         }
         let one = std::slice::from_ref(&entry.spec);
-        if relay::resolve_chain(one, &found).is_ok() {
+        if relay::resolve_chain(one, found).is_ok() {
             seen.insert(bin.to_string());
             candidates.push(entry);
         }
     }
 
+    let set_aside = set_aside_agents(all, now_secs);
+    candidates.sort_by_key(|p| set_aside.contains(chain_binary(&p.spec)));
+    candidates
+}
+
+/// Choose up to two agents when `--chain` is omitted, using `ordered_candidates`.
+pub fn pick_chain(
+    path_var: &OsStr,
+    log_root: Option<&Path>,
+    repo: &Path,
+    now_secs: i64,
+) -> Result<Vec<PickedAgent>, String> {
+    let found = scan(path_var);
+    let all = log_root.map(relay_log::runs).unwrap_or_default();
+    let mut candidates = ordered_candidates(&found, &all, repo, now_secs);
     if candidates.is_empty() {
         return Err(format!(
             "none of the agents it can start is on PATH ({}). Install one, sign in to it, and run the same command again.",
             FALLBACK_ORDER.join(", ")
         ));
     }
-
-    let set_aside = set_aside_agents(&all, now_secs);
-    candidates.sort_by_key(|p| set_aside.contains(chain_binary(&p.spec)));
     candidates.truncate(2);
     Ok(candidates)
 }
@@ -459,9 +467,9 @@ mod tests {
     }
 
     #[test]
-    fn agents_not_signed_in_move_to_end_for_a_day_and_an_untried_one_is_named() {
+    fn agents_not_signed_in_move_to_end_for_a_day_and_next_agent_follows_pick_order() {
         let bin = tempfile::tempdir().unwrap();
-        for name in ["agy", "cursor-agent", "claude"] {
+        for name in ["agy", "cursor-agent", "grok", "claude"] {
             fake_agent(bin.path(), name);
         }
         let repo = tempfile::tempdir().unwrap();
@@ -474,10 +482,11 @@ mod tests {
                 "id": "relay-1-0-0", "started": 1000, "ended": 1100, "finished": true,
                 "accepted": false, "chain_from": "picked",
                 "repo": repo.path().display().to_string(),
-                "chain": ["agy", "cursor-agent"],
+                "chain": ["agy", "cursor-agent", "grok"],
                 "stages": [
                     { "agent": "agy", "needs_sign_in": true },
                     { "agent": "cursor-agent", "needs_sign_in": true },
+                    { "agent": "grok", "out_of_usage": true, "resets_at": 5000 },
                 ],
             }),
         );
@@ -487,26 +496,43 @@ mod tests {
             picked.iter().map(|p| p.spec.as_str()).collect::<Vec<_>>(),
             vec!["claude", "agy"]
         );
+        // Recorded out-of-usage (grok) is left out; signed-out cursor-agent still comes last.
         assert_eq!(
-            untried_agent(
+            next_agent(
                 bin.path().as_os_str(),
                 Some(logs.path()),
-                &["agy", "cursor-agent"],
-                2000
+                repo.path(),
+                &["claude", "agy"],
+                |_| false,
+                2000,
             )
-            .as_deref(),
-            Some("claude")
+            .map(|p| p.spec),
+            Some("cursor-agent".to_string())
         );
+        // Once every non-exhausted agent is tried (or marked exhausted now), none is left.
         assert_eq!(
-            untried_agent(
+            next_agent(
                 bin.path().as_os_str(),
                 Some(logs.path()),
-                &["agy", "claude"],
-                2000
+                repo.path(),
+                &["claude", "agy", "cursor-agent"],
+                |_| false,
+                2000,
             ),
             None
         );
-        // A day later they are back in the usual order.
+        assert_eq!(
+            next_agent(
+                bin.path().as_os_str(),
+                Some(logs.path()),
+                repo.path(),
+                &["claude", "agy"],
+                |s| s == "cursor-agent",
+                2000,
+            ),
+            None
+        );
+        // A day later signed-out agents are back in the usual order.
         let picked = pick_chain(
             bin.path().as_os_str(),
             Some(logs.path()),
@@ -517,6 +543,67 @@ mod tests {
         assert_eq!(
             picked.iter().map(|p| p.spec.as_str()).collect::<Vec<_>>(),
             vec!["agy", "cursor-agent"]
+        );
+    }
+
+    #[test]
+    fn next_agent_prefers_typed_runs_before_fallback_order() {
+        let bin = tempfile::tempdir().unwrap();
+        for name in ["agy", "cursor-agent", "grok", "claude"] {
+            fake_agent(bin.path(), name);
+        }
+        let repo_a = tempfile::tempdir().unwrap();
+        let repo_b = tempfile::tempdir().unwrap();
+        init_repo(repo_a.path());
+        init_repo(repo_b.path());
+        let logs = tempfile::tempdir().unwrap();
+        write_run(
+            logs.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 100, "finished": true, "accepted": true,
+                "repo": repo_b.path().display().to_string(),
+                "chain": ["grok:grok-4.7"],
+                "stages": [],
+            }),
+        );
+        write_run(
+            logs.path(),
+            "relay-2-0-0",
+            json!({
+                "id": "relay-2-0-0", "started": 200, "finished": true, "accepted": true,
+                "repo": repo_a.path().display().to_string(),
+                "chain": ["claude:sonnet"],
+                "stages": [],
+            }),
+        );
+        assert_eq!(
+            next_agent(
+                bin.path().as_os_str(),
+                Some(logs.path()),
+                repo_a.path(),
+                &["agy", "cursor-agent"],
+                |_| false,
+                1000,
+            ),
+            Some(PickedAgent {
+                spec: "claude:sonnet".into(),
+                source: SOURCE_HERE,
+            })
+        );
+        assert_eq!(
+            next_agent(
+                bin.path().as_os_str(),
+                Some(logs.path()),
+                repo_a.path(),
+                &["agy", "cursor-agent", "claude"],
+                |_| false,
+                1000,
+            ),
+            Some(PickedAgent {
+                spec: "grok:grok-4.7".into(),
+                source: SOURCE_OTHER,
+            })
         );
     }
 

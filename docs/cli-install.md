@@ -393,8 +393,10 @@ is signed in; relay uses each tool's own login.
 
 No API key or provider setup is needed: the agents use their own logins. Both `--chain` and `--accept` are optional:
 without `--chain`, relay picks up to two agents (from your last qualifying run here, another repository, or installed
-agents in order `agy`, `cursor-agent`, `grok`, `claude`); without `--accept`, no check runs and a normal finish with
-changes exits 3 (`Finished, NOT CHECKED`).
+agents in order `agy`, `cursor-agent`, `grok`, `claude`). If none of them could work (no file changed and no normal
+finish), relay goes on by itself with the remaining installed agents in that same order (leaving out any known to be
+out of usage, and trying any recorded as not signed in last) until one works or none is left; without `--accept`, no
+check runs and a normal finish with changes exits 3 (`Finished, NOT CHECKED`).
 
 ```bash
 pipishrimp relay "fix the failing test in calc.py"

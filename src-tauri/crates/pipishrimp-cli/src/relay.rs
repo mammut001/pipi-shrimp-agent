@@ -1135,13 +1135,6 @@ fn needs_sign_in(reason: &str, agent: &str) -> bool {
         || (agent == "claude" && low.contains("please run /login"))
 }
 
-/// Printed before the Continue line when an untried agent is installed.
-fn note_untried<W: Write>(w: &mut W, note: &Option<String>) {
-    if let Some(line) = note {
-        let _ = writeln!(w, "{line}");
-    }
-}
-
 /// [`reason_hint`], asking `is_set` about the variables of the session relay runs in.
 fn reason_hint_with(
     reason: &str,
@@ -3119,6 +3112,46 @@ fn could_not_work_label(chain: &[(&Found, Option<String>)], idx: usize, binary: 
     binary.to_string()
 }
 
+fn join_and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first, last] => format!("{first} and {last}"),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn next_picked_agent<'a>(
+    found: &'a [Found],
+    path_var: &OsStr,
+    opts: &RelayOptions,
+    chain: &[(&Found, Option<String>)],
+    exhausted: &HashMap<String, ExhaustedAgent>,
+    clock: &WaitClock<'_>,
+) -> Option<(&'a Found, Option<String>, String)> {
+    let tried: Vec<&str> = chain.iter().map(|(f, _)| f.agent.binary).collect();
+    let now = (clock.now_secs)();
+    let next = crate::relay_defaults::next_agent(
+        path_var,
+        opts.log_root.as_deref(),
+        &opts.repo,
+        &tried,
+        |spec| {
+            let (bin, model) = match spec.split_once(':') {
+                Some((n, m)) => (n.trim(), Some(m.trim()).filter(|m| !m.is_empty())),
+                None => (spec.trim(), None),
+            };
+            !is_usable_now(bin, model, exhausted, clock, now)
+        },
+        now,
+    )?;
+    let (f, model) = resolve_chain(std::slice::from_ref(&next.spec), found)
+        .ok()?
+        .into_iter()
+        .next()?;
+    Some((f, model, next.spec))
+}
+
 fn run_inner<W: Write>(
     w: &mut W,
     path_var: &OsStr,
@@ -3200,13 +3233,15 @@ fn run_inner_with_resume<W: Write>(
         None => None,
     };
     let found = scan(path_var);
-    let chain = match resolve_chain(&opts.chain, &found) {
+    let mut chain = match resolve_chain(&opts.chain, &found) {
         Ok(c) => c,
         Err(e) => {
             let _ = writeln!(w, "relay: {e}");
             return 2;
         }
     };
+    let mut chain_specs = opts.chain.clone();
+    let picked_chain = opts.chain_from.as_deref() == Some("picked");
     let mut reviews = match &opts.review {
         Some(spec) => match resolve_chain(std::slice::from_ref(spec), &found) {
             Ok(mut one) => one
@@ -3551,8 +3586,8 @@ fn run_inner_with_resume<W: Write>(
     let mut log = opts.log_root.as_deref().and_then(|root| {
         let mut meta = json!({
             "task": opts.task,
-            "chain": opts.chain,
-            "chain_from": if opts.chain_from.as_deref() == Some("picked") { "picked" } else { "typed" },
+            "chain": chain_specs,
+            "chain_from": if picked_chain { "picked" } else { "typed" },
             "accept": if opts.unchecked { serde_json::Value::Null } else { json!(opts.accept) },
             "accept_timeout": opts.accept_timeout.as_secs(),
             "stage_timeout": opts.stage_timeout.as_secs(),
@@ -4056,6 +4091,8 @@ fn run_inner_with_resume<W: Write>(
         wt.restore_all();
     }
     let mut some_stage_worked = false;
+    // The same without work carried over from an earlier run.
+    let mut worked_in_this_run = false;
     // The section about a review's findings in the prompts of the round that works on them.
     let mut review_section = resume
         .as_ref()
@@ -4170,6 +4207,36 @@ fn run_inner_with_resume<W: Write>(
             }
         }
         if index >= chain.len() {
+            let can_extend = picked_chain
+                && accepted_commit.is_none()
+                && last_taken
+                && !worked_in_this_run
+                && !could_not_work.is_empty();
+            let next = if can_extend {
+                next_picked_agent(&found, path_var, opts, &chain, &exhausted, clock)
+            } else {
+                None
+            };
+            if let Some((f, model, spec)) = next {
+                let failed: Vec<String> = could_not_work
+                    .iter()
+                    .map(|(i, agent, _, _)| could_not_work_label(&chain, *i, agent))
+                    .collect();
+                let _ = writeln!(
+                    w,
+                    "note: {} could not work; going on with {spec} (installed too)",
+                    join_and(&failed)
+                );
+                chain.push((f, model));
+                chain_specs.push(spec);
+                if let Some(log) = log.as_mut() {
+                    log.set("chain", json!(chain_specs));
+                }
+                repairs_done = 0;
+                current_repair = None;
+                retried = false;
+                continue;
+            }
             // With accepted work in hand, a round after a review is not worth a wait.
             if accepted_commit.is_some()
                 || !last_taken
@@ -4275,7 +4342,7 @@ fn run_inner_with_resume<W: Write>(
             let _ = writeln!(
                 w,
                 "note: skipping {} ({key} already ran out of usage)",
-                opts.chain[index]
+                chain_specs[index]
             );
             let why = match exhausted.get(key).and_then(|ex| ex.message.as_deref()) {
                 Some(msg) if !msg.is_empty() => format!("out of usage: {msg}"),
@@ -5356,6 +5423,7 @@ fn run_inner_with_resume<W: Write>(
             could_not_work.push((index, name, why, out_of_usage.is_some() || signed_out));
         } else {
             some_stage_worked = true;
+            worked_in_this_run = true;
         }
         if left_running {
             let _ = writeln!(
@@ -5591,18 +5659,28 @@ fn run_inner_with_resume<W: Write>(
         // A stall on the last usable agent is one silent run, not a result. Ending without a final
         // answer is the same kind of miss. Try that agent once more. A time limit, an ordinary
         // failure, or a usage limit is not worth another run, and one retry is the cap.
-        let is_last = chain[index + 1..].iter().all(|(later, model)| {
+        let mut is_last = chain[index + 1..].iter().all(|(later, model)| {
             let now = (clock.now_secs)();
             !is_usable_now(later.agent.binary, model.as_deref(), &exhausted, clock, now)
         });
-        let retry = is_last
-            && (outcome.stalled || ended_early)
+        let retry_kind = (outcome.stalled || ended_early)
             && !accepted
             && !stage_not_checked
             && !pass_shows_nothing
             && taken
             && limit.is_none()
             && !retried;
+        if is_last
+            && retry_kind
+            && picked_chain
+            && last_taken
+            && !worked_in_this_run
+            && !could_not_work.is_empty()
+            && next_picked_agent(&found, path_var, opts, &chain, &exhausted, clock).is_some()
+        {
+            is_last = false;
+        }
+        let retry = is_last && retry_kind;
         if retry {
             let why = if ended_early {
                 "ended without a final answer"
@@ -5742,34 +5820,6 @@ fn run_inner_with_resume<W: Write>(
                 out || signed_out
             })
     };
-    // Every agent of a picked chain was not signed in: name one that was not tried.
-    let all_signed_out = !accepted
-        && opts.chain_from.as_deref() == Some("picked")
-        && !stage_sign_ins.is_empty()
-        && stage_sign_ins.iter().all(|(_, signed_out)| *signed_out)
-        && chain.iter().all(|(c, _)| {
-            stage_sign_ins
-                .iter()
-                .any(|(agent, _)| *agent == c.agent.binary)
-        });
-    let untried = log
-        .as_ref()
-        .and_then(|l| l.id())
-        .filter(|_| all_signed_out)
-        .and_then(|id| {
-            let tried: Vec<&str> = chain.iter().map(|(c, _)| c.agent.binary).collect();
-            crate::relay_defaults::untried_agent(
-                path_var,
-                opts.log_root.as_deref(),
-                &tried,
-                (clock.now_secs)(),
-            )
-            .map(|agent| {
-                format!(
-                    "Not tried: {agent} is installed too. Go on with it: pipishrimp relay --resume {id} --detach --chain {agent}"
-                )
-            })
-        });
     if accepted {
         if base_passes {
             cautions.push(
@@ -5968,7 +6018,6 @@ fn run_inner_with_resume<W: Write>(
                 );
             }
             note_log(w, &log);
-            note_untried(w, &untried);
             note_continue(w, &log);
             return 1;
         }
@@ -6006,7 +6055,6 @@ fn run_inner_with_resume<W: Write>(
                 }
             }
             note_log(w, &log);
-            note_untried(w, &untried);
             if all_out_or_signed_out {
                 note_continue_or_wait(w, &log, opts, &exhausted, only_waiting_left, clock);
             } else if last_nested.is_empty() && last_stage_clean {
@@ -6029,7 +6077,6 @@ fn run_inner_with_resume<W: Write>(
                 let _ = writeln!(w, "note: {caution}");
             }
             note_log(w, &log);
-            note_untried(w, &untried);
             note_continue_or_wait(w, &log, opts, &exhausted, only_waiting_left, clock);
             return 1;
         }
@@ -6045,7 +6092,6 @@ fn run_inner_with_resume<W: Write>(
             let _ = writeln!(w, "note: {caution}");
         }
         note_log(w, &log);
-        note_untried(w, &untried);
         note_continue(w, &log);
         return 1;
     }
@@ -6128,7 +6174,6 @@ fn run_inner_with_resume<W: Write>(
             }
         }
         note_log(w, &log);
-        note_untried(w, &untried);
         note_continue_or_wait(w, &log, opts, &exhausted, only_waiting_left, clock);
         1
     } else if let Some((why, commit_failed)) = &passed_not_taken {
@@ -6143,7 +6188,6 @@ fn run_inner_with_resume<W: Write>(
             let _ = writeln!(w, "Branch and worktree were kept: {branch} ({work})");
         }
         note_log(w, &log);
-        note_untried(w, &untried);
         note_continue(w, &log);
         1
     } else if let Some((agent, how)) = &unproven {
@@ -6172,7 +6216,6 @@ fn run_inner_with_resume<W: Write>(
             }
         }
         note_log(w, &log);
-        note_untried(w, &untried);
         if no_change_followup {
             note_ask_again(w, &log);
         } else {
@@ -6195,7 +6238,6 @@ fn run_inner_with_resume<W: Write>(
             }
         }
         note_log(w, &log);
-        note_untried(w, &untried);
         if let Some(id) = log.as_ref().and_then(RunLog::id) {
             let _ = writeln!(
                 w,
@@ -6257,7 +6299,6 @@ fn run_inner_with_resume<W: Write>(
             note_change_it(w, &log);
         }
         note_log(w, &log);
-        note_untried(w, &untried);
         if no_agent_worked || ended_out_of_usage.is_some() {
             let mut line_buf = Vec::new();
             note_continue_or_wait(
@@ -17317,5 +17358,234 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             "{text2}"
         );
         assert!(!text2.contains("Ask again, more exactly:"), "{text2}");
+    }
+
+    #[test]
+    fn join_and_formats_one_two_and_three_names() {
+        assert_eq!(join_and(&[]), "");
+        assert_eq!(join_and(&["a".into()]), "a");
+        assert_eq!(join_and(&["a".into(), "b".into()]), "a and b");
+        assert_eq!(
+            join_and(&["a".into(), "b".into(), "c".into()]),
+            "a, b and c"
+        );
+    }
+
+    #[test]
+    fn picked_chain_extends_with_next_installed_agent_when_none_could_work() {
+        // With --accept: two signed-out agents, third works -> accepted and recorded in chain.
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        script(bin.path(), "agy", &fails_with(NOT_SIGNED_IN));
+        script(bin.path(), "cursor-agent", &fails_with(NOT_SIGNED_IN));
+        script(bin.path(), "claude", "echo fixed > state.txt; exit 0");
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(60));
+        o.chain_from = Some("picked".into());
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains(
+                "note: agy and cursor-agent could not work; going on with claude (installed too)"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Not tried:"), "{text}");
+        let rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(rec["chain"], json!(["agy", "cursor-agent", "claude"]));
+        assert_eq!(rec["chain_from"], "picked");
+        assert_eq!(rec["stages"].as_array().unwrap().len(), 3);
+
+        // Without --accept: same extension, exits 3 and records chain.
+        let logs_u = tempfile::tempdir().unwrap();
+        let mut ou = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(60));
+        ou.chain_from = Some("picked".into());
+        ou.unchecked = true;
+        ou.accept.clear();
+        ou.log_root = Some(logs_u.path().to_path_buf());
+        let mut out = Vec::new();
+        let code_u = run(&mut out, bin.path().as_os_str(), &ou);
+        let text_u = String::from_utf8(out).unwrap();
+        assert_eq!(code_u, 3, "{text_u}");
+        assert!(
+            text_u.contains(
+                "note: agy and cursor-agent could not work; going on with claude (installed too)"
+            ),
+            "{text_u}"
+        );
+        let rec_u = &crate::relay_log::runs(logs_u.path())[0];
+        assert_eq!(rec_u["chain"], json!(["agy", "cursor-agent", "claude"]));
+        assert_eq!(rec_u["chain_from"], "picked");
+    }
+
+    #[test]
+    fn named_chain_and_failing_check_after_work_are_not_extended() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec_dir = tempfile::tempdir().unwrap();
+        let claude_ran = rec_dir.path().join("claude_ran");
+        let r = repo();
+        script(bin.path(), "agy", &fails_with(NOT_SIGNED_IN));
+        script(bin.path(), "cursor-agent", &fails_with(NOT_SIGNED_IN));
+        script(
+            bin.path(),
+            "claude",
+            &format!(
+                "touch '{}'; echo fixed > state.txt; exit 0",
+                claude_ran.display()
+            ),
+        );
+
+        // Named chain (chain_from is None / "typed") is never extended.
+        let logs_named = tempfile::tempdir().unwrap();
+        let mut o_named = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(60));
+        o_named.log_root = Some(logs_named.path().to_path_buf());
+        let mut out = Vec::new();
+        let code_named = run(&mut out, bin.path().as_os_str(), &o_named);
+        let text_named = String::from_utf8(out).unwrap();
+        assert_eq!(code_named, 1, "{text_named}");
+        assert!(!claude_ran.exists(), "{text_named}");
+        assert!(!text_named.contains("going on with"), "{text_named}");
+        assert_eq!(
+            crate::relay_log::runs(logs_named.path())[0]["chain"],
+            json!(["agy", "cursor-agent"])
+        );
+
+        // Picked chain where one stage worked with a failing check is not extended.
+        script(
+            bin.path(),
+            "cursor-agent",
+            "echo partial > state.txt; exit 0",
+        );
+        let logs_worked = tempfile::tempdir().unwrap();
+        let mut o_worked = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(60));
+        o_worked.chain_from = Some("picked".into());
+        o_worked.log_root = Some(logs_worked.path().to_path_buf());
+        let mut out = Vec::new();
+        let code_worked = run(&mut out, bin.path().as_os_str(), &o_worked);
+        let text_worked = String::from_utf8(out).unwrap();
+        assert_eq!(code_worked, 1, "{text_worked}");
+        assert!(!claude_ran.exists(), "{text_worked}");
+        assert!(!text_worked.contains("going on with"), "{text_worked}");
+        assert_eq!(
+            crate::relay_log::runs(logs_worked.path())[0]["chain"],
+            json!(["agy", "cursor-agent"])
+        );
+    }
+
+    #[test]
+    fn picked_chain_with_all_agents_failing_names_each_once_with_no_not_tried_line() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        script(bin.path(), "agy", &fails_with(NOT_SIGNED_IN));
+        script(bin.path(), "cursor-agent", &fails_with(NOT_SIGNED_IN));
+        script(bin.path(), "claude", &fails_with(NOT_SIGNED_IN));
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(60));
+        o.chain_from = Some("picked".into());
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains(
+                "note: agy and cursor-agent could not work; going on with claude (installed too)"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("Not tried:"), "{text}");
+        let block = text
+            .split("No agent could work:")
+            .nth(1)
+            .unwrap_or_default();
+        assert_eq!(block.matches("  agy:").count(), 1, "{text}");
+        assert_eq!(block.matches("  cursor-agent:").count(), 1, "{text}");
+        assert_eq!(block.matches("  claude:").count(), 1, "{text}");
+        assert_eq!(
+            crate::relay_log::runs(logs.path())[0]["chain"],
+            json!(["agy", "cursor-agent", "claude"])
+        );
+    }
+
+    #[test]
+    fn picked_chain_out_of_usage_with_wait_for_limit_goes_on_at_once() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        let reset_at = default_now_secs() + 1800;
+        let rl = format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset_at},"rateLimitType":"five_hour"}}}}"#
+        );
+        script(bin.path(), "agy", &format!("{}\nexit 1", echo_json(&rl)));
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!("{}\nexit 1", echo_json(&rl)),
+        );
+        script(bin.path(), "claude", "echo fixed > state.txt; exit 0");
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(60));
+        o.chain_from = Some("picked".into());
+        o.wait_for_limit = Some(Duration::from_secs(7200));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            !text.contains("waiting for ") && !text.contains("usage limit to reset"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note: agy and cursor-agent could not work; going on with claude (installed too)"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            crate::relay_log::runs(logs.path())[0]["chain"],
+            json!(["agy", "cursor-agent", "claude"])
+        );
+    }
+
+    #[test]
+    fn silent_last_agent_in_picked_chain_is_not_retried_when_another_is_installed() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let grok_starts = rec.path().join("grok_starts");
+        let r = repo();
+        let init = r#"{"type":"system","subtype":"init","model":"grok-4.7"}"#;
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "echo x >> '{}'\n{}\nexit 0",
+                grok_starts.display(),
+                echo_json(init),
+            ),
+        );
+        script(bin.path(), "claude", "echo fixed > state.txt; exit 0");
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(60));
+        o.chain_from = Some("picked".into());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("ended without a final answer"), "{text}");
+        assert!(!text.contains("trying it once more"), "{text}");
+        assert!(
+            text.contains("note: grok could not work; going on with claude (installed too)"),
+            "{text}"
+        );
+        let starts = std::fs::read_to_string(&grok_starts).unwrap();
+        assert_eq!(starts.lines().count(), 1, "{starts}");
     }
 }

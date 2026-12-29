@@ -678,7 +678,7 @@ fn submodule_only_edit_reports_nothing_on_branch() {
 }
 
 #[test]
-fn two_signed_out_agents_name_untried_installed_agent() {
+fn two_signed_out_agents_go_on_with_next_installed_agent() {
     let e = Env::new();
     let rec = tempfile::tempdir().unwrap();
     let claude_ran = rec.path().join("claude_ran");
@@ -691,18 +691,23 @@ fn two_signed_out_agents_name_untried_installed_agent() {
 
     let (code, out, err) = e.run(&["relay", "fix state.txt", "--foreground"]);
     assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
-    let id = find_id(&out);
     assert!(
-        out.contains(&format!(
-            "Not tried: claude is installed too. Go on with it: pipishrimp relay --resume {id} --detach --chain claude"
-        )),
+        out.contains(
+            "note: agy and cursor-agent could not work; going on with claude (installed too)"
+        ),
         "{out}"
     );
-    assert!(!claude_ran.exists(), "claude should not have been tried");
+    assert!(!out.contains("Not tried:"), "{out}");
+    assert!(claude_ran.exists(), "claude should have been tried");
 
     let run_rec = e.latest_run_json();
+    assert_eq!(
+        run_rec["chain"],
+        serde_json::json!(["agy", "cursor-agent", "claude"]),
+        "{run_rec}"
+    );
     let stages = run_rec["stages"].as_array().unwrap();
-    assert_eq!(stages.len(), 2, "{run_rec}");
+    assert_eq!(stages.len(), 3, "{run_rec}");
     assert_eq!(stages[0]["needs_sign_in"], true, "{run_rec}");
     assert_eq!(stages[1]["needs_sign_in"], true, "{run_rec}");
 }
