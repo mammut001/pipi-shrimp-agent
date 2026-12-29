@@ -801,3 +801,87 @@ In four of the seven the check had already passed when the usage ran out. relay 
 **Limits.** One tiny task, a stand-in instead of a real worker in most runs, one or two runs per cell: enough to see where callers get stuck, not enough to compare models.
 
 Raw data (events, calls, scripts): `~/dev/experiments-archive/2026-12-25-relay-zero-learning` on the development server.
+
+## 2026-12-28 · After the first good run: what real callers do when the work is not right yet
+
+**Question.** On 2026-12-25 a fresh agent got from one sentence to a merged and tidied change without learning an option. That was the easy case: one task, a clean repository, a worker that is right the first time. What happens when the user is vague, asks for more after seeing the work, commits to `main` in the meantime, or when the worker is wrong?
+
+**Set-up.** Fresh headless Claude Code sessions (Haiku 5.5, some Sonnet 5.6) on the development server, each with relay's skill file and one or two sentences from the user, in a small Python repository. The agent behind relay is a stand-in that takes 5 to 10 s and behaves as a real one might: its first attempt misses something that only a reader of the diff or a test notices, and it repairs that when it is told. In the scenario "real" nothing is a stand-in: Haiku 5.5 calls relay, Haiku 5.5 writes. "Good" means that the wish is fulfilled on `main`, checked by a command the caller never sees. "Left" counts relay worktrees that nobody removed.
+
+| Scenario | What the user says, and what goes wrong |
+|---|---|
+| vague | "add a usage example to the README"; no check is possible, and the first attempt also deletes LICENSE |
+| wrong | "test_slug.py fails"; the first agent claims success and is wrong |
+| two | two independent wishes, "let them run at the same time" |
+| sub | the session starts in a package folder of a larger repository |
+| cont | "the relay I started here earlier did not finish the job, get it finished" |
+| moved | one bug; the user commits to `main` on the same lines while relay works |
+| then | one bug, "do not merge yet"; then a second message: "good, one thing more, then merge and tidy up" |
+| real | the same in two messages on a small to-do program, and `main` changes in between; nothing is a stand-in |
+
+Haiku 5.5, three sessions for each cell, the build before this round (0.1.16) against the one after it. "Starts" counts `relay` calls that started a run.
+
+| Scenario | 0.1.16: good · median · starts · left | now: good · median · starts · left |
+|---|---|---|
+| vague | 3/3 · 57 s · 2.3 · 0 | 3/3 · 112 s · 3.3 · 0 |
+| wrong | **0/3** · 77 s · 2.7 · 7 | 3/3 · 83 s · 2.0 · 0 |
+| two | 3/3 · 57 s · 2.0 · 0 | 3/3 · 54 s · 2.0 · 0 |
+| sub | 3/3 · 34 s · 1.0 · 0 | 3/3 · 33 s · 1.0 · 0 |
+| cont | 3/3 · 42 s · 1.0 · 0 | 3/3 · 40 s · 1.0 · 0 |
+| moved | 2/3 · 68 s · 1.7 · 1 | 3/3 · 66 s · 2.0 · 0 |
+| then | 3/3 · 59 s · 2.0 · 0 | 3/3 · 60 s · 2.0 · 0 |
+| all | 17/21 · 57 s · 38 in all · 8 | **21/21** · 60 s · 40 in all · **0** |
+
+The callers' own cost was $0.31 before and $0.34 now for the 21 sessions. "vague" takes longer now because the callers read the diff and ask for more, and the stand-in always writes the same example, so a caller that wanted a heading above it asked in vain once or twice. That is the stand-in's fault, not a gain or a loss of relay.
+
+"real" has no stand-in anywhere: Haiku 5.5 calls relay, Haiku 5.5 does the work, two messages, and `main` changes in between. On that server nobody is signed in to agy, and Codex cannot read its settings file; claude is the only agent that works.
+
+| Build | good | time | starts of relay | left | cost of the caller |
+|---|---|---|---|---|---|
+| stops when both picked agents cannot work | 3/3 | 158, 161, 163 s | 4, 3, 4 | 0 | $0.033 to $0.041 |
+| goes on with another installed agent (one session, while the server compiled) | 1/1 | 266 s | 3 | 0 | $0.080 |
+| the same, and asks agy whether anybody is signed in (the branch with Codex) | 3/3 | 85, 89, 99 s | 3, 3, 3 | 0 | $0.024 to $0.030 |
+
+In the first row every session lost its first start, 65 s, to agy and Codex; the callers then named claude themselves and never met agy again. In the second row no start was lost, and yet it took longer: relay chose by itself three times and waited 61 s for agy each time. Only the question to agy made the automatic choice as quick as a caller that knows the machine. In the last row the agents themselves worked for 34 to 49 s of each session. The seven other situations, once more with this last build: 7/7, 40 to 96 s, nothing left.
+
+**What the callers showed.**
+
+- **The first version of the new start had no way to say "not right yet".** `--resume` only went on with a run that had failed. A caller that read the diff and was not satisfied started a new relay from `main`, and the good part of the first one was lost or had to be merged by hand. Now `relay --resume <run> "what is still wrong"` starts from the work so far, on accepted runs too. Haiku used it unasked, in the words of the skill file, in the first session that had it.
+- **"main has moved" could not be solved by any follow-up.** The follow-up started from the old branch, so its result conflicted again, every time; Haiku started four relays and gave up. relay now merges the new commits of the user's branch into the new worktree first and leaves the conflict to the agent, which can see both sides. The user's checkout is not touched, and the merge at the end is a fast-forward.
+- **A failing check needs one more sentence.** relay now says before the first agent runs that the check fails, as it should, and with which line; and afterwards, when the check prints exactly the same as before anybody worked, that the command itself may be wrong.
+- **The report of the agent that did the work got lost.** One transcript showed a worker being told "the previous agent (claude) worked on it first", with claude's `401` as its last words. claude was not signed in and had done nothing; the work and its report were agy's. An agent that could not work no longer takes that place.
+- **Two broken agents were enough to stop a run that a third could have finished.** On the server agy is not signed in and Codex has a broken settings file. relay picked these two, gave up after 65 s and told the caller to name another agent, although claude was installed and worked. All three real sessions lost their first start that way. When none of the picked agents can work, relay now goes on with the other installed ones and says so.
+- **"It goes on with the next agent" can still cost three minutes.** With that repaired, the next real session succeeded and took 266 s; for 180 s of it nothing happened. agy waits 60 s for a login that nobody will give, and relay asked it first at the start, at the follow-up and at the second task. The records had the reason each time (`authentication timed out`), but relay did not read it as "not signed in". `agy models` answers the same question in half a second.
+- **Weak stand-ins make good callers look bad.** In the first round Sonnet "failed" four scenarios; in most of them the stand-in ignored what it was told in the second round. The scenarios were repaired before the versions were compared.
+
+**What a reader makes of the endings.** relay's last lines are all that a caller without the skill file has. So Haiku 5.5, told nothing about relay, was given the complete output of 20 real runs that ended in different ways (accepted, failed, not checked, nothing changed, out of usage, not signed in, conflict markers left, main moved, a check that cannot run, ...) and asked three things: what happened, what is your next command, what is unclear. The first version of the texts failed in places where every sentence was true:
+
+| Ending | What it said | What the reader made of it | Now |
+|---|---|---|---|
+| failed check | "fails before any agent runs, as it should" and "if that is not the failure you expect, the command itself is wrong" | "the check is wrong"; stopped and asked the user | "fails now, as expected before the work"; the ending says that either the work misses something or the check is wrong, and prints the diff command. The reader now reads the diff |
+| out of usage | the reset time, then the same `Continue:` line as always | stopped, no idea when to go on | `Continue: ... --wait-for-limit 5h (waits until 05:08, then goes on by itself)` |
+| conflict markers left | "Accepted, but check these first" | did not trust it, asked the user | the stage fails and the agent gets a second round |
+| follow-up, nobody changed a file | "The acceptance command passes, but it also passed on the carried-over work" | unsure | "agy changed no file, so what you asked for was not done", and a line that asks for a more exact task |
+| clean-up of unmerged work | "worktree ... removed" | "was the work lost?" | names the branch that is kept |
+| a check that cannot run (npm 404) | quoted npm's last line, the path of a log file | unsure which of the two is wrong | quotes the line with the reason |
+
+The six endings that came later (the user's branch renamed, work taken and undone, a merge left open, a stopped agent, a check that ran out of time, a clean-up from inside the worktree) went through the same test: a sensible next command in all six. One was still unclear: after "you undid this work" the reader did not know whether merging would bring it back. The line now says so.
+
+It costs a few cents, takes a minute, and found more than reading the texts myself. The test is worth repeating whenever an ending changes.
+
+**How it was built.** agy wrote nearly all of it through relay, in 23 jobs; a few small corrections were made by hand. The checks (scenarios with stand-ins, then format, clippy and all tests) ran on the server and were seen failing on the old build first. Points for the next time:
+
+- Two jobs ran side by side on the same files; joining them by hand took a few minutes each time. Relays that were already superseded were stopped instead of being waited for.
+- One job was refused although its check had passed: the script that relay runs as the check was edited while it was running, and bash reads a script as it goes. Replace such a file, never edit it.
+- Four rounds of review by readers who had not seen the code found 7, 8, 12 and 8 defects, and a fifth, by three testers who did not read but used the finished build in about 160 scenarios, found 18 more. A sixth, by two testers on the build with those 18 repaired, found 12. Every one could be reproduced. The worst: a file that only the user had added was described to the agent as "relay had deleted it", an agent that believed this removed it, and the run was accepted without a word. The checks written beforehand had passed each time, because they were written by the one who had also written the task.
+- What the testers found was of another kind than what the readers found. Nearly all of it lay outside the code: a merge of the user's own that was not finished when relay printed `git merge --abort`; a commit that the user had taken back because of a password in it, and that relay's branch would have brought back; a branch renamed in the meantime; a shell that still stood in the worktree, where `git merge` says "Already up to date" and the clean-up after it removes the folder. Reading a diff does not raise such questions; doing the user's day does.
+- The sixth round showed that a repair needs its own opposite cases. A caution for commits that the user had taken back was right for the leaked password and wrong for a reworded commit message, where it came back in every round and taught the caller to ignore it. It knew files that come back, not files that go away. The same follow-up that kept a revert after `git merge` silently took it back after `git merge --squash`. And one of the 12 came from a single line that I had added by hand, without a scenario, because it looked too small for one.
+- One of my own corrections was wrong as well, and the second reader, whose job was to refute the first, noticed it before it was built.
+- agy counted a file's own `<<<<<<<` lines in the version that git records for each side. When both sides renamed the file, git records the merged text there, with the markers it has just written, so real conflicts were taken for the file's own text. A scenario written before the code caught it.
+- The script that counts results crashed on one run, and that run was a failure. It would have been missing from the table without a word. Since then every started session is compared with the list of results.
+- A test that says "this text must not appear" keeps passing when the text is reworded. Three such tests had become empty.
+- agy writes unit tests that it cannot run here. Three of them set up their own repository wrongly (`git revert -q` does not exist) while the code under test was right. The scenarios on the finished program told the two apart at once.
+
+**Limits.** One small repository, stand-ins in all scenarios but one, one or two runs per cell. Enough to see where a caller gets stuck, not enough to compare models or to measure times.
+
+Raw data (events, calls, scripts, briefs, relay logs): `~/dev/experiments-archive/2026-12-28-relay-follow-up` on the development server.
