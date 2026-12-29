@@ -3313,7 +3313,7 @@ mod tests {
 
         git(&["checkout", "-q", "main"]);
         git(&["merge", "-q", "--no-ff", "--no-edit", "relay/r"]);
-        git(&["revert", "-q", "--no-edit", "HEAD"]);
+        git(&["revert", "-m", "1", "--no-edit", "HEAD"]);
 
         git(&["checkout", "-q", "relay/r"]);
         let BringInResult::Done(b) =

@@ -1532,6 +1532,8 @@ fn amended_start_commit_warns_and_prints_compare_line() {
     assert_eq!(run1["origin_base"].as_str(), Some(origin_base.as_str()));
 
     git_out(e.repo.path(), &["rm", "-q", "secret.txt"]);
+    std::fs::write(e.repo.path().join("more.txt"), "more\n").unwrap();
+    git_out(e.repo.path(), &["add", "more.txt"]);
     git_out(e.repo.path(), &["commit", "-q", "--amend", "--no-edit"]);
 
     e.stand_in("agy", "echo done > note.txt");
@@ -1776,7 +1778,7 @@ fn reverted_relay_work_warns_in_note_prompt_and_caution() {
         e.repo.path(),
         &["merge", "-q", "--no-ff", "--no-edit", &relay_branch],
     );
-    git_out(e.repo.path(), &["revert", "-q", "--no-edit", "HEAD"]);
+    git_out(e.repo.path(), &["revert", "-m", "1", "--no-edit", "HEAD"]);
 
     e.stand_in(
         "agy",
