@@ -1206,17 +1206,17 @@ fn broken_check_reports_before_agent_and_same_output_note() {
         "same-check",
     ]);
     assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
-    let check_line = "check:  fails before any agent runs, as it should: ModuleNotFoundError: No module named slug";
-    let same_note = "note: the check says the same as before; if that is not the failure you expect, the command itself is wrong: ModuleNotFoundError: No module named slug";
+    let check_line = "check:  fails now, as expected before the work; it says: ModuleNotFoundError: No module named slug";
+    let same_note = "note: the check says the same as before any agent worked. Read the change to see which it is: the work misses something, or the check is wrong: ModuleNotFoundError: No module named slug";
     let check_pos = out.find(check_line).expect(&out);
     let stage1_pos = out.find("stage 1").expect(&out);
     assert!(check_pos < stage1_pos, "{out}");
-    // Printed once after stage 1 (not repeated after stage 2) and once in the ending.
-    assert_eq!(out.matches(same_note).count(), 2, "{out}");
+    // Printed once, in the ending.
+    assert_eq!(out.matches(same_note).count(), 1, "{out}");
     let end_pos = out.find("No stage passed").expect(&out);
     assert!(out[end_pos..].contains(same_note), "{out}");
 
-    // Empty output prints "(it printed nothing)" and never triggers the "same" note.
+    // A check that prints nothing gets the short line and never the "same" note.
     e.stand_in("quiet-check", "exit 1");
     let (qcode, qout, qerr) = e.run(&[
         "relay",
@@ -1228,7 +1228,7 @@ fn broken_check_reports_before_agent_and_same_output_note() {
     ]);
     assert_eq!(qcode, 1, "stdout:\n{qout}\nstderr:\n{qerr}");
     assert!(
-        qout.contains("check:  fails before any agent runs, as it should: (it printed nothing)"),
+        qout.contains("check:  fails now, as expected before the work\n"),
         "{qout}"
     );
     assert!(
@@ -1236,7 +1236,7 @@ fn broken_check_reports_before_agent_and_same_output_note() {
         "{qout}"
     );
 
-    // Different output on the last check: note prints once at stage 1, NOT in the ending.
+    // Different output on the last check: no note at all.
     e.stand_in(
         "diff-last-check",
         &format!(
@@ -1253,9 +1253,11 @@ fn broken_check_reports_before_agent_and_same_output_note() {
         "diff-last-check",
     ]);
     assert_eq!(dcode, 1, "stdout:\n{dout}\nstderr:\n{derr}");
-    assert_eq!(dout.matches(same_note).count(), 1, "{dout}");
-    let dend_pos = dout.find("No stage passed").expect(&dout);
-    assert!(!dout[dend_pos..].contains(same_note), "{dout}");
+    assert!(dout.contains("No stage passed"), "{dout}");
+    assert!(
+        !dout.contains("the check says the same as before"),
+        "{dout}"
+    );
 
     // Changed failure counts do NOT count as the same output.
     let count3 = ctrl.path().join("count3");
