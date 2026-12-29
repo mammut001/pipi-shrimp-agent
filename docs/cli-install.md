@@ -657,13 +657,17 @@ this repository).
   The run works in the same repository and subdirectory, wherever you start it.
 - What else may have happened to your branch in the meantime, and what relay does about it:
   - **Renamed or deleted, or the relay started on a detached HEAD:** the branch (or commit) checked out now is
-    brought in instead, when it contains the commit the relay started from. Otherwise a note says that nothing was.
+    brought in instead, when the two have history in common. Otherwise a note says that nothing was.
   - **Another branch is checked out now:** relay still brings in the one it started from and prints the
     `git switch` that leads back to it, with the number of commits a merge here would bring along.
+  - **You merged the earlier round into another branch, which is checked out now:** that branch takes the place of
+    the one the relay started from.
   - **The start commit was amended, rebased or reset away:** a caution names the files that merging would bring
-    back, and `Compare with <branch>:` shows them.
-  - **relay's work was merged and reverted:** a follow-up starts from the reverted state; you and the agent are told
-    in which files the work is gone.
+    back or delete, and `Compare with <branch>:` shows them. A reworded or squashed commit with the same content
+    gives none.
+  - **You took relay's work (a merge or a squash merge) and undid some of it:** a follow-up starts from your state;
+    you and the agent are told in which files the work is gone. A file you only moved stays where you put it.
+  - **You took relay's work without one of its files:** that file is named, because merging adds it again.
   - **A merge, rebase, cherry-pick or revert of your own is unfinished:** relay says so and does not advise
     `git merge --abort`, which would throw it away.
   - **You committed on the relay branch from your own checkout:** the follow-up starts from that commit. Uncommitted
