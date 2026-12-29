@@ -1228,6 +1228,13 @@ async fn real_main(cli: Cli) -> i32 {
                     review_rounds: review_rounds.map_or(relay::DEFAULT_REVIEW_ROUNDS, usize::from),
                     detached: detached_child,
                 };
+                if let Some(note) = pipishrimp_cli::skill_cmd::default_home()
+                    .as_deref()
+                    .and_then(pipishrimp_cli::skill_cmd::outdated_note)
+                {
+                    println!("{note}");
+                    let _ = std::io::stdout().flush();
+                }
                 tokio::task::spawn_blocking(move || {
                     relay::run_with_stop(&mut std::io::stdout(), &path, &opts, &stop)
                 })

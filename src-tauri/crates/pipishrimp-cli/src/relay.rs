@@ -1539,6 +1539,50 @@ fn ignores_itself(dir: &std::path::Path, entry: &str) -> bool {
             .is_ok_and(|text| text.lines().any(|line| line.trim_end() == "*"))
 }
 
+const TOOL_CACHE_DIRS: [&str; 4] = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"];
+
+/// Ignored entries that only tools fill: cache directories at any depth and `*.pyc` files.
+fn is_tool_cache_path(entry: &str) -> bool {
+    (!entry.ends_with('/') && entry.ends_with(".pyc"))
+        || entry
+            .trim_end_matches('/')
+            .split('/')
+            .any(|part| TOOL_CACHE_DIRS.contains(&part))
+}
+
+/// Last non-blank line of a check's output, safe to print, at most 160 characters.
+fn last_check_line(text: &str) -> Option<String> {
+    printable(text)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(160).collect())
+}
+
+/// Normalize a check's output for comparison across runs: ignores ASCII digits and trailing
+/// blanks. Returns `None` when the output is empty or only blanks.
+fn same_check_key(text: &str) -> Option<String> {
+    let shown = printable(text);
+    if shown.trim().is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = shown
+        .lines()
+        .map(|l| {
+            l.chars()
+                .filter(|c| !c.is_ascii_digit())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    Some(lines.join("\n"))
+}
+
 /// What every worktree of a repository shares with the user's own checkout.
 struct SharedSettings {
     config: BTreeMap<String, Vec<String>>,
@@ -1899,6 +1943,175 @@ fn note_unsigned<W: Write>(w: &mut W, wt: &Worktree) {
             w,
             "relay's commits are unsigned; for one commit of your own (stops when something is staged): git diff --cached --quiet && git merge --squash {} && git commit",
             wt.branch
+        );
+    }
+}
+
+/// Current branch name of `repo`, or `None` when detached or git fails.
+fn checkout_branch(repo: &std::path::Path) -> Option<String> {
+    let out = git_checked(
+        repo,
+        &[
+            "--no-optional-locks",
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "HEAD",
+        ],
+    )?;
+    let name = out.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn head_label(repo: &std::path::Path) -> Option<String> {
+    if let Some(branch) = checkout_branch(repo) {
+        return Some(branch);
+    }
+    let sha = git_checked(
+        repo,
+        &["--no-optional-locks", "rev-parse", "--short", "HEAD"],
+    )?;
+    let sha = sha.trim();
+    (!sha.is_empty()).then(|| format!("a detached HEAD ({sha})"))
+}
+
+fn git_name_set(repo: &std::path::Path, args: &[&str]) -> Option<BTreeSet<String>> {
+    let mut full = vec!["--no-optional-locks", "-c", "core.quotepath=false"];
+    full.extend_from_slice(args);
+    let out = git_checked(repo, &full)?;
+    Some(
+        out.lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn overlapping_uncommitted(
+    repo: &std::path::Path,
+    relay_changed: &BTreeSet<String>,
+    relay_added: &BTreeSet<String>,
+) -> Vec<String> {
+    let Some(out) = git_checked(
+        repo,
+        &[
+            "--no-optional-locks",
+            "-c",
+            "core.quotepath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut hits = BTreeSet::new();
+    let mut iter = out.split('\0');
+    while let Some(entry) = iter.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' || !entry.is_char_boundary(3) {
+            continue;
+        }
+        let xy = &entry[..2];
+        let path = &entry[3..];
+        if xy == "??" {
+            if relay_added.contains(path) {
+                hits.insert(path.to_string());
+            }
+            continue;
+        }
+        if relay_changed.contains(path) {
+            hits.insert(path.to_string());
+        }
+        if matches!(bytes[0], b'R' | b'C') || matches!(bytes[1], b'R' | b'C') {
+            if let Some(orig) = iter.next() {
+                if relay_changed.contains(orig) {
+                    hits.insert(orig.to_string());
+                }
+            }
+        }
+    }
+    hits.into_iter().map(|p| printable(&p)).collect()
+}
+
+/// Read-only notes after the merge lines about what is in the user's checkout right now.
+fn note_merge_target<W: Write>(
+    w: &mut W,
+    wt: &Worktree,
+    started_on: Option<&str>,
+    normalized: Option<&str>,
+    went_back: Option<&str>,
+) {
+    if wt.bare {
+        return;
+    }
+    if let Some(started) = started_on {
+        if let Some(now) = head_label(&wt.repo) {
+            if now != started {
+                let _ = writeln!(
+                    w,
+                    "note: your checkout is on {} now; the relay started from {}",
+                    printable(&now),
+                    printable(started)
+                );
+            }
+        }
+    }
+    let from = normalized
+        .filter(|_| wt.start == wt.base)
+        .unwrap_or(&wt.base);
+    let target = went_back.unwrap_or(&wt.branch);
+    let Some(relay_changed) = git_name_set(&wt.repo, &["diff", "--name-only", from, target]) else {
+        return;
+    };
+    if let Some(started) = started_on {
+        let branch_ref = format!("refs/heads/{started}");
+        let range = format!("{}..{branch_ref}", wt.base);
+        if let Some(count_out) = git_checked(
+            &wt.repo,
+            &["--no-optional-locks", "rev-list", "--count", &range],
+        ) {
+            if let Ok(n) = count_out.trim().parse::<u64>() {
+                if n > 0 {
+                    if let Some(started_changed) =
+                        git_name_set(&wt.repo, &["diff", "--name-only", &wt.base, &branch_ref])
+                    {
+                        let both: Vec<String> = started_changed
+                            .intersection(&relay_changed)
+                            .map(|p| printable(p))
+                            .collect();
+                        if both.is_empty() {
+                            let _ = writeln!(
+                                w,
+                                "note: {} has {n} new commit(s) since the relay started",
+                                printable(started)
+                            );
+                        } else {
+                            let _ = writeln!(
+                                w,
+                                "note: {} has {n} new commit(s) since the relay started; it also changed {}, so the merge may conflict",
+                                printable(started),
+                                some_of(&both)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some(relay_added) = git_name_set(
+        &wt.repo,
+        &["diff", "--name-only", "--diff-filter=A", from, target],
+    ) else {
+        return;
+    };
+    let blocking = overlapping_uncommitted(&wt.repo, &relay_changed, &relay_added);
+    if !blocking.is_empty() {
+        let _ = writeln!(
+            w,
+            "note: your checkout has uncommitted changes in {}; git merge will refuse until they are committed or stashed",
+            some_of(&blocking)
         );
     }
 }
@@ -2794,6 +3007,11 @@ fn run_inner_with_resume<W: Write>(
         }
         _ => Vec::new(),
     };
+    let started_on: Option<String> = match &resume {
+        Some(plan) => plan.started_on.clone(),
+        None if !wt.bare => checkout_branch(&wt.repo),
+        None => None,
+    };
     let mut unrecorded = "no data directory available (set PIPI_SHRIMP_DATA_DIR)".to_string();
     let mut log = opts.log_root.as_deref().and_then(|root| {
         let mut meta = json!({
@@ -2820,6 +3038,9 @@ fn run_inner_with_resume<W: Write>(
             .trim(),
         });
         if let Some(obj) = meta.as_object_mut() {
+            if let Some(branch) = &started_on {
+                obj.insert("started_on".to_string(), json!(branch));
+            }
             if opts.unchecked {
                 obj.insert("unchecked".to_string(), json!(true));
             }
@@ -2945,6 +3166,11 @@ fn run_inner_with_resume<W: Write>(
     let mut settings_changed: Vec<String> = Vec::new();
     let mut accepted_without_agent = false;
     let mut pre_accept_passed = false;
+    // Normalized output and last non-blank line when the untouched check failed with output.
+    let mut untouched_check: Option<(String, String)> = None;
+    let mut same_check_noted = false;
+    // Last non-blank line when the most recent stage's check matched `untouched_check`.
+    let mut last_check_same: Option<String> = None;
     // The agent (and how it ended) of a last stage whose pass shows nothing: the check passed
     // before any agent ran, and this one did not finish.
     let mut unproven: Option<(&str, String)> = None;
@@ -3072,6 +3298,28 @@ fn run_inner_with_resume<W: Write>(
         let failed_untouched = resume.is_none()
             && accept_host.is_none()
             && matches!(&pre_outcome, Ok(o) if !o.cancelled && !o.timed_out && o.exit != Some(0));
+        // A check of the untouched checkout (local or remote) that ran and failed normally.
+        let pre_failed = resume.is_none()
+            && matches!(
+                &pre_outcome,
+                Ok(o) if !o.cancelled
+                    && !o.timed_out
+                    && !matches!(o.exit, None | Some(0 | 126 | 127))
+            );
+        if pre_failed {
+            if let Ok(o) = &pre_outcome {
+                let out = o.output();
+                let last = last_check_line(&out);
+                let _ = writeln!(
+                    w,
+                    "check:  fails before any agent runs, as it should: {}",
+                    last.as_deref().unwrap_or("(it printed nothing)")
+                );
+                if let (Some(key), Some(line)) = (same_check_key(&out), last) {
+                    untouched_check = Some((key, line));
+                }
+            }
+        }
         // A check that was stopped or could not run gave no answer.
         if let Ok(o) = &pre_outcome {
             if !o.cancelled && !o.timed_out && !matches!(o.exit, None | Some(126 | 127)) {
@@ -4430,6 +4678,33 @@ fn run_inner_with_resume<W: Write>(
         if let Some(note) = &reason_note {
             let _ = writeln!(w, "{note}");
         }
+        if !opts.unchecked {
+            let is_same = if files > 0
+                && !stage_accepted
+                && !accept_timed_out
+                && accept_start_error.is_none()
+                && matches!(accept_exit, Some(c) if c != 0 && c != 126 && c != 127)
+            {
+                match (&untouched_check, same_check_key(&acceptance_output)) {
+                    (Some((base_key, base_line)), Some(stage_key)) if stage_key == *base_key => {
+                        Some(base_line.clone())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            last_check_same = is_same;
+            if let Some(line) = &last_check_same {
+                if !same_check_noted {
+                    same_check_noted = true;
+                    let _ = writeln!(
+                        w,
+                        "note: the check printed the same as before any agent ran; if that is not the failure you expect, the command itself is wrong: {line}"
+                    );
+                }
+            }
+        }
         // Tool calls up to a limit, silence or a missing answer: it did work, on something.
         let cut_off_at_work = tool_calls > 0
             && out_of_usage.is_none()
@@ -4469,11 +4744,14 @@ fn run_inner_with_resume<W: Write>(
             .collect();
         let ignored_new: Vec<String> = ignored_now
             .difference(&ignored_before)
-            .filter(|entry| !caches.iter().any(|cache| entry.starts_with(cache.as_str())))
+            .filter(|entry| {
+                !caches.iter().any(|cache| entry.starts_with(cache.as_str()))
+                    && !is_tool_cache_path(entry)
+            })
             .cloned()
             .collect();
         if !ignored_new.is_empty() {
-            let shown: Vec<&str> = ignored_new.iter().take(4).map(String::as_str).collect();
+            let shown: Vec<String> = ignored_new.iter().take(4).map(|p| printable(p)).collect();
             let _ = writeln!(
                 w,
                 "note: {} ignored by .gitignore ({}{}): not on the relay branch, so `git merge` will not bring {}",
@@ -4925,6 +5203,7 @@ fn run_inner_with_resume<W: Write>(
             }
             note_change_it(w, &log);
             note_unsigned(w, &wt);
+            note_merge_target(w, &wt, started_on.as_deref(), normalized.as_deref(), None);
             note_log(w, &log);
             return 3;
         }
@@ -5052,6 +5331,13 @@ fn run_inner_with_resume<W: Write>(
         note_after_merge(w, &log);
         note_change_it(w, &log);
         note_unsigned(w, &wt);
+        note_merge_target(
+            w,
+            &wt,
+            started_on.as_deref(),
+            normalized.as_deref(),
+            went_back,
+        );
         note_log(w, &log);
         0
     } else if let (true, Some((agent, message, _))) = (last_accept_passed, &ended_out_of_usage) {
@@ -5115,6 +5401,12 @@ fn run_inner_with_resume<W: Write>(
             for line in last.trim().lines() {
                 let _ = writeln!(w, "  | {line}");
             }
+        }
+        if let Some(line) = &last_check_same {
+            let _ = writeln!(
+                w,
+                "note: the check printed the same as before any agent ran; if that is not the failure you expect, the command itself is wrong: {line}"
+            );
         }
         note_change_it(w, &log);
         note_log(w, &log);

@@ -137,6 +137,43 @@ pub fn show<W: Write>(w: &mut W) -> i32 {
     0
 }
 
+/// Managed relay skill files under [`default_bases`] whose content differs from this version.
+/// Entries that resolve to the same file are listed once. Never writes anything.
+pub fn outdated_paths(home: &Path) -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    let mut outdated = Vec::new();
+    for base in default_bases(home) {
+        let path = base.join(SKILL_DIR).join(SKILL_FILE);
+        let canon = canonical_target(&path);
+        if seen.contains(&canon) {
+            continue;
+        }
+        seen.push(canon);
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            if existing.contains(MANAGED_MARKER) && existing != RELAY_SKILL {
+                outdated.push(path);
+            }
+        }
+    }
+    outdated
+}
+
+/// Note line when one or more managed relay skill files are from another version of pipishrimp.
+pub fn outdated_note(home: &Path) -> Option<String> {
+    let paths = outdated_paths(home);
+    if paths.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = paths
+        .iter()
+        .map(|p| crate::relay::printable(&p.to_string_lossy()))
+        .collect();
+    Some(format!(
+        "note: the relay skill in {} is from another version of pipishrimp; refresh it with: pipishrimp skill install",
+        shown.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +336,52 @@ mod tests {
                 .unwrap(),
             RELAY_SKILL
         );
+    }
+
+    #[test]
+    fn outdated_note_checks_marker_and_does_not_write() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        let claude = skill_path(&home.path().join(".claude").join("skills"));
+        let agents = skill_path(&home.path().join(".agents").join("skills"));
+        assert_eq!(outdated_note(home.path()), None);
+
+        // User-owned file without marker is ignored.
+        std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        std::fs::write(&claude, "mine").unwrap();
+        assert_eq!(outdated_note(home.path()), None);
+
+        // Outdated managed file in agents is reported once and left untouched.
+        std::fs::create_dir_all(agents.parent().unwrap()).unwrap();
+        std::fs::write(&agents, "pipishrimp-managed old\n").unwrap();
+        let note = outdated_note(home.path()).unwrap();
+        assert_eq!(note.lines().count(), 1, "{note}");
+        assert!(
+            note.starts_with("note: the relay skill in ")
+                && note.contains(&agents.to_string_lossy().into_owned())
+                && note.ends_with(
+                    "is from another version of pipishrimp; refresh it with: pipishrimp skill install"
+                ),
+            "{note}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&agents).unwrap(),
+            "pipishrimp-managed old\n"
+        );
+
+        // Both outdated -> single line listing both.
+        std::fs::write(&claude, "pipishrimp-managed older\n").unwrap();
+        let both = outdated_note(home.path()).unwrap();
+        assert_eq!(both.lines().count(), 1, "{both}");
+        assert!(
+            both.contains(&claude.to_string_lossy().into_owned())
+                && both.contains(&agents.to_string_lossy().into_owned()),
+            "{both}"
+        );
+
+        // Current version -> no note.
+        std::fs::write(&claude, RELAY_SKILL).unwrap();
+        std::fs::write(&agents, RELAY_SKILL).unwrap();
+        assert_eq!(outdated_note(home.path()), None);
     }
 }

@@ -1158,3 +1158,293 @@ fn relay_clean_takes_lineage_respecting_dirty_and_refused_named_run() {
         "{gout}"
     );
 }
+
+fn current_branch(repo: &std::path::Path) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn broken_check_reports_before_agent_and_same_output_note() {
+    let e = Env::new();
+    let ctrl = tempfile::tempdir().unwrap();
+    let count = ctrl.path().join("count");
+    let count2 = ctrl.path().join("count2");
+
+    // Same failure text apart from digits and trailing blanks.
+    e.stand_in(
+        "same-check",
+        &format!(
+            "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; printf 'traceback at line %s   \\nModuleNotFoundError: No module named slug  \\n\\n' \"$n\" >&2; exit 1",
+            count.display()
+        ),
+    );
+    e.stand_in("agy", "echo first >> state.txt");
+    e.stand_in("cursor-agent", "echo second >> state.txt");
+
+    let (code, out, err) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy,cursor-agent",
+        "--accept",
+        "same-check",
+    ]);
+    assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
+    let check_line = "check:  fails before any agent runs, as it should: ModuleNotFoundError: No module named slug";
+    let same_note = "note: the check printed the same as before any agent ran; if that is not the failure you expect, the command itself is wrong: ModuleNotFoundError: No module named slug";
+    let check_pos = out.find(check_line).expect(&out);
+    let stage1_pos = out.find("stage 1").expect(&out);
+    assert!(check_pos < stage1_pos, "{out}");
+    // Printed once after stage 1 (not repeated after stage 2) and once in the ending.
+    assert_eq!(out.matches(same_note).count(), 2, "{out}");
+    let end_pos = out.find("No stage passed").expect(&out);
+    assert!(out[end_pos..].contains(same_note), "{out}");
+
+    // Empty output prints "(it printed nothing)" and never triggers the "same" note.
+    e.stand_in("quiet-check", "exit 1");
+    let (qcode, qout, qerr) = e.run(&[
+        "relay",
+        "fix state.txt quietly",
+        "--chain",
+        "agy",
+        "--accept",
+        "quiet-check",
+    ]);
+    assert_eq!(qcode, 1, "stdout:\n{qout}\nstderr:\n{qerr}");
+    assert!(
+        qout.contains("check:  fails before any agent runs, as it should: (it printed nothing)"),
+        "{qout}"
+    );
+    assert!(
+        !qout.contains("the check printed the same as before any agent ran"),
+        "{qout}"
+    );
+
+    // Different output on the last check: note prints once at stage 1, NOT in the ending.
+    e.stand_in(
+        "diff-last-check",
+        &format!(
+            "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; if [ \"$n\" -le 2 ]; then echo 'ModuleNotFoundError: No module named slug'; else echo 'AssertionError: almost'; fi; exit 1",
+            count2.display()
+        ),
+    );
+    let (dcode, dout, derr) = e.run(&[
+        "relay",
+        "fix state.txt diff last",
+        "--chain",
+        "agy,cursor-agent",
+        "--accept",
+        "diff-last-check",
+    ]);
+    assert_eq!(dcode, 1, "stdout:\n{dout}\nstderr:\n{derr}");
+    assert_eq!(dout.matches(same_note).count(), 1, "{dout}");
+    let dend_pos = dout.find("No stage passed").expect(&dout);
+    assert!(!dout[dend_pos..].contains(same_note), "{dout}");
+}
+
+#[test]
+fn merge_target_notes_user_commit_uncommitted_and_switch() {
+    let e = Env::new();
+    let start_branch = current_branch(e.repo.path());
+    let repo = e.repo.path().display().to_string();
+
+    // While the agent runs, make a commit touching state.txt on the user's branch plus an
+    // uncommitted edit to state.txt, an unrelated dirty file, and an untracked added.txt.
+    e.stand_in(
+        "agy",
+        &format!(
+            "echo fixed > state.txt; echo new > added.txt; \
+             echo user-commit > '{repo}/state.txt'; \
+             git -C '{repo}' add state.txt; \
+             git -C '{repo}' commit -q -m 'user edit'; \
+             echo user-dirty > '{repo}/state.txt'; \
+             echo unrelated > '{repo}/other.txt'; \
+             echo collide > '{repo}/added.txt'"
+        ),
+    );
+    let (code, out, err) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    assert_eq!(
+        e.latest_run_json()["started_on"].as_str(),
+        Some(start_branch.as_str())
+    );
+    assert!(
+        out.contains(&format!(
+            "note: {start_branch} has 1 new commit(s) since the relay started; it also changed state.txt, so the merge may conflict"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "note: your checkout has uncommitted changes in added.txt, state.txt; git merge will refuse until they are committed or stashed"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("other.txt"), "{out}");
+
+    // Clean checkout, switch branch during an unchecked run, then verify --resume keeps started_on.
+    let e2 = Env::new();
+    let branch2 = current_branch(e2.repo.path());
+    let repo2 = e2.repo.path().display().to_string();
+    e2.stand_in(
+        "agy",
+        &format!("echo fixed > state.txt; git -C '{repo2}' checkout -q -b moved"),
+    );
+    let (code2, out2, err2) = e2.run(&["relay", "fix state.txt switched", "--foreground"]);
+    assert_eq!(code2, 3, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert_eq!(
+        e2.latest_run_json()["started_on"].as_str(),
+        Some(branch2.as_str())
+    );
+    assert!(
+        out2.contains(&format!(
+            "note: your checkout is on moved now; the relay started from {branch2}"
+        )),
+        "{out2}"
+    );
+    let id2 = find_id(&out2).to_string();
+
+    e2.stand_in("agy", "echo fixed-again > state.txt");
+    let (code3, out3, err3) = e2.run(&["relay", "--resume", &id2]);
+    assert_eq!(code3, 3, "stdout:\n{out3}\nstderr:\n{err3}");
+    assert_eq!(
+        e2.latest_run_json()["started_on"].as_str(),
+        Some(branch2.as_str())
+    );
+    assert!(
+        out3.contains(&format!(
+            "note: your checkout is on moved now; the relay started from {branch2}"
+        )),
+        "{out3}"
+    );
+}
+
+#[test]
+fn pycache_and_tool_caches_print_no_ignored_note() {
+    let e = Env::new();
+    std::fs::write(
+        e.repo.path().join(".gitignore"),
+        "__pycache__/\n.pytest_cache/\n.mypy_cache/\n.ruff_cache/\n*.pyc\nout/\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(e.repo.path())
+            .env("HOME", e.home.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "gitignore"]);
+
+    e.stand_in(
+        "agy",
+        "echo fixed > state.txt; mkdir -p pkg/__pycache__ .pytest_cache .mypy_cache .ruff_cache; \
+         echo x > pkg/__pycache__/m.cpython-311.pyc; echo x > .pytest_cache/a; \
+         echo x > .mypy_cache/b; echo x > .ruff_cache/c; echo x > stray.pyc",
+    );
+    let (code, out, err) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(!out.contains("ignored by .gitignore"), "{out}");
+    assert!(!out.contains("check these first"), "{out}");
+
+    // Real ignored output still prints, without the cache directories.
+    e.stand_in(
+        "agy",
+        "echo fixed > state.txt; mkdir -p pkg/__pycache__ out; echo x > pkg/__pycache__/m.pyc; echo doc > out/notes.md",
+    );
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "fix state.txt with out",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(
+        out2.contains("1 new path is ignored by .gitignore (out/)"),
+        "{out2}"
+    );
+    assert!(!out2.contains("__pycache__"), "{out2}");
+}
+
+#[test]
+fn outdated_skill_warns_on_new_run_and_detached_not_resume() {
+    let e = Env::new();
+    let claude_skill = e
+        .home
+        .path()
+        .join(".claude")
+        .join("skills")
+        .join("pipishrimp-relay")
+        .join("SKILL.md");
+    std::fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
+
+    // User-owned file without marker stays silent.
+    std::fs::write(&claude_skill, "custom user skill").unwrap();
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (ucode, uout, uerr) = e.run(&["relay", "fix state.txt user skill", "--foreground"]);
+    assert_eq!(ucode, 3, "stdout:\n{uout}\nstderr:\n{uerr}");
+    assert!(!uout.contains("the relay skill in "), "{uout}");
+
+    // Managed outdated skill warns once on a new run and is never overwritten.
+    std::fs::write(&claude_skill, "pipishrimp-managed old\n").unwrap();
+    let (code, out, err) = e.run(&["relay", "fix state.txt outdated", "--foreground"]);
+    assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
+    let expected = format!(
+        "note: the relay skill in {} is from another version of pipishrimp; refresh it with: pipishrimp skill install",
+        claude_skill.display()
+    );
+    assert_eq!(out.matches(&expected).count(), 1, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&claude_skill).unwrap(),
+        "pipishrimp-managed old\n"
+    );
+
+    // Resume does not print the warning.
+    let id = find_id(&out).to_string();
+    let (rcode, rout, rerr) = e.run(&["relay", "--resume", &id]);
+    assert_eq!(rcode, 3, "stdout:\n{rout}\nstderr:\n{rerr}");
+    assert!(!rout.contains("the relay skill in "), "{rout}");
+
+    // Detached new run prints the warning once in the parent's start output.
+    let ctrl = tempfile::tempdir().unwrap();
+    let release = ctrl.path().join("release");
+    e.stand_in(
+        "agy",
+        &format!(
+            "while [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt",
+            release.display()
+        ),
+    );
+    let (dcode, dout, derr) = e.run(&["relay", "fix state.txt detached skill"]);
+    assert_eq!(dcode, 0, "stdout:\n{dout}\nstderr:\n{derr}");
+    assert_eq!(dout.matches(&expected).count(), 1, "{dout}");
+    let did = find_id(&dout).to_string();
+    std::fs::write(&release, "go").unwrap();
+    let (wcode, wout, werr) = e.run(&["relay-wait", &did, "--max", "30"]);
+    assert_eq!(wcode, 3, "stdout:\n{wout}\nstderr:\n{werr}");
+}

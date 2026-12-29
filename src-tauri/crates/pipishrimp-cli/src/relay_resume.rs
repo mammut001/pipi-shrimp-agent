@@ -52,6 +52,8 @@ pub(crate) struct ResumePlan {
     pub continued_as: Option<String>,
     /// The run resumed from had no acceptance command (it ended NOT CHECKED).
     pub from_unchecked: bool,
+    /// Branch of the user's checkout when the original run started.
+    pub started_on: Option<String>,
     /// True when the caller supplied follow-up text (`--resume <run> "<text>"`).
     pub is_followup: bool,
 }
@@ -864,6 +866,10 @@ pub(crate) fn prepare(
             || old["from_unchecked"].as_bool() == Some(true)
             || matches!(old.get("accept"), Some(Value::Null)),
         is_followup,
+        started_on: old["started_on"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
     };
     Ok((opts, plan))
 }
