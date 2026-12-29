@@ -11,7 +11,7 @@ use super::{
 use crate::relay_log;
 use pipishrimp_core::external::{run_limited, sparse_flag, tail, Outcome};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -60,8 +60,9 @@ pub(crate) struct ResumePlan {
     /// Commit an open follow-up started from when inherited by a plain resume. `None` for a fresh
     /// follow-up (which records its own start commit) and for non-follow-ups.
     pub followup_from: Option<String>,
-    /// Conflicted paths recorded in the old run's `brought_in.conflicts`.
-    pub prior_conflicts: Vec<String>,
+    /// Open conflicts recorded in the old run's `open_conflicts` (falling back to
+    /// `brought_in.conflicts` for older records).
+    pub prior_open_conflicts: Vec<OpenConflict>,
 }
 
 const FOLLOWUP_HEADING: &str = "## Asked for after looking at the work so far";
@@ -901,16 +902,7 @@ pub(crate) fn prepare(
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-        prior_conflicts: old["brought_in"]["conflicts"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        prior_open_conflicts: read_open_conflicts(&old),
     };
     Ok((opts, plan))
 }
@@ -1330,15 +1322,112 @@ pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> 
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictKind {
+    Markers,
+    BothChanged,
+    DeletedThere,
+    DeletedHere,
+}
+
+impl ConflictKind {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            ConflictKind::Markers => "markers",
+            ConflictKind::BothChanged => "both_changed",
+            ConflictKind::DeletedThere => "deleted_there",
+            ConflictKind::DeletedHere => "deleted_here",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "markers" => Some(ConflictKind::Markers),
+            "both_changed" => Some(ConflictKind::BothChanged),
+            "deleted_there" => Some(ConflictKind::DeletedThere),
+            "deleted_here" => Some(ConflictKind::DeletedHere),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenConflict {
+    pub path: String,
+    pub kind: ConflictKind,
+    pub branch: String,
+    /// Object id the merge commit holds for `path`, or `None` when absent there.
+    pub left: Option<String>,
+}
+
+pub(crate) fn open_conflicts_json(conflicts: &[OpenConflict]) -> Value {
+    Value::Array(
+        conflicts
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "path": c.path,
+                    "kind": c.kind.as_str(),
+                    "branch": c.branch,
+                    "left": c.left,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
+    if let Some(arr) = old.get("open_conflicts").and_then(Value::as_array) {
+        return arr
+            .iter()
+            .filter_map(|v| {
+                let path = v["path"].as_str().filter(|s| !s.is_empty())?.to_string();
+                let kind = ConflictKind::from_str(v["kind"].as_str()?)?;
+                let branch = v["branch"].as_str().filter(|s| !s.is_empty())?.to_string();
+                let left = match v.get("left") {
+                    Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                };
+                Some(OpenConflict {
+                    path,
+                    kind,
+                    branch,
+                    left,
+                })
+            })
+            .collect();
+    }
+    // Older run records written before `open_conflicts` existed.
+    let branch = old["brought_in"]["branch"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| old["started_on"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("the user's branch");
+    old["brought_in"]["conflicts"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|p| OpenConflict {
+                    path: p.to_string(),
+                    kind: ConflictKind::Markers,
+                    branch: branch.to_string(),
+                    left: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct BroughtIn {
     pub branch: String,
     pub commit: String,
     pub commits: u64,
     pub conflicts: Vec<String>,
-    /// Conflicted paths that had no conflict markers in their text right after the merge
-    /// (deleted on one side, binary, etc.).
-    pub conflicts_unmarked: Vec<String>,
+    /// Conflicts left for the agent, classified with the object id recorded by the merge commit.
+    pub open_conflicts: Vec<OpenConflict>,
     /// New `wt.start` (`T` for a fast-forward, or the merge commit SHA).
     pub start_commit: String,
 }
@@ -1361,7 +1450,7 @@ fn bytes_have_conflict_markers(bytes: &[u8]) -> bool {
         .any(|line| line.starts_with(b"<<<<<<< ") || line.starts_with(b">>>>>>> "))
 }
 
-pub(crate) fn has_conflict_markers(dir: &Path, rel: &str) -> bool {
+fn has_conflict_markers(dir: &Path, rel: &str) -> bool {
     let path = dir.join(rel);
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return false;
@@ -1375,12 +1464,66 @@ pub(crate) fn has_conflict_markers(dir: &Path, rel: &str) -> bool {
     bytes_have_conflict_markers(&bytes)
 }
 
-pub(crate) fn ref_has_conflict_markers(repo: &Path, rev: &str, rel: &str) -> bool {
+fn ref_has_conflict_markers(repo: &Path, rev: &str, rel: &str) -> bool {
     let spec = format!("{rev}:{rel}");
     let Some(out) = git_ok_no_optional_locks(repo, &["cat-file", "blob", &spec]) else {
         return false;
     };
     bytes_have_conflict_markers(out.as_bytes())
+}
+
+/// Look up the object id of `rel` in `rev`.
+/// Returns `Some(Some(oid))` if present, `Some(None)` if absent, or `None` if git failed.
+fn path_oid_state(repo: &Path, rev: &str, rel: &str) -> Option<Option<String>> {
+    let out = git_ok_no_optional_locks(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            rev,
+            "--",
+            rel,
+        ],
+    )?;
+    let Some(entry) = out.split('\0').find(|s| !s.is_empty()) else {
+        return Some(None);
+    };
+    let (meta, path) = entry.split_once('\t')?;
+    if path != rel {
+        return Some(None);
+    }
+    let mut parts = meta.split(' ');
+    let _mode = parts.next()?;
+    let _kind = parts.next()?;
+    let oid = parts.next()?;
+    Some(is_hex_sha(oid).then(|| oid.to_string()))
+}
+
+pub(crate) fn conflict_still_open(repo: &Path, rev: &str, conflict: &OpenConflict) -> bool {
+    match conflict.kind {
+        ConflictKind::Markers => ref_has_conflict_markers(repo, rev, &conflict.path),
+        ConflictKind::BothChanged | ConflictKind::DeletedThere | ConflictKind::DeletedHere => {
+            match path_oid_state(repo, rev, &conflict.path) {
+                Some(current) => current == conflict.left,
+                None => true,
+            }
+        }
+    }
+}
+
+pub(crate) fn filter_open_conflicts(
+    repo: &Path,
+    rev: &str,
+    conflicts: &[OpenConflict],
+) -> Vec<OpenConflict> {
+    conflicts
+        .iter()
+        .filter(|c| conflict_still_open(repo, rev, c))
+        .cloned()
+        .collect()
 }
 
 fn git_merge_cmd(dir: &Path) -> Command {
@@ -1406,6 +1549,8 @@ fn git_merge_cmd(dir: &Path) -> Command {
             "merge.autoStash=false",
             "-c",
             "merge.verifySignatures=false",
+            "-c",
+            "rerere.enabled=false",
         ]);
     c
 }
@@ -1443,9 +1588,100 @@ fn unmerged_paths(wt_path: &Path) -> Option<Vec<String>> {
     Some(set.into_iter().collect())
 }
 
-fn unmerged_has_gitlink(wt_path: &Path) -> bool {
-    git_ok_no_optional_locks(wt_path, &["ls-files", "--unmerged", "-z"])
-        .is_some_and(|out| out.split('\0').any(|e| e.starts_with("160000 ")))
+fn unmerged_info(wt_path: &Path) -> Option<(BTreeMap<String, (bool, bool)>, bool)> {
+    let out = git_ok_no_optional_locks(
+        wt_path,
+        &["-c", "core.quotepath=false", "ls-files", "--unmerged", "-z"],
+    )?;
+    let mut stages: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    let mut has_gitlink = false;
+    for entry in out.split('\0') {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with("160000 ") {
+            has_gitlink = true;
+        }
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let stage = meta.rsplit(' ').next();
+        let pair = stages.entry(path.to_string()).or_insert((false, false));
+        match stage {
+            Some("2") => pair.0 = true,
+            Some("3") => pair.1 = true,
+            _ => {}
+        }
+    }
+    Some((stages, has_gitlink))
+}
+
+fn classify_conflict(wt_path: &Path, path: &str, ours: bool, theirs: bool) -> Option<ConflictKind> {
+    match (ours, theirs) {
+        (true, true) => {
+            if has_conflict_markers(wt_path, path) {
+                Some(ConflictKind::Markers)
+            } else {
+                Some(ConflictKind::BothChanged)
+            }
+        }
+        (true, false) => Some(ConflictKind::DeletedThere),
+        (false, true) => Some(ConflictKind::DeletedHere),
+        (false, false) => has_conflict_markers(wt_path, path).then_some(ConflictKind::Markers),
+    }
+}
+
+fn stage_merge_paths(wt_path: &Path, conflicts: &[String]) -> Result<(), String> {
+    let mut add_u = git_merge_cmd(wt_path);
+    add_u.args(["add", "-u"]).args(sparse_flag(wt_path));
+    let ao = run_limited(add_u, Duration::from_secs(300), None)
+        .map_err(|e| format!("could not stage merged files: {e}"))?;
+    if ao.exit != Some(0) || ao.timed_out || ao.stalled {
+        return Err(failure_reason(&ao, 300));
+    }
+    let mut existing: Vec<&str> = Vec::new();
+    let mut missing: Vec<&str> = Vec::new();
+    for p in conflicts {
+        match std::fs::symlink_metadata(wt_path.join(p)) {
+            Ok(meta) if !meta.is_dir() => existing.push(p.as_str()),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(p.as_str()),
+            Err(_) => {}
+        }
+    }
+    for chunk in existing.chunks(100) {
+        let mut add = git_merge_cmd(wt_path);
+        add.args(["--literal-pathspecs", "add"])
+            .args(sparse_flag(wt_path))
+            .arg("--")
+            .args(chunk);
+        let o = run_limited(add, Duration::from_secs(300), None)
+            .map_err(|e| format!("could not stage conflicted files: {e}"))?;
+        if o.exit != Some(0) || o.timed_out || o.stalled {
+            return Err(failure_reason(&o, 300));
+        }
+    }
+    for chunk in missing.chunks(100) {
+        let mut rm = git_merge_cmd(wt_path);
+        rm.args([
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "--ignore-unmatch",
+            "-f",
+            "--",
+        ])
+        .args(chunk);
+        let o = run_limited(rm, Duration::from_secs(300), None)
+            .map_err(|e| format!("could not stage deleted conflicted files: {e}"))?;
+        if o.exit != Some(0) || o.timed_out || o.stalled {
+            return Err(failure_reason(&o, 300));
+        }
+    }
+    Ok(())
 }
 
 fn abort_and_restore(wt_path: &Path, start_commit: &str) {
@@ -1540,7 +1776,7 @@ pub(crate) fn bring_in_branch(
             commit: target.clone(),
             commits,
             conflicts: Vec::new(),
-            conflicts_unmarked: Vec::new(),
+            open_conflicts: Vec::new(),
             start_commit: target,
         });
     }
@@ -1564,7 +1800,7 @@ pub(crate) fn bring_in_branch(
             reason,
         };
     }
-    let (conflicts, conflicts_unmarked) = if o.exit == Some(0) {
+    let (conflicts, classified) = if o.exit == Some(0) {
         (Vec::new(), Vec::new())
     } else {
         let has_merge_head =
@@ -1587,32 +1823,22 @@ pub(crate) fn bring_in_branch(
                 reason,
             };
         }
-        if unmerged_has_gitlink(wt_path) {
+        let (stages, has_gitlink) = unmerged_info(wt_path).unwrap_or_default();
+        if has_gitlink {
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
                 branch: started_on.to_string(),
                 reason: "submodule conflict".to_string(),
             };
         }
-        let unmarked: Vec<String> = conflicts
+        let classified: Vec<(String, ConflictKind)> = conflicts
             .iter()
-            .filter(|p| !has_conflict_markers(wt_path, p))
-            .cloned()
+            .filter_map(|p| {
+                let (ours, theirs) = stages.get(p).copied().unwrap_or((false, false));
+                classify_conflict(wt_path, p, ours, theirs).map(|kind| (p.clone(), kind))
+            })
             .collect();
-        let mut add = git_merge_cmd(wt_path);
-        add.args(["add", "-A"]).args(sparse_flag(wt_path));
-        let ao = match run_limited(add, Duration::from_secs(300), None) {
-            Ok(ao) => ao,
-            Err(e) => {
-                abort_and_restore(wt_path, start_commit);
-                return BringInResult::Failed {
-                    branch: started_on.to_string(),
-                    reason: format!("could not stage conflicted files: {e}"),
-                };
-            }
-        };
-        if ao.exit != Some(0) || ao.timed_out || ao.stalled {
-            let reason = failure_reason(&ao, 300);
+        if let Err(reason) = stage_merge_paths(wt_path, &conflicts) {
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
                 branch: started_on.to_string(),
@@ -1626,7 +1852,7 @@ pub(crate) fn bring_in_branch(
                 reason: "unmerged entries remained after staging".to_string(),
             };
         }
-        (conflicts, unmarked)
+        (conflicts, classified)
     };
     let msg = if conflicts.is_empty() {
         format!("relay: bring in {commits} new commit(s) of {started_on}")
@@ -1665,12 +1891,24 @@ pub(crate) fn bring_in_branch(
             reason: "could not read merge commit hash".to_string(),
         };
     };
+    let open_conflicts = classified
+        .into_iter()
+        .map(|(path, kind)| {
+            let left = path_oid_state(wt_path, &merge_sha, &path).flatten();
+            OpenConflict {
+                path,
+                kind,
+                branch: started_on.to_string(),
+                left,
+            }
+        })
+        .collect();
     BringInResult::Done(BroughtIn {
         branch: started_on.to_string(),
         commit: target,
         commits,
         conflicts,
-        conflicts_unmarked,
+        open_conflicts,
         start_commit: merge_sha,
     })
 }

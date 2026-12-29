@@ -1842,3 +1842,401 @@ fn followup_markers_left_warns_and_plain_resume_keeps_them_without_merging() {
         "{resume_prompt}"
     );
 }
+
+#[test]
+fn followup_binary_conflict_ignored_warns_and_resolved_clears() {
+    let run_case = |resolve: bool| {
+        let e = Env::new();
+        let branch = current_branch(e.repo.path());
+        let rec = tempfile::tempdir().unwrap();
+
+        std::fs::write(e.repo.path().join("logo.png"), b"\x89PNG\x00base").unwrap();
+        git_out(e.repo.path(), &["add", "logo.png"]);
+        git_out(e.repo.path(), &["commit", "-q", "-m", "add logo"]);
+
+        e.stand_in("agy", "printf 'PNG\\000relay' > logo.png; echo fixed > state.txt");
+        let (code1, out1, err1) = e.run(&[
+            "relay",
+            "update logo and state",
+            "--chain",
+            "agy",
+            "--accept",
+            "grep -q fixed state.txt",
+        ]);
+        assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+        let id1 = find_id(&out1).to_string();
+
+        std::fs::write(e.repo.path().join("logo.png"), b"\x89PNG\x00main").unwrap();
+        git_out(e.repo.path(), &["add", "logo.png"]);
+        git_out(e.repo.path(), &["commit", "-q", "-m", "main logo"]);
+
+        let agent_script = if resolve {
+            format!(
+                "printf '%s' \"$2\" > '{0}/prompt.txt'; printf 'PNG\\000merged' > logo.png; echo done > note.txt",
+                rec.path().display()
+            )
+        } else {
+            format!(
+                "printf '%s' \"$2\" > '{0}/prompt.txt'; echo done > note.txt",
+                rec.path().display()
+            )
+        };
+        e.stand_in("agy", &agent_script);
+        let (code2, out2, err2) = e.run(&[
+            "relay",
+            "--resume",
+            &id1,
+            "finish notes",
+            "--foreground",
+            "--accept",
+            "grep -q done note.txt",
+        ]);
+        assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt.txt")).unwrap();
+        assert!(
+            prompt.contains(&format!(
+                "Check these too, git could not merge them: logo.png (relay's version is in place; {branch} also changed it)."
+            )),
+            "{prompt}"
+        );
+        let run2 = e.latest_run_json();
+        (branch, out2, run2)
+    };
+
+    let (branch, out_ignored, run_ignored) = run_case(false);
+    let caution = format!(
+        "{branch} also changed logo.png, but relay's version replaces it: compare them before merging"
+    );
+    assert!(
+        out_ignored.contains("Accepted, but check these first:"),
+        "{out_ignored}"
+    );
+    assert!(out_ignored.contains(&caution), "{out_ignored}");
+    let open = run_ignored["open_conflicts"].as_array().unwrap();
+    assert_eq!(open.len(), 1, "{run_ignored}");
+    assert_eq!(open[0]["path"], "logo.png");
+    assert_eq!(open[0]["kind"], "both_changed");
+    assert_eq!(open[0]["branch"], branch);
+    assert!(open[0]["left"].as_str().is_some(), "{run_ignored}");
+
+    let (_branch2, out_resolved, run_resolved) = run_case(true);
+    assert!(
+        !out_resolved.contains("also changed logo.png"),
+        "{out_resolved}"
+    );
+    assert!(
+        !out_resolved.contains("check these first"),
+        "{out_resolved}"
+    );
+    assert_eq!(run_resolved["open_conflicts"], serde_json::json!([]));
+}
+
+#[test]
+fn followup_delete_modify_conflicts_warn_and_record_open_conflicts() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    let rec = tempfile::tempdir().unwrap();
+
+    std::fs::write(e.repo.path().join("old.txt"), "base\n").unwrap();
+    std::fs::write(e.repo.path().join("x.txt"), "base\n").unwrap();
+    git_out(e.repo.path(), &["add", "old.txt", "x.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "add old and x"]);
+
+    e.stand_in(
+        "agy",
+        "echo relay-old > old.txt; rm x.txt; echo fixed > state.txt",
+    );
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "edit old and delete x",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+
+    git_out(e.repo.path(), &["rm", "-q", "old.txt"]);
+    std::fs::write(e.repo.path().join("x.txt"), "main-x\n").unwrap();
+    git_out(e.repo.path(), &["add", "x.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "delete old edit x"]);
+
+    e.stand_in(
+        "agy",
+        &format!(
+            "printf '%s' \"$2\" > '{0}/prompt.txt'; echo done > note.txt",
+            rec.path().display()
+        ),
+    );
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "finish notes",
+        "--foreground",
+        "--accept",
+        "grep -q done note.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    let prompt = std::fs::read_to_string(rec.path().join("prompt.txt")).unwrap();
+    assert!(
+        prompt.contains(&format!(
+            "Check these too, git could not merge them: old.txt ({branch} deleted it; relay's version is in place), x.txt (relay had deleted it; {branch}'s version is in place)."
+        )),
+        "{prompt}"
+    );
+    assert!(out2.contains("Accepted, but check these first:"), "{out2}");
+    assert!(
+        out2.contains(&format!(
+            "{branch} deleted old.txt, but it is back with relay's version"
+        )),
+        "{out2}"
+    );
+    assert!(
+        out2.contains(&format!(
+            "relay had deleted x.txt, but {branch}'s version is in place"
+        )),
+        "{out2}"
+    );
+    let run2 = e.latest_run_json();
+    let open = run2["open_conflicts"].as_array().unwrap();
+    assert_eq!(open.len(), 2, "{run2}");
+    assert_eq!(open[0]["path"], "old.txt");
+    assert_eq!(open[0]["kind"], "deleted_there");
+    assert_eq!(open[0]["branch"], branch);
+    assert!(open[0]["left"].as_str().is_some(), "{run2}");
+    assert_eq!(open[1]["path"], "x.txt");
+    assert_eq!(open[1]["kind"], "deleted_here");
+    assert_eq!(open[1]["branch"], branch);
+    assert!(open[1]["left"].as_str().is_some(), "{run2}");
+}
+
+#[test]
+fn followup_conflict_persists_across_plain_resumes_b_c_d() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    let rec = tempfile::tempdir().unwrap();
+
+    e.stand_in("agy", "echo relay > state.txt");
+    let (code_a, out_a, err_a) = e.run(&[
+        "relay",
+        "change state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
+    assert_eq!(code_a, 0, "stdout:\n{out_a}\nstderr:\n{err_a}");
+    let id_a = find_id(&out_a).to_string();
+
+    std::fs::write(e.repo.path().join("state.txt"), "user\n").unwrap();
+    git_out(e.repo.path(), &["add", "state.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "user edit"]);
+
+    // Run B: merge with markers, agent exits 1 (not finished).
+    e.stand_in("agy", "exit 1");
+    let (code_b, out_b, err_b) = e.run(&[
+        "relay",
+        "--resume",
+        &id_a,
+        "keep both",
+        "--foreground",
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
+    assert_eq!(code_b, 1, "stdout:\n{out_b}\nstderr:\n{err_b}");
+    let id_b = find_id(&out_b).to_string();
+    let run_b = e.latest_run_json();
+    let open_b = run_b["open_conflicts"].as_array().unwrap();
+    assert_eq!(open_b.len(), 1, "{run_b}");
+    assert_eq!(open_b[0]["path"], "state.txt");
+    assert_eq!(open_b[0]["kind"], "markers");
+    assert_eq!(open_b[0]["branch"], branch);
+
+    // Run C: plain resume, brought nothing in, still exits 1 (not finished).
+    let (code_c, out_c, err_c) = e.run(&[
+        "relay",
+        "--resume",
+        &id_b,
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
+    assert_eq!(code_c, 1, "stdout:\n{out_c}\nstderr:\n{err_c}");
+    let id_c = find_id(&out_c).to_string();
+    let run_c = e.latest_run_json();
+    assert!(run_c["brought_in"].is_null(), "{run_c}");
+    let open_c = run_c["open_conflicts"].as_array().unwrap();
+    assert_eq!(open_c.len(), 1, "{run_c}");
+    assert_eq!(open_c[0]["path"], "state.txt");
+    assert_eq!(open_c[0]["kind"], "markers");
+    assert_eq!(open_c[0]["branch"], branch);
+
+    // Run D: plain resume, still names state.txt in prompt and keeps the caution at the end.
+    e.stand_in(
+        "agy",
+        &format!(
+            "printf '%s' \"$2\" > '{0}/prompt_d.txt'; echo touched > note.txt",
+            rec.path().display()
+        ),
+    );
+    let (code_d, out_d, err_d) = e.run(&[
+        "relay",
+        "--resume",
+        &id_c,
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
+    assert_eq!(code_d, 0, "stdout:\n{out_d}\nstderr:\n{err_d}");
+    assert!(out_d.contains("Accepted, but check these first:"), "{out_d}");
+    assert!(
+        out_d.contains("conflict markers are still in state.txt"),
+        "{out_d}"
+    );
+    let prompt_d = std::fs::read_to_string(rec.path().join("prompt_d.txt")).unwrap();
+    assert!(
+        prompt_d.contains("state.txt")
+            && prompt_d.contains("<<<<<<<")
+            && prompt_d.contains(">>>>>>>"),
+        "{prompt_d}"
+    );
+    let run_d = e.latest_run_json();
+    assert!(run_d["brought_in"].is_null(), "{run_d}");
+    assert_eq!(run_d["open_conflicts"][0]["path"], "state.txt");
+    assert_eq!(run_d["open_conflicts"][0]["kind"], "markers");
+}
+
+#[test]
+fn followup_ignores_rerere_with_autoupdate() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    let rec = tempfile::tempdir().unwrap();
+
+    git_out(e.repo.path(), &["config", "rerere.enabled", "true"]);
+    git_out(e.repo.path(), &["config", "rerere.autoupdate", "true"]);
+
+    e.stand_in("agy", "echo relay > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "change state.txt to relay",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+    let run1 = e.latest_run_json();
+    let branch1 = run1["branch"].as_str().unwrap().to_string();
+
+    std::fs::write(e.repo.path().join("state.txt"), "user\n").unwrap();
+    git_out(e.repo.path(), &["add", "state.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "user edit"]);
+    let user_tip = git_out(e.repo.path(), &["rev-parse", "HEAD"]);
+
+    // Record a rerere resolution in .git/rr-cache without altering either branch.
+    git_out(e.repo.path(), &["checkout", "-q", "--detach", &branch1]);
+    let merge_status = Command::new("git")
+        .current_dir(e.repo.path())
+        .args(["merge", "--no-commit", "--no-ff", "--no-edit", &user_tip])
+        .status()
+        .unwrap();
+    assert!(!merge_status.success(), "expected conflict to record rerere");
+    std::fs::write(e.repo.path().join("state.txt"), "rerere-resolved\n").unwrap();
+    git_out(e.repo.path(), &["add", "state.txt"]);
+    git_out(e.repo.path(), &["commit", "--no-edit", "-q"]);
+    git_out(e.repo.path(), &["checkout", "-q", &branch]);
+    assert!(
+        e.repo.path().join(".git/rr-cache").is_dir(),
+        "rr-cache not created"
+    );
+
+    e.stand_in(
+        "agy",
+        &format!(
+            "cat state.txt > '{0}/before.txt'; printf 'user\\nrelay\\n' > state.txt",
+            rec.path().display()
+        ),
+    );
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "keep both",
+        "--foreground",
+        "--accept",
+        "grep -q user state.txt && grep -q relay state.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(
+        out2.contains(&format!(
+            "note: brought in 1 new commit(s) of {branch}; conflicts in state.txt are left for the agent to resolve"
+        )),
+        "{out2}"
+    );
+    let before = std::fs::read_to_string(rec.path().join("before.txt")).unwrap();
+    assert!(
+        before.contains("<<<<<<<") && before.contains(">>>>>>>"),
+        "{before}"
+    );
+    assert!(!before.contains("rerere-resolved"), "{before}");
+    let run2 = e.latest_run_json();
+    assert_eq!(
+        run2["brought_in"]["conflicts"],
+        serde_json::json!(["state.txt"])
+    );
+}
+
+#[test]
+fn followup_conflict_does_not_commit_post_checkout_hook_file() {
+    let e = Env::new();
+    let hooks = e.repo.path().join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\necho secret > .envrc\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    e.stand_in("agy", "echo relay > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "change state.txt to relay",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+
+    std::fs::write(e.repo.path().join("state.txt"), "user\n").unwrap();
+    git_out(e.repo.path(), &["add", "state.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "user edit"]);
+
+    e.stand_in("agy", "printf 'user\\nrelay\\n' > state.txt");
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "keep both",
+        "--foreground",
+        "--accept",
+        "grep -q user state.txt && grep -q relay state.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    let run2 = e.latest_run_json();
+    assert_eq!(
+        run2["brought_in"]["conflicts"],
+        serde_json::json!(["state.txt"])
+    );
+    let new_branch = run2["branch"].as_str().unwrap();
+    let files = git_out(
+        e.repo.path(),
+        &["log", "--name-only", "--format=", new_branch],
+    );
+    assert!(!files.contains(".envrc"), "{files}");
+    let tree = git_out(
+        e.repo.path(),
+        &["ls-tree", "-r", "--name-only", new_branch],
+    );
+    assert!(!tree.contains(".envrc"), "{tree}");
+}

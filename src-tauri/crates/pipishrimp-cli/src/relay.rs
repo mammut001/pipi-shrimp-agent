@@ -2286,12 +2286,11 @@ fn only_new_commits_caution(branch: &str) -> String {
 fn build_brought_in_note(
     wt: &Worktree,
     brought_in: Option<&relay_resume::BroughtIn>,
-    prior_conflicts: &[String],
+    open_conflicts: &[relay_resume::OpenConflict],
 ) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut marked_now: Vec<String> = Vec::new();
     let mut check_too: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
 
     if let Some(b) = brought_in {
         lines.push(format!(
@@ -2299,19 +2298,24 @@ fn build_brought_in_note(
             b.commits,
             printable(&b.branch)
         ));
-        let unmarked: BTreeSet<&str> = b.conflicts_unmarked.iter().map(String::as_str).collect();
-        for p in &b.conflicts {
-            seen.insert(p.as_str());
-            if relay_resume::has_conflict_markers(&wt.path, p) {
-                marked_now.push(printable(p));
-            } else if unmarked.contains(p.as_str()) {
-                check_too.push(printable(p));
-            }
-        }
     }
-    for p in prior_conflicts {
-        if !seen.contains(p.as_str()) && relay_resume::has_conflict_markers(&wt.path, p) {
-            marked_now.push(printable(p));
+    for c in open_conflicts {
+        if !relay_resume::conflict_still_open(&wt.path, "HEAD", c) {
+            continue;
+        }
+        let path = printable(&c.path);
+        let branch = printable(&c.branch);
+        match c.kind {
+            relay_resume::ConflictKind::Markers => marked_now.push(path),
+            relay_resume::ConflictKind::BothChanged => check_too.push(format!(
+                "{path} (relay's version is in place; {branch} also changed it)"
+            )),
+            relay_resume::ConflictKind::DeletedThere => check_too.push(format!(
+                "{path} ({branch} deleted it; relay's version is in place)"
+            )),
+            relay_resume::ConflictKind::DeletedHere => check_too.push(format!(
+                "{path} (relay had deleted it; {branch}'s version is in place)"
+            )),
         }
     }
     if !marked_now.is_empty() {
@@ -2332,6 +2336,34 @@ fn build_brought_in_note(
         ));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn build_conflict_cautions(remaining: &[relay_resume::OpenConflict]) -> Vec<String> {
+    let mut marked: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for c in remaining {
+        let path = printable(&c.path);
+        let branch = printable(&c.branch);
+        match c.kind {
+            relay_resume::ConflictKind::Markers => marked.push(path),
+            relay_resume::ConflictKind::BothChanged => out.push(format!(
+                "{branch} also changed {path}, but relay's version replaces it: compare them before merging"
+            )),
+            relay_resume::ConflictKind::DeletedThere => out.push(format!(
+                "{branch} deleted {path}, but it is back with relay's version"
+            )),
+            relay_resume::ConflictKind::DeletedHere => out.push(format!(
+                "relay had deleted {path}, but {branch}'s version is in place"
+            )),
+        }
+    }
+    if !marked.is_empty() {
+        out.insert(
+            0,
+            format!("conflict markers are still in {}", some_of(&marked)),
+        );
+    }
+    out
 }
 
 fn signal_name(code: i32) -> &'static str {
@@ -3043,9 +3075,9 @@ fn run_inner_with_resume<W: Write>(
         None if !wt.bare => checkout_branch(&wt.repo),
         None => None,
     };
-    let prior_conflicts: Vec<String> = resume
+    let prior_open_conflicts: Vec<relay_resume::OpenConflict> = resume
         .as_ref()
-        .map(|p| p.prior_conflicts.clone())
+        .map(|p| p.prior_open_conflicts.clone())
         .unwrap_or_default();
     let mut bring_in_note: Option<String> = None;
     let mut brought_in: Option<relay_resume::BroughtIn> = None;
@@ -3083,6 +3115,24 @@ fn run_inner_with_resume<W: Write>(
             }
         }
     }
+    let open_conflicts: Vec<relay_resume::OpenConflict> = {
+        let mut merged = if prior_open_conflicts.is_empty() {
+            Vec::new()
+        } else {
+            relay_resume::filter_open_conflicts(&wt.path, &wt.start, &prior_open_conflicts)
+        };
+        if let Some(b) = &brought_in {
+            for c in &b.open_conflicts {
+                if let Some(slot) = merged.iter_mut().find(|existing| existing.path == c.path) {
+                    *slot = c.clone();
+                } else {
+                    merged.push(c.clone());
+                }
+            }
+        }
+        merged.sort_by(|a, b| a.path.cmp(&b.path));
+        merged
+    };
     if let Some(code) = stop.exit_code() {
         remove_fresh_worktree(&wt);
         let _ = writeln!(w, "\nInterrupted.");
@@ -3358,6 +3408,15 @@ fn run_inner_with_resume<W: Write>(
                             "commits": b.commits,
                             "conflicts": b.conflicts,
                         }),
+                    );
+                }
+                if !open_conflicts.is_empty()
+                    || !plan.prior_open_conflicts.is_empty()
+                    || brought_in.is_some()
+                {
+                    obj.insert(
+                        "open_conflicts".to_string(),
+                        relay_resume::open_conflicts_json(&open_conflicts),
                     );
                 }
                 if !initial_adopted.is_empty() {
@@ -3994,7 +4053,7 @@ fn run_inner_with_resume<W: Write>(
             let _ = writeln!(w, "note: {key} usage limit has reset; trying it again");
         }
         stage += 1;
-        let merge_note = build_brought_in_note(&wt, brought_in.as_ref(), &prior_conflicts);
+        let merge_note = build_brought_in_note(&wt, brought_in.as_ref(), &open_conflicts);
         let prompt = match &previous {
             None => match &merge_note {
                 Some(note) => format!("{}\n\n{note}", opts.task),
@@ -5328,26 +5387,13 @@ fn run_inner_with_resume<W: Write>(
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
     let mut cautions: Vec<String> = Vec::new();
-    let all_conflicts: BTreeSet<&str> = brought_in
-        .as_ref()
-        .map(|b| b.conflicts.as_slice())
-        .unwrap_or(&[])
-        .iter()
-        .chain(prior_conflicts.iter())
-        .map(String::as_str)
-        .collect();
-    let marker_caution = if all_conflicts.is_empty() {
-        None
+    let remaining_open = if open_conflicts.is_empty() {
+        Vec::new()
     } else {
         let target_ref = went_back.unwrap_or(&wt.branch);
-        let remaining: Vec<String> = all_conflicts
-            .into_iter()
-            .filter(|p| relay_resume::ref_has_conflict_markers(&wt.repo, target_ref, p))
-            .map(printable)
-            .collect();
-        (!remaining.is_empty())
-            .then(|| format!("conflict markers are still in {}", some_of(&remaining)))
+        relay_resume::filter_open_conflicts(&wt.repo, target_ref, &open_conflicts)
     };
+    let conflict_cautions = build_conflict_cautions(&remaining_open);
     // Every agent of a picked chain was not signed in: name one that was not tried.
     let all_signed_out = !accepted
         && opts.chain_from.as_deref() == Some("picked")
@@ -5398,9 +5444,7 @@ fn run_inner_with_resume<W: Write>(
                     .to_string(),
             );
         }
-        if let Some(caution) = &marker_caution {
-            cautions.push(caution.clone());
-        }
+        cautions.extend(conflict_cautions.iter().cloned());
         if accepted_early {
             cautions.push(
                 "the accepted stage ended without a final answer: the agent was still working, so the task may be unfinished"
@@ -5460,12 +5504,16 @@ fn run_inner_with_resume<W: Write>(
             ));
         }
         let has_diff_unchecked = !branch_unchanged(&wt, normalized.as_deref(), None);
-        if let Some(caution) = &marker_caution {
-            if not_checked_settled || has_diff_unchecked {
-                cautions.push(caution.clone());
-            }
+        if not_checked_settled || has_diff_unchecked {
+            cautions.extend(conflict_cautions.iter().cloned());
         }
         if let Some(log) = log.as_mut() {
+            if !open_conflicts.is_empty() {
+                log.set(
+                    "open_conflicts",
+                    relay_resume::open_conflicts_json(&remaining_open),
+                );
+            }
             if not_checked_settled {
                 log.set("not_checked", json!(true));
             } else if let Some((agent, message, resets_at)) = &ended_out_of_usage {
@@ -5611,7 +5659,7 @@ fn run_inner_with_resume<W: Write>(
                 printable(message)
             );
             note_unsigned(w, &wt);
-            if let Some(caution) = &marker_caution {
+            for caution in &conflict_cautions {
                 let _ = writeln!(w, "note: {caution}");
             }
             note_log(w, &log);
@@ -5627,7 +5675,7 @@ fn run_inner_with_resume<W: Write>(
             w,
             "\nNot finished: {agent} {how}. Its work is on {branch}, not checked."
         );
-        if let Some(caution) = &marker_caution {
+        for caution in &conflict_cautions {
             let _ = writeln!(w, "note: {caution}");
         }
         note_log(w, &log);
@@ -5635,14 +5683,16 @@ fn run_inner_with_resume<W: Write>(
         note_continue(w, &log);
         return 1;
     }
-    if !accepted {
-        if let Some(caution) = &marker_caution {
-            if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
-                cautions.push(caution.clone());
-            }
-        }
+    if !accepted && !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+        cautions.extend(conflict_cautions.iter().cloned());
     }
     if let Some(log) = log.as_mut() {
+        if !open_conflicts.is_empty() {
+            log.set(
+                "open_conflicts",
+                relay_resume::open_conflicts_json(&remaining_open),
+            );
+        }
         if let Some((agent, message, resets_at)) = &ended_out_of_usage {
             log.set(
                 "out_of_usage",
@@ -5705,8 +5755,8 @@ fn run_inner_with_resume<W: Write>(
             printable(message)
         );
         note_unsigned(w, &wt);
-        if let Some(caution) = &marker_caution {
-            if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+        if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+            for caution in &conflict_cautions {
                 let _ = writeln!(w, "note: {caution}");
             }
         }
@@ -5739,8 +5789,8 @@ fn run_inner_with_resume<W: Write>(
             when = passed_before(base_passes)
         );
         note_unsigned(w, &wt);
-        if let Some(caution) = &marker_caution {
-            if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+        if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+            for caution in &conflict_cautions {
                 let _ = writeln!(w, "note: {caution}");
             }
         }
@@ -5774,8 +5824,8 @@ fn run_inner_with_resume<W: Write>(
                 "note: the check printed the same as before any agent ran; if that is not the failure you expect, the command itself is wrong: {line}"
             );
         }
-        if let Some(caution) = &marker_caution {
-            if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+        if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+            for caution in &conflict_cautions {
                 let _ = writeln!(w, "note: {caution}");
             }
         }
