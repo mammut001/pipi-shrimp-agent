@@ -1413,7 +1413,7 @@ fn pycache_and_tool_caches_print_no_ignored_note() {
     // Real ignored output still prints, without the cache directories.
     e.stand_in(
         "agy",
-        "echo fixed > state.txt; mkdir -p pkg/__pycache__ out; echo x > pkg/__pycache__/m.pyc; echo doc > out/notes.md",
+        "echo fixed > state.txt; mkdir -p pkg/__pycache__ out; echo x > pkg/m.py; echo x > pkg/__pycache__/m.pyc; echo doc > out/notes.md",
     );
     let (code2, out2, err2) = e.run(&[
         "relay",
