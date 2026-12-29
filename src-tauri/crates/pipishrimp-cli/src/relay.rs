@@ -3065,8 +3065,7 @@ fn run_inner_with_resume<W: Write>(
                     bring_in_note = Some(if b.conflicts.is_empty() {
                         line
                     } else {
-                        let shown: Vec<String> =
-                            b.conflicts.iter().map(|p| printable(p)).collect();
+                        let shown: Vec<String> = b.conflicts.iter().map(|p| printable(p)).collect();
                         format!(
                             "{line}; conflicts in {} are left for the agent to resolve",
                             some_of(&shown)
@@ -3483,9 +3482,7 @@ fn run_inner_with_resume<W: Write>(
     let from_unchecked = resume.as_ref().is_some_and(|p| p.from_unchecked);
     let is_followup = resume.as_ref().is_some_and(|p| p.is_followup);
     let inherited_followup_from = resume.as_ref().and_then(|p| p.followup_from.clone());
-    let followup_diff_base = inherited_followup_from
-        .as_deref()
-        .or(normalized.as_deref());
+    let followup_diff_base = inherited_followup_from.as_deref().or(normalized.as_deref());
     if opts.unchecked {
         for name in unlinked_dependencies(&wt, &prefix, &links) {
             let _ = writeln!(w, "{}", not_linked_note(&name));
@@ -5386,9 +5383,7 @@ fn run_inner_with_resume<W: Write>(
                     .to_string(),
             );
         }
-        let no_change_only_brought_in = brought_in
-            .as_ref()
-            .is_some_and(|b| b.conflicts.is_empty())
+        let no_change_only_brought_in = brought_in.as_ref().is_some_and(|b| b.conflicts.is_empty())
             && branch_diff_from_start_empty(&wt, normalized.as_deref());
         if let (true, Some(b)) = (no_change_only_brought_in, &brought_in) {
             cautions.push(only_new_commits_caution(&b.branch));
@@ -14987,7 +14982,10 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         o.log_root = Some(logs.path().to_path_buf());
         let mut out = Vec::new();
         assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
-        let a = crate::relay_log::runs(logs.path()).into_iter().next().unwrap();
+        let a = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .next()
+            .unwrap();
         let a_id = a["id"].as_str().unwrap().to_string();
 
         // Run B: follow-up where agy edits extra.txt then exits 1 (not accepted).

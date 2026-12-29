@@ -692,7 +692,13 @@ mod tests {
         // relay-stop without a run still refuses (exit 2).
         let mut stop_out = Vec::new();
         assert_eq!(
-            stop_run_with(&mut stop_out, logs.path(), repo.path(), None, Duration::from_secs(1)),
+            stop_run_with(
+                &mut stop_out,
+                logs.path(),
+                repo.path(),
+                None,
+                Duration::from_secs(1)
+            ),
             2
         );
         assert!(stop_out.is_empty());

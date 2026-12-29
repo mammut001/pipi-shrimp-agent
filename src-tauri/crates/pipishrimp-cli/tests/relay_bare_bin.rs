@@ -1503,8 +1503,7 @@ fn unchecked_followup_without_changes_warns_and_plain_resume_keeps_followup() {
     let id1 = find_id(&out1).to_string();
 
     e.stand_in("agy", "echo 'nothing to do'");
-    let (code2, out2, err2) =
-        e.run(&["relay", "--resume", &id1, "also handle X", "--foreground"]);
+    let (code2, out2, err2) = e.run(&["relay", "--resume", &id1, "also handle X", "--foreground"]);
     assert_eq!(code2, 3, "stdout:\n{out2}\nstderr:\n{err2}");
     let expected_caution =
         "no file changed since you asked for more, so the follow-up is probably not done";
@@ -1535,8 +1534,7 @@ fn unchecked_followup_without_changes_warns_and_plain_resume_keeps_followup() {
     let aid = find_id(&aout).to_string();
 
     e2.stand_in("agy", "echo 'nothing to do'");
-    let (bcode, bout, berr) =
-        e2.run(&["relay", "--resume", &aid, "also handle X", "--foreground"]);
+    let (bcode, bout, berr) = e2.run(&["relay", "--resume", &aid, "also handle X", "--foreground"]);
     assert_eq!(bcode, 1, "stdout:\n{bout}\nstderr:\n{berr}");
     let bid = find_id(&bout).to_string();
     let brec = e2.latest_run_json();
@@ -1652,9 +1650,15 @@ fn followup_brings_in_conflict_agent_resolves_and_fast_forwards() {
     assert_eq!(run2["base"].as_str(), Some(user_tip.as_str()));
     assert!(run2["base_passes"].is_null(), "{run2}");
     assert_eq!(run2["brought_in"]["branch"].as_str(), Some(branch.as_str()));
-    assert_eq!(run2["brought_in"]["commit"].as_str(), Some(user_tip.as_str()));
+    assert_eq!(
+        run2["brought_in"]["commit"].as_str(),
+        Some(user_tip.as_str())
+    );
     assert_eq!(run2["brought_in"]["commits"].as_u64(), Some(1));
-    assert_eq!(run2["brought_in"]["conflicts"], serde_json::json!(["state.txt"]));
+    assert_eq!(
+        run2["brought_in"]["conflicts"],
+        serde_json::json!(["state.txt"])
+    );
 
     // User's checkout, index, and working tree were completely untouched.
     assert_eq!(git_out(e.repo.path(), &["rev-parse", "HEAD"]), user_tip);
@@ -1726,13 +1730,7 @@ fn followup_brings_in_no_conflict_and_nothing_new() {
     let user_tip = git_out(e.repo.path(), &["rev-parse", "HEAD"]);
 
     e.stand_in("agy", "exit 0");
-    let (code3, out3, err3) = e.run(&[
-        "relay",
-        "--resume",
-        &id2,
-        "bring in main",
-        "--foreground",
-    ]);
+    let (code3, out3, err3) = e.run(&["relay", "--resume", &id2, "bring in main", "--foreground"]);
     assert_eq!(code3, 0, "stdout:\n{out3}\nstderr:\n{err3}");
     assert!(
         out3.contains(&format!("note: brought in 1 new commit(s) of {branch}")),
@@ -1800,12 +1798,7 @@ fn followup_markers_left_warns_and_plain_resume_keeps_them_without_merging() {
     git_out(e.repo.path(), &["commit", "-q", "-m", "later commit"]);
 
     // Mark id2 as not accepted so plain --resume is allowed (simulating a stopped run with markers left).
-    let run2_path = e
-        .data
-        .path()
-        .join("relay-runs")
-        .join(&id2)
-        .join("run.json");
+    let run2_path = e.data.path().join("relay-runs").join(&id2).join("run.json");
     let mut run2: Value =
         serde_json::from_str(&std::fs::read_to_string(&run2_path).unwrap()).unwrap();
     run2["accepted"] = Value::Bool(false);
@@ -1818,7 +1811,13 @@ fn followup_markers_left_warns_and_plain_resume_keeps_them_without_merging() {
             rec.path().display()
         ),
     );
-    let (code3, out3, err3) = e.run(&["relay", "--resume", &id2, "--accept", "grep -q relay state.txt"]);
+    let (code3, out3, err3) = e.run(&[
+        "relay",
+        "--resume",
+        &id2,
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
     assert_eq!(code3, 0, "stdout:\n{out3}\nstderr:\n{err3}");
     assert!(!out3.contains("brought in"), "{out3}");
     assert!(out3.contains("Accepted, but check these first:"), "{out3}");

@@ -823,8 +823,7 @@ pub(crate) fn prepare(
         old_tip = commit.to_string();
         old_worktree = None;
     }
-    let (effective_old, carried_between, followup_between) =
-        effective_origin(root, &old, &old_id);
+    let (effective_old, carried_between, followup_between) = effective_origin(root, &old, &old_id);
     let followup_from = if req_is_followup {
         None
     } else {
@@ -1454,13 +1453,11 @@ fn abort_and_restore(wt_path: &Path, start_commit: &str) {
     abort.args(["merge", "--abort"]);
     let _ = run_limited(abort, Duration::from_secs(60), None);
 
-    let merge_head = git_ok_no_optional_locks(
-        wt_path,
-        &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
-    )
-    .is_some();
-    let head = git_ok_no_optional_locks(wt_path, &["rev-parse", "HEAD"])
-        .map(|s| s.trim().to_string());
+    let merge_head =
+        git_ok_no_optional_locks(wt_path, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+            .is_some();
+    let head =
+        git_ok_no_optional_locks(wt_path, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string());
     let clean = git_ok_no_optional_locks(
         wt_path,
         &[
@@ -1570,11 +1567,9 @@ pub(crate) fn bring_in_branch(
     let (conflicts, conflicts_unmarked) = if o.exit == Some(0) {
         (Vec::new(), Vec::new())
     } else {
-        let has_merge_head = git_ok_no_optional_locks(
-            wt_path,
-            &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
-        )
-        .is_some();
+        let has_merge_head =
+            git_ok_no_optional_locks(wt_path, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+                .is_some();
         if !has_merge_head {
             let reason = failure_reason(&o, 120);
             abort_and_restore(wt_path, start_commit);
