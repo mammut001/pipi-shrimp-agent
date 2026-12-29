@@ -3644,7 +3644,8 @@ fn run_inner_with_resume<W: Write>(
     let mut last_check_same: Option<String> = None;
     // Normalized output and last line when the check exited 127 before any agent ran.
     let mut pre_exit_127: Option<(Option<String>, String)> = None;
-    // Set when a stage's check exited 127 with the same output as before any agent ran.
+    // Set when the most recent stage's check exited 127 with the same output as before any agent
+    // ran.
     let mut check_cannot_run: Option<String> = None;
     // The agent (and how it ended) of a last stage whose pass shows nothing: the check passed
     // before any agent ran, and this one did not finish.
@@ -5446,8 +5447,7 @@ fn run_inner_with_resume<W: Write>(
             && clean_finish
             && files > 0
             && out_of_usage.is_none()
-            && limit.is_none()
-            && check_cannot_run.is_none();
+            && limit.is_none();
         if do_repair {
             repairs_done += 1;
             current_repair = Some((repairs_done, opts.repair));
@@ -5482,7 +5482,6 @@ fn run_inner_with_resume<W: Write>(
             && !pass_shows_nothing
             && taken
             && limit.is_none()
-            && check_cannot_run.is_none()
             && !retried;
         if retry {
             let why = if ended_early {
@@ -5519,7 +5518,7 @@ fn run_inner_with_resume<W: Write>(
             });
             continue;
         }
-        if accepted || stage_not_checked || !taken || check_cannot_run.is_some() {
+        if accepted || stage_not_checked || !taken {
             // nothing usable to hand to the next agent: it would start from a worktree the relay
             // branch does not describe
             break;
@@ -15546,6 +15545,111 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
     }
 
     #[test]
+    fn followup_file_with_own_marker_lines_resolves_cleanly_and_fails_if_left() {
+        let own = "intro\n<<<<<<< ours\nmid\n>>>>>>> theirs\n";
+        let setup = |bin: &Path| {
+            let r = repo();
+            let logs = tempfile::tempdir().unwrap();
+            std::fs::write(r.path().join("doc.md"), format!("{own}base\n")).unwrap();
+            git(r.path(), &["add", "doc.md"]);
+            git(r.path(), &["commit", "-q", "-m", "add doc"]);
+            script(
+                bin,
+                "agy",
+                &format!("echo fixed > state.txt; printf '%s' '{own}relay\n' > doc.md"),
+            );
+            let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+            o.log_root = Some(logs.path().to_path_buf());
+            let mut out = Vec::new();
+            assert_eq!(run(&mut out, bin.as_os_str(), &o), 0);
+            let a_id = crate::relay_log::runs(logs.path())[0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            std::fs::write(r.path().join("doc.md"), format!("{own}main\n")).unwrap();
+            git(r.path(), &["add", "doc.md"]);
+            git(r.path(), &["commit", "-q", "-m", "conflict in doc"]);
+            (r, logs, a_id)
+        };
+
+        // Resolving the conflict while keeping the file's own two marker lines is accepted with no
+        // caution.
+        let bin = tempfile::tempdir().unwrap();
+        let (r, logs, a_id) = setup(bin.path());
+        script(
+            bin.path(),
+            "agy",
+            &format!("printf '%s' '{own}relay+main\n' > doc.md"),
+        );
+        let mut req = resume_req(&a_id, r.path(), logs.path());
+        req.followup = Some("keep both changes".into());
+        req.accept = Some("grep -q relay+main doc.md".into());
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("conflicts in doc.md are left for the agent to resolve"),
+            "{text}"
+        );
+        assert!(text.contains("\nAccepted."), "{text}");
+        assert!(!text.contains("Accepted, but check these first:"), "{text}");
+        assert!(
+            !text.contains("conflict markers are still in doc.md"),
+            "{text}"
+        );
+        let run_ok = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == a_id.as_str())
+            .unwrap();
+        assert_eq!(run_ok["open_conflicts"], json!([]));
+
+        // Leaving the conflict fails the stage without running --accept.
+        let bin2 = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let (r2, logs2, a_id2) = setup(bin2.path());
+        let accept_ran = rec.path().join("accept_ran");
+        script(bin2.path(), "agy", "echo note > note.txt");
+        let mut req2 = resume_req(&a_id2, r2.path(), logs2.path());
+        req2.followup = Some("keep both changes".into());
+        req2.accept = Some(format!(
+            "grep -q fixed state.txt && touch '{}'",
+            accept_ran.display()
+        ));
+        let mut out = Vec::new();
+        let code2 = run_resume_inner(
+            &mut out,
+            bin2.path().as_os_str(),
+            &req2,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text2 = String::from_utf8(out).unwrap();
+        assert_eq!(code2, 1, "{text2}");
+        assert!(!accept_ran.exists(), "accept must not run: {text2}");
+        assert!(text2.contains("acceptance: FAILED"), "{text2}");
+        assert!(
+            text2.contains(
+                "conflict markers are still in doc.md; resolve every block between <<<<<<< and >>>>>>>"
+            ),
+            "{text2}"
+        );
+        let run_fail = crate::relay_log::runs(logs2.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == a_id2.as_str())
+            .unwrap();
+        assert_eq!(run_fail["open_conflicts"][0]["path"], "doc.md");
+        assert_eq!(run_fail["open_conflicts"][0]["kind"], "markers");
+        assert_eq!(run_fail["open_conflicts"][0]["own_markers"], 2);
+    }
+
+    #[test]
     fn same_check_note_only_in_ending_with_review_line() {
         let bin = tempfile::tempdir().unwrap();
         script(bin.path(), "agy", "echo attempt > state.txt");
@@ -15746,7 +15850,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
     }
 
     #[test]
-    fn check_exit_127_same_output_stops_without_repair_or_next_agent() {
+    fn check_exit_127_same_output_keeps_running_and_uses_cannot_run_ending() {
         let bin = tempfile::tempdir().unwrap();
         let rec = tempfile::tempdir().unwrap();
         let logs = tempfile::tempdir().unwrap();
@@ -15770,8 +15874,8 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             .as_str()
             .unwrap()
             .to_string();
-        assert!(!ran_second.exists(), "next agent must not run: {text}");
-        assert!(!text.contains("stage 2"), "repair must not run: {text}");
+        assert!(ran_second.exists(), "next agent must run: {text}");
+        assert!(text.contains("stage 2"), "repair must run: {text}");
         assert!(
             text.contains("The check cannot run here (exit 127): ")
                 && text.contains(". The work has not been checked."),
@@ -15785,7 +15889,8 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             "{text}"
         );
 
-        // When exit 127 output changes after a stage, the next agent still runs.
+        // When exit 127 output changes after a stage, the next agent still runs and the ending is
+        // the normal failure ending.
         let rec2 = tempfile::tempdir().unwrap();
         let ran_second2 = rec2.path().join("ran_second2");
         script(
@@ -15797,6 +15902,11 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         o2.accept = "if [ -f state.txt ] && grep -q fixed state.txt; then echo 'second-missing' >&2; else echo 'first-missing' >&2; fi; exit 127".into();
         let mut out = Vec::new();
         assert_eq!(run(&mut out, bin.path().as_os_str(), &o2), 1);
-        assert!(ran_second2.exists());
+        let text2 = String::from_utf8(out).unwrap();
+        assert!(ran_second2.exists(), "{text2}");
+        assert!(
+            !text2.contains("The check cannot run here (exit 127):"),
+            "{text2}"
+        );
     }
 }

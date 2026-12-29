@@ -1358,6 +1358,8 @@ pub(crate) struct OpenConflict {
     pub branch: String,
     /// Object id the merge commit holds for `path`, or `None` when absent there.
     pub left: Option<String>,
+    /// Marker lines (`<<<<<<< ` or `>>>>>>> `) that belong to the file itself.
+    pub own_markers: usize,
 }
 
 pub(crate) fn open_conflicts_json(conflicts: &[OpenConflict]) -> Value {
@@ -1365,12 +1367,16 @@ pub(crate) fn open_conflicts_json(conflicts: &[OpenConflict]) -> Value {
         conflicts
             .iter()
             .map(|c| {
-                serde_json::json!({
+                let mut obj = serde_json::json!({
                     "path": c.path,
                     "kind": c.kind.as_str(),
                     "branch": c.branch,
                     "left": c.left,
-                })
+                });
+                if c.kind == ConflictKind::Markers {
+                    obj["own_markers"] = serde_json::json!(c.own_markers);
+                }
+                obj
             })
             .collect(),
     )
@@ -1388,11 +1394,20 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                     Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
                     _ => None,
                 };
+                let own_markers = if kind == ConflictKind::Markers {
+                    v["own_markers"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 Some(OpenConflict {
                     path,
                     kind,
                     branch,
                     left,
+                    own_markers,
                 })
             })
             .collect();
@@ -1414,6 +1429,7 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                     kind: ConflictKind::Markers,
                     branch: branch.to_string(),
                     left: None,
+                    own_markers: 0,
                 })
                 .collect()
         })
@@ -1441,35 +1457,36 @@ pub(crate) enum BringInResult {
     Failed { branch: String, reason: String },
 }
 
-fn bytes_have_conflict_markers(bytes: &[u8]) -> bool {
+fn count_conflict_markers(bytes: &[u8]) -> usize {
     if bytes.contains(&0) {
-        return false;
+        return 0;
     }
     bytes
         .split(|&b| b == b'\n')
-        .any(|line| line.starts_with(b"<<<<<<< ") || line.starts_with(b">>>>>>> "))
+        .filter(|line| line.starts_with(b"<<<<<<< ") || line.starts_with(b">>>>>>> "))
+        .count()
 }
 
-fn has_conflict_markers(dir: &Path, rel: &str) -> bool {
+fn file_marker_count(dir: &Path, rel: &str) -> usize {
     let path = dir.join(rel);
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return false;
+        return 0;
     };
     if !meta.is_file() {
-        return false;
+        return 0;
     }
     let Ok(bytes) = std::fs::read(&path) else {
-        return false;
+        return 0;
     };
-    bytes_have_conflict_markers(&bytes)
+    count_conflict_markers(&bytes)
 }
 
-fn ref_has_conflict_markers(repo: &Path, rev: &str, rel: &str) -> bool {
+fn ref_marker_count(repo: &Path, rev: &str, rel: &str) -> usize {
     let spec = format!("{rev}:{rel}");
     let Some(out) = git_ok_no_optional_locks(repo, &["cat-file", "blob", &spec]) else {
-        return false;
+        return 0;
     };
-    bytes_have_conflict_markers(out.as_bytes())
+    count_conflict_markers(out.as_bytes())
 }
 
 /// Look up the object id of `rel` in `rev`.
@@ -1504,7 +1521,7 @@ fn path_oid_state(repo: &Path, rev: &str, rel: &str) -> Option<Option<String>> {
 
 pub(crate) fn conflict_still_open(repo: &Path, rev: &str, conflict: &OpenConflict) -> bool {
     match conflict.kind {
-        ConflictKind::Markers => ref_has_conflict_markers(repo, rev, &conflict.path),
+        ConflictKind::Markers => ref_marker_count(repo, rev, &conflict.path) > conflict.own_markers,
         ConflictKind::BothChanged | ConflictKind::DeletedThere | ConflictKind::DeletedHere => {
             match path_oid_state(repo, rev, &conflict.path) {
                 Some(current) => current == conflict.left,
@@ -1623,10 +1640,17 @@ fn unmerged_info(wt_path: &Path) -> Option<(UnmergedSides, bool)> {
     Some((stages, has_gitlink))
 }
 
-fn classify_conflict(wt_path: &Path, path: &str, ours: bool, theirs: bool) -> Option<ConflictKind> {
+fn classify_conflict(
+    wt_path: &Path,
+    path: &str,
+    ours: bool,
+    theirs: bool,
+    own_markers: usize,
+) -> Option<ConflictKind> {
+    let has_markers = file_marker_count(wt_path, path) > own_markers;
     match (ours, theirs) {
         (true, true) => {
-            if has_conflict_markers(wt_path, path) {
+            if has_markers {
                 Some(ConflictKind::Markers)
             } else {
                 Some(ConflictKind::BothChanged)
@@ -1634,7 +1658,7 @@ fn classify_conflict(wt_path: &Path, path: &str, ours: bool, theirs: bool) -> Op
         }
         (true, false) => Some(ConflictKind::DeletedThere),
         (false, true) => Some(ConflictKind::DeletedHere),
-        (false, false) => has_conflict_markers(wt_path, path).then_some(ConflictKind::Markers),
+        (false, false) => has_markers.then_some(ConflictKind::Markers),
     }
 }
 
@@ -1835,11 +1859,18 @@ pub(crate) fn bring_in_branch(
                 reason: "submodule conflict".to_string(),
             };
         }
-        let classified: Vec<(String, ConflictKind)> = conflicts
+        let classified: Vec<(String, ConflictKind, usize)> = conflicts
             .iter()
             .filter_map(|p| {
                 let (ours, theirs) = stages.get(p).copied().unwrap_or((false, false));
-                classify_conflict(wt_path, p, ours, theirs).map(|kind| (p.clone(), kind))
+                let own_markers = if ours && theirs {
+                    ref_marker_count(wt_path, start_commit, p)
+                        .max(ref_marker_count(wt_path, &target, p))
+                } else {
+                    0
+                };
+                classify_conflict(wt_path, p, ours, theirs, own_markers)
+                    .map(|kind| (p.clone(), kind, own_markers))
             })
             .collect();
         if let Err(reason) = stage_merge_paths(wt_path, &conflicts) {
@@ -1897,13 +1928,19 @@ pub(crate) fn bring_in_branch(
     };
     let open_conflicts = classified
         .into_iter()
-        .map(|(path, kind)| {
+        .map(|(path, kind, own_markers)| {
             let left = path_oid_state(wt_path, &merge_sha, &path).flatten();
+            let own_markers = if kind == ConflictKind::Markers {
+                own_markers
+            } else {
+                0
+            };
             OpenConflict {
                 path,
                 kind,
                 branch: started_on.to_string(),
                 left,
+                own_markers,
             }
         })
         .collect();
