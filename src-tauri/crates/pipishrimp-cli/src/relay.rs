@@ -1760,8 +1760,9 @@ fn same_check_key(text: &str) -> Option<String> {
 }
 
 /// True when a shell's exit-127 message names a relative path containing `/` (for example
-/// `./check.sh` or `scripts/test.sh`), which the task itself may create.
-fn missing_relative_program(output: &str) -> bool {
+/// `./check.sh` or `scripts/test.sh`), which the task itself may create. One that the user's
+/// `checkout` has (ignored by git, like `node_modules/.bin/jest`) is not the task's to create.
+fn missing_relative_program(output: &str, checkout: &std::path::Path) -> bool {
     let is_rel_path = |tok: &str| {
         let tok = tok
             .trim()
@@ -1772,7 +1773,10 @@ fn missing_relative_program(output: &str) -> bool {
             .unwrap_or(tok)
             .trim()
             .trim_matches(|c| matches!(c, '\'' | '"' | '`'));
-        !tok.is_empty() && !tok.starts_with('/') && tok.contains('/')
+        !tok.is_empty()
+            && !tok.starts_with('/')
+            && tok.contains('/')
+            && !checkout.join(tok).exists()
     };
     output.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
@@ -3822,6 +3826,7 @@ fn run_inner_with_resume<W: Write>(
             }
             None => wt.work_dir_for(&opts.repo),
         };
+    let checkout_dir = wt.repo.join(&prefix);
     let mut work_dir_choice = WorkDirChoice::new(&wt.path, &prefix, missing_prefix);
     let remote_subdir = if work_dir != wt.path {
         prefix.as_str()
@@ -4291,7 +4296,7 @@ fn run_inner_with_resume<W: Write>(
                 Ok(o) if !o.cancelled
                     && !o.timed_out
                     && !matches!(o.exit, None | Some(0 | 126))
-                    && (o.exit != Some(127) || missing_relative_program(&o.output()))
+                    && (o.exit != Some(127) || missing_relative_program(&o.output(), &checkout_dir))
             );
         if pre_failed {
             if let Ok(o) = &pre_outcome {
@@ -4316,7 +4321,7 @@ fn run_inner_with_resume<W: Write>(
         if let Ok(o) = &pre_outcome {
             if !o.cancelled && !o.timed_out && o.exit == Some(127) {
                 let out = o.output();
-                if !missing_relative_program(&out) {
+                if !missing_relative_program(&out, &checkout_dir) {
                     let line =
                         last_check_line(&out).unwrap_or_else(|| "(it printed nothing)".to_string());
                     pre_exit_127 = Some((same_check_key(&out), line));
@@ -4395,7 +4400,8 @@ fn run_inner_with_resume<W: Write>(
             }
             Ok(o)
                 if matches!(o.exit, Some(126) | Some(127))
-                    && !(o.exit == Some(127) && missing_relative_program(&o.output())) =>
+                    && !(o.exit == Some(127)
+                        && missing_relative_program(&o.output(), &checkout_dir)) =>
             {
                 let _ = writeln!(
                     w,
@@ -17642,24 +17648,22 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
 
     #[test]
     fn missing_relative_accept_script_is_not_treated_as_cannot_run() {
-        assert!(missing_relative_program(
-            "/bin/sh: 1: ./check.sh: not found"
-        ));
-        assert!(missing_relative_program(
-            "/bin/sh: ./check.sh: No such file or directory"
-        ));
-        assert!(missing_relative_program(
+        let checkout = tempfile::tempdir().unwrap();
+        let missing = |text: &str| missing_relative_program(text, checkout.path());
+        assert!(missing("/bin/sh: 1: ./check.sh: not found"));
+        assert!(missing("/bin/sh: ./check.sh: No such file or directory"));
+        assert!(missing(
             "zsh:1: no such file or directory: scripts/check.sh"
         ));
-        assert!(missing_relative_program(
-            "sh: 0: cannot open ./check.sh: No such file"
-        ));
-        assert!(!missing_relative_program(
-            "/bin/sh: 1: definitely-missing-cmd: not found"
-        ));
-        assert!(!missing_relative_program(
+        assert!(missing("sh: 0: cannot open ./check.sh: No such file"));
+        assert!(!missing("/bin/sh: 1: definitely-missing-cmd: not found"));
+        assert!(!missing(
             "/bin/sh: /abs/path/check.sh: No such file or directory"
         ));
+
+        std::fs::create_dir(checkout.path().join("tools")).unwrap();
+        std::fs::write(checkout.path().join("tools/run"), "").unwrap();
+        assert!(!missing("/bin/sh: 1: ./tools/run: not found"));
 
         let bin = tempfile::tempdir().unwrap();
         let logs = tempfile::tempdir().unwrap();

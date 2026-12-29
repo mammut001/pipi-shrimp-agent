@@ -1228,6 +1228,77 @@ fn push_carry_notes(
     }
 }
 
+/// Commit the old worktree's own files stand for, read from the second field of the last entry
+/// in its `logs/HEAD` reflog. Returns `None` if there is no log, it cannot be read, or the entry
+/// does not name a commit git knows.
+fn worktree_head_commit(old_wt: &Path) -> Option<String> {
+    let log_path = git_ok_no_optional_locks(
+        old_wt,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "logs/HEAD",
+        ],
+    )?;
+    let bytes = std::fs::read(log_path.trim()).ok()?;
+    let last_line = bytes
+        .split(|&b| b == b'\n')
+        .rev()
+        .find(|l| !l.iter().all(u8::is_ascii_whitespace))?;
+    let sha_bytes = last_line
+        .split(|&b| b.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .nth(1)?;
+    let sha = std::str::from_utf8(sha_bytes).ok()?;
+    if !is_hex_sha(sha) {
+        return None;
+    }
+    let full = git_ok_no_optional_locks(
+        old_wt,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{sha}^{{commit}}"),
+        ],
+    )?;
+    let full = full.trim();
+    is_hex_sha(full).then(|| full.to_string())
+}
+
+fn diff_tree_files(dir: &Path, from: &str, to: &str) -> Vec<String> {
+    git_ok_no_optional_locks(
+        dir,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            from,
+            to,
+        ],
+    )
+    .map(|out| {
+        out.split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn format_file_list(files: &[String]) -> String {
+    let shown: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
+    let more = match files.len().saturating_sub(5) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!("{}{more}", shown.join(", "))
+}
+
 /// Snapshot uncommitted changes (staged, modified, deleted, untracked; not ignored) in the old
 /// worktree as one commit on top of `plan.old_tip` without touching the old worktree's files,
 /// index, branch, or running any git hooks.
@@ -1321,6 +1392,15 @@ pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> 
             notes,
         });
     }
+    // An index that holds the branch's files is up to date, whatever its log says.
+    let index_is_current = git_ok_no_optional_locks(
+        old_wt,
+        &["diff-index", "--cached", "--quiet", &plan.old_tip, "--"],
+    )
+    .is_some();
+    let moved_from =
+        worktree_head_commit(old_wt).filter(|c| !index_is_current && c != &plan.old_tip);
+    let base_commit = moved_from.as_deref().unwrap_or(&plan.old_tip);
     let status_full = git_ok_no_optional_locks(
         old_wt,
         &[
@@ -1411,7 +1491,7 @@ pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> 
         rt.current_dir(old_wt)
             .stdin(Stdio::null())
             .env("GIT_INDEX_FILE", &tmp_index)
-            .args(["-c", "core.hooksPath=/dev/null", "read-tree", &plan.old_tip]);
+            .args(["-c", "core.hooksPath=/dev/null", "read-tree", base_commit]);
         let o = run_limited(rt, Duration::from_secs(60), None)
             .map_err(|e| format!("could not read old branch tree into temp index: {e}"))?;
         if o.exit != Some(0) {
@@ -1441,7 +1521,7 @@ pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> 
             old_wt.display()
         ));
     }
-    if o.exit != Some(0) {
+    if o.exit != Some(0) && moved_from.is_none() {
         let err = o.output();
         let detail = err.trim();
         let detail = if detail.is_empty() {
@@ -1454,7 +1534,7 @@ pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> 
             old_wt.display()
         ));
     }
-    nested.extend(staged_new_gitlinks(old_wt, &tmp_index, &plan.old_tip));
+    nested.extend(staged_new_gitlinks(old_wt, &tmp_index, base_commit));
     push_carry_notes(&mut notes, old_wt, &nested, &unmerged);
     let mut wt_cmd = Command::new("git");
     wt_cmd
@@ -1471,13 +1551,28 @@ pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> 
         ));
     }
     let tree_sha = o.stdout.trim().to_string();
-    let old_tree = git_ok(
-        old_wt,
-        &["rev-parse", &format!("{}^{{tree}}", plan.old_tip)],
-    )
-    .map(|s| s.trim().to_string())
-    .unwrap_or_default();
-    if tree_sha.is_empty() || tree_sha == old_tree {
+    let base_tree = git_ok(old_wt, &["rev-parse", &format!("{base_commit}^{{tree}}")])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if tree_sha.is_empty() || tree_sha == base_tree {
+        return Ok(CarryOver {
+            start_commit: plan.old_tip.clone(),
+            carried_over: false,
+            notes,
+        });
+    }
+    if let Some(wt_commit) = moved_from.as_deref() {
+        let files = diff_tree_files(old_wt, wt_commit, &tree_sha);
+        let suffix = if files.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", format_file_list(&files))
+        };
+        notes.push(format!(
+            "note: {} was moved outside its worktree; the uncommitted changes in {} were not carried over{suffix}",
+            plan.old_branch,
+            old_wt.display()
+        ));
         return Ok(CarryOver {
             start_commit: plan.old_tip.clone(),
             carried_over: false,
@@ -3436,5 +3531,128 @@ mod tests {
             "files": 1,
             "out_of_usage": false,
         })));
+    }
+
+    #[test]
+    fn carry_over_does_not_undo_a_commit_added_to_the_relay_branch_outside_its_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let wt_tmp = tempfile::tempdir().unwrap();
+        let wt_dir = wt_tmp.path().join("old-wt");
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let make_plan = |old_tip: &str, base: &str| ResumePlan {
+            old_id: "relay-old".into(),
+            repo_dir: repo.to_path_buf(),
+            old_branch: "relay/x".into(),
+            old_tip: old_tip.to_string(),
+            old_worktree: Some(wt_dir.clone()),
+            original_base: base.to_string(),
+            subdir_override: None,
+            can_accept_without_agent_base: false,
+            has_stage: false,
+            last_stage: None,
+            exhausted: HashMap::new(),
+            ended_out_of_usage: None,
+            out_of_usage_passed: false,
+            base_passes: None,
+            adopted_candidates: Vec::new(),
+            report_gone: false,
+            from_review: None,
+            continued_as: None,
+            from_unchecked: false,
+            started_on: None,
+            origin_base: None,
+            is_followup: false,
+            followup_from: None,
+            prior_open_conflicts: Vec::new(),
+        };
+
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-qm", "base"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+
+        let wt_str = wt_dir.to_string_lossy().into_owned();
+        git(
+            repo,
+            &["worktree", "add", "-q", "-b", "relay/x", &wt_str, "main"],
+        );
+        std::fs::write(wt_dir.join("agent.txt"), "agent\n").unwrap();
+        git(&wt_dir, &["add", "agent.txt"]);
+        git(&wt_dir, &["commit", "-qm", "agent"]);
+        let agent_tip = git(&wt_dir, &["rev-parse", "HEAD"]);
+
+        // Branch not moved, one uncommitted file: carried over as before.
+        std::fs::write(wt_dir.join("local.txt"), "local\n").unwrap();
+        let carried = carry_over_commit(&make_plan(&agent_tip, &base)).unwrap();
+        assert!(carried.carried_over);
+        assert_ne!(carried.start_commit, agent_tip);
+        assert!(carried.notes.is_empty(), "{:?}", carried.notes);
+        assert_eq!(
+            git(
+                repo,
+                &["show", &format!("{}:local.txt", carried.start_commit)]
+            ),
+            "local"
+        );
+        std::fs::remove_file(wt_dir.join("local.txt")).unwrap();
+
+        // User adds a commit on relay/x from the main checkout and switches back.
+        git(
+            repo,
+            &["checkout", "-q", "--ignore-other-worktrees", "relay/x"],
+        );
+        std::fs::write(repo.join("user.txt"), "from user\n").unwrap();
+        git(repo, &["add", "user.txt"]);
+        git(repo, &["commit", "-qm", "user commit"]);
+        let user_tip = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "-q", "main"]);
+
+        // Moved outside, no local changes against the old worktree's commit.
+        let clean = carry_over_commit(&make_plan(&user_tip, &base)).unwrap();
+        assert!(!clean.carried_over);
+        assert_eq!(clean.start_commit, user_tip);
+        assert!(clean.notes.is_empty(), "{:?}", clean.notes);
+        assert_eq!(
+            git(repo, &["show", &format!("{}:user.txt", clean.start_commit)]),
+            "from user"
+        );
+
+        // Moved outside, local uncommitted changes: not carried over, noted with up to 5 names.
+        std::fs::write(wt_dir.join("dirty.txt"), "dirty\n").unwrap();
+        let one = carry_over_commit(&make_plan(&user_tip, &base)).unwrap();
+        assert!(!one.carried_over);
+        assert_eq!(one.start_commit, user_tip);
+        assert_eq!(
+            one.notes,
+            vec![format!(
+                "note: relay/x was moved outside its worktree; the uncommitted changes in {} were not carried over: dirty.txt",
+                wt_dir.display()
+            )]
+        );
+
+        for name in ["f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt"] {
+            std::fs::write(wt_dir.join(name), "x\n").unwrap();
+        }
+        let many = carry_over_commit(&make_plan(&user_tip, &base)).unwrap();
+        assert!(!many.carried_over);
+        assert_eq!(many.start_commit, user_tip);
+        assert_eq!(
+            many.notes,
+            vec![format!(
+                "note: relay/x was moved outside its worktree; the uncommitted changes in {} were not carried over: dirty.txt, f1.txt, f2.txt, f3.txt, f4.txt and 2 more",
+                wt_dir.display()
+            )]
+        );
     }
 }
