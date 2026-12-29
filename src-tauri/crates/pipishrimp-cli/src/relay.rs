@@ -6067,7 +6067,7 @@ fn run_inner_with_resume<W: Write>(
                 let _ = writeln!(w, "note: {caution}");
             }
         }
-        if !(no_agent_worked && !has_diff) {
+        if !no_agent_worked || has_diff {
             note_change_it(w, &log);
         }
         note_log(w, &log);
