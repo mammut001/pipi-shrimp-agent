@@ -32,6 +32,9 @@ pipishrimp relay "fix the failing test in calc.py" --chain agy,claude --accept "
 git merge relay/<n>        # relay prints this line when the check passes
 ```
 
+To let Claude Code, Codex or Cursor do this for you, run `pipishrimp skill install` once per machine. Then "let relay
+do it" is enough.
+
 No API key or provider setup is needed: the agents use their own logins. Details are in the
 [CLI guide](docs/cli-install.md#handing-a-task-to-those-tools-pipishrimp-relay).
 
