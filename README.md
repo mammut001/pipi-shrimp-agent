@@ -26,10 +26,14 @@ Rust · Tokio · Tauri 2 · React/TypeScript · Multi-provider LLMs · Tool call
 worktree. After each one it runs your check, and the next agent takes over when the check fails.
 
 ```bash
+pipishrimp relay "<task>"  # picks agents and runs detached; follow with relay-wait <id>
 pipishrimp agents          # which agents are installed
 pipishrimp relay "fix the failing test in calc.py" --chain agy,claude --accept "python3 check.py"
-git merge relay/<n>        # relay prints this line when the check passes
+git merge --no-edit relay/<n>  # relay prints this line when the check passes
 ```
+
+To let Claude Code, Codex or Cursor do this for you, run `pipishrimp skill install` once per machine. Then "let relay
+do it" is enough.
 
 No API key or provider setup is needed: the agents use their own logins. Details are in the
 [CLI guide](docs/cli-install.md#handing-a-task-to-those-tools-pipishrimp-relay).

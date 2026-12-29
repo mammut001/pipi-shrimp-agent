@@ -70,7 +70,7 @@ pub(crate) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     opts.open(path)?.write_all(text.as_bytes())
 }
 
-fn make_private_dir(path: &Path) -> std::io::Result<()> {
+pub(crate) fn make_private_dir(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
@@ -233,6 +233,16 @@ impl RunLog {
             .flatten()
             .filter_map(Value::as_str)
             .collect()
+    }
+
+    /// Format the `Continue:` line for this run, matching [`continue_command`].
+    pub(crate) fn continue_command(&self) -> Option<String> {
+        continue_command(&self.run)
+    }
+
+    /// ` --accept-timeout <2x>` when the last stage's check stopped at its limit.
+    pub(crate) fn accept_timeout_flag(&self) -> Option<String> {
+        accept_timeout_flag(&self.run)
     }
 
     /// Twice the stage limit, when the last recorded stage was stopped at it.
@@ -574,6 +584,7 @@ pub fn try_runs(root: &Path) -> std::io::Result<Vec<Value>> {
     };
     let mut out: Vec<Value> = rd
         .flatten()
+        .filter(|e| e.path().is_dir())
         .filter_map(|e| std::fs::read_to_string(e.path().join("run.json")).ok())
         .filter_map(|t| serde_json::from_str(&t).ok())
         .collect();
@@ -686,7 +697,7 @@ fn prune_capped(root: &Path, keep: usize, cap: usize, protect: Option<&str>) {
             continue;
         }
         let dir = root.join(id);
-        if !dir.join("run.json").is_file() {
+        if !dir.is_dir() || !dir.join("run.json").is_file() {
             continue;
         }
         let wt = worktree_exists(old);
@@ -815,12 +826,10 @@ fn process_elapsed_secs(pid: libc::pid_t) -> Option<u64> {
 }
 
 /// `Some(true)` when `run`'s pid is a live process, `Some(false)` when it is not, `None` when
-/// there is no pid or this is not Unix. `EPERM` counts as alive: the process exists, we may
-/// just not be allowed to signal it.
-pub(crate) fn alive(run: &Value) -> Option<bool> {
-    if is_interrupted(run) {
-        return Some(false);
-    }
+/// there is no pid or this is not Unix. Unlike [`alive`], this ignores `run["interrupted"]` and
+/// checks the process itself. `EPERM` counts as alive: the process exists, we may just not be
+/// allowed to signal it.
+pub(crate) fn pid_alive(run: &Value) -> Option<bool> {
     let pid = run["pid"].as_u64()?;
     #[cfg(unix)]
     {
@@ -850,6 +859,54 @@ pub(crate) fn alive(run: &Value) -> Option<bool> {
         let _ = pid;
         None
     }
+}
+
+/// `Some(true)` when `run`'s pid is a live process, `Some(false)` when it is not, `None` when
+/// there is no pid or this is not Unix. `EPERM` counts as alive: the process exists, we may
+/// just not be allowed to signal it.
+pub(crate) fn alive(run: &Value) -> Option<bool> {
+    if is_interrupted(run) {
+        return Some(false);
+    }
+    pid_alive(run)
+}
+
+/// ` --accept-timeout <2x>` when the last stage with a check result stopped at its limit.
+pub(crate) fn accept_timeout_flag(run: &Value) -> Option<String> {
+    run["stages"]
+        .as_array()
+        .and_then(|stages| {
+            stages.iter().rev().find(|s| {
+                s["accept_timed_out"].as_bool() == Some(true)
+                    || (s["interrupted"].as_bool() != Some(true)
+                        && s["not_checked"].as_bool() != Some(true)
+                        && s["could_not_work"].as_bool() != Some(true))
+            })
+        })
+        .filter(|last| last["accept_timed_out"].as_bool() == Some(true))
+        .and_then(|_| run["accept_timeout"].as_u64())
+        .map(|secs| format!(" --accept-timeout {}", secs.max(1).saturating_mul(2)))
+}
+
+/// Format the `Continue:  pipishrimp relay --resume ...` line for `run`.
+pub(crate) fn continue_command(run: &Value) -> Option<String> {
+    let id = run["id"].as_str()?;
+    let detach = if run["detached"].as_bool() == Some(true) {
+        " --detach"
+    } else {
+        ""
+    };
+    let longer = run["stages"]
+        .as_array()
+        .and_then(|s| s.last())
+        .filter(|last| last["timed_out"].as_bool() == Some(true))
+        .and_then(|_| run["stage_timeout"].as_u64())
+        .map(|secs| format!(" --stage-timeout {}", secs.max(1).saturating_mul(2)))
+        .unwrap_or_default();
+    let longer_accept = accept_timeout_flag(run).unwrap_or_default();
+    Some(format!(
+        "Continue:  pipishrimp relay --resume {id}{detach}{longer}{longer_accept}"
+    ))
 }
 
 /// Whether process `pid` is a zombie, and when it started, as `ps` says it (in one time zone and
@@ -1044,6 +1101,7 @@ pub(crate) fn result_word(r: &Value) -> &'static str {
             "accepted (!)"
         }
         (Some(true), Some(true)) => "accepted",
+        (Some(true), _) if r["not_checked"].as_bool() == Some(true) => "not checked",
         (Some(true), _) if r["out_of_usage"].is_object() => "out of usage",
         (Some(true), _) => "not accepted",
         _ if is_interrupted(r) => "interrupted",
@@ -1305,7 +1363,7 @@ pub fn show<W: Write>(
         "task     {}",
         one_line(r["task"].as_str().unwrap_or(""), 200)
     );
-    let _ = writeln!(w, "accept   {}", r["accept"].as_str().unwrap_or(""));
+    let _ = writeln!(w, "accept   {}", r["accept"].as_str().unwrap_or("(none)"));
     if let Some(host) = r["accept_host"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(w, "check on {}", one_line(host, 200));
     }
@@ -1372,6 +1430,8 @@ pub fn show<W: Write>(
             } else {
                 "skipped".to_string()
             }
+        } else if s["not_checked"].as_bool() == Some(true) {
+            "not checked".to_string()
         } else if s["unproven"].as_bool() == Some(true) {
             "PASSED, but it also passed before any agent ran".to_string()
         } else if s["accepted"].as_bool() == Some(true) {
@@ -1494,6 +1554,117 @@ mod tests {
         assert_eq!(r["accepted"], false);
         assert_eq!(r["stages"][0]["agent"], "agy");
         assert_eq!(r["task"], "fix it");
+    }
+
+    #[test]
+    fn continue_command_adds_detach_only_when_detached() {
+        let fg = json!({ "id": "relay-1-0-0", "stages": [] });
+        assert_eq!(
+            continue_command(&fg).as_deref(),
+            Some("Continue:  pipishrimp relay --resume relay-1-0-0")
+        );
+        let det = json!({
+            "id": "relay-2-0-0",
+            "detached": true,
+            "stage_timeout": 300,
+            "stages": [{ "timed_out": true }],
+        });
+        assert_eq!(
+            continue_command(&det).as_deref(),
+            Some("Continue:  pipishrimp relay --resume relay-2-0-0 --detach --stage-timeout 600")
+        );
+    }
+
+    #[test]
+    fn continue_command_adds_accept_timeout_when_last_check_timed_out() {
+        let run = json!({
+            "id": "relay-3-0-0",
+            "detached": true,
+            "stage_timeout": 300,
+            "accept_timeout": 120,
+            "stages": [{ "timed_out": true, "accept_timed_out": true }],
+        });
+        assert_eq!(
+            continue_command(&run).as_deref(),
+            Some(
+                "Continue:  pipishrimp relay --resume relay-3-0-0 --detach --stage-timeout 600 --accept-timeout 240"
+            )
+        );
+        assert_eq!(
+            accept_timeout_flag(&run).as_deref(),
+            Some(" --accept-timeout 240")
+        );
+
+        let cleared = json!({
+            "id": "relay-3-0-0",
+            "accept_timeout": 120,
+            "stages": [
+                { "accept_timed_out": true },
+                { "accept_timed_out": false },
+            ],
+        });
+        assert_eq!(accept_timeout_flag(&cleared), None);
+        assert_eq!(
+            continue_command(&cleared).as_deref(),
+            Some("Continue:  pipishrimp relay --resume relay-3-0-0")
+        );
+
+        for skipped in [
+            json!({ "interrupted": true, "accept_timed_out": false }),
+            json!({ "not_checked": true, "accept_timed_out": false }),
+            json!({ "could_not_work": true, "accept_timed_out": false }),
+        ] {
+            let after_timeout = json!({
+                "id": "relay-3-0-0",
+                "accept_timeout": 120,
+                "stages": [
+                    { "accept_timed_out": true },
+                    skipped,
+                ],
+            });
+            assert_eq!(
+                accept_timeout_flag(&after_timeout).as_deref(),
+                Some(" --accept-timeout 240"),
+                "{after_timeout}"
+            );
+            assert_eq!(
+                continue_command(&after_timeout).as_deref(),
+                Some("Continue:  pipishrimp relay --resume relay-3-0-0 --accept-timeout 240")
+            );
+        }
+
+        let cleared_then_interrupted = json!({
+            "id": "relay-3-0-0",
+            "accept_timeout": 120,
+            "stages": [
+                { "accept_timed_out": true },
+                { "accept_timed_out": false },
+                { "interrupted": true, "accept_timed_out": false },
+            ],
+        });
+        assert_eq!(accept_timeout_flag(&cleared_then_interrupted), None);
+
+        let only_skipped = json!({
+            "id": "relay-3-0-0",
+            "accept_timeout": 120,
+            "stages": [
+                { "interrupted": true, "accept_timed_out": false },
+            ],
+        });
+        assert_eq!(accept_timeout_flag(&only_skipped), None);
+
+        let could_not_work_timed_out = json!({
+            "id": "relay-3-0-0",
+            "accept_timeout": 120,
+            "stages": [
+                { "accept_timed_out": false },
+                { "could_not_work": true, "accept_timed_out": true },
+            ],
+        });
+        assert_eq!(
+            accept_timeout_flag(&could_not_work_timed_out).as_deref(),
+            Some(" --accept-timeout 240")
+        );
     }
 
     #[cfg(unix)]
@@ -3130,5 +3301,61 @@ mod tests {
         .unwrap();
         assert!(root2.path().join("relay-0-0-2/run.json").is_file());
         assert!(root2.path().join("relay-0-0-2/stage1.agent.log").is_file());
+    }
+
+    #[test]
+    fn not_checked_run_and_stage_labels() {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(
+            root.path(),
+            "relay/7-7-7",
+            json!({
+                "task": "unchecked task",
+                "accept": Value::Null,
+                "unchecked": true,
+                "chain": ["agy"],
+                "chain_from": "picked",
+                "worktree": "/no/such/wt",
+            }),
+        )
+        .unwrap();
+        log.stage(
+            1,
+            "done",
+            "",
+            "",
+            json!({
+                "agent": "agy",
+                "how": "finished",
+                "secs": 3,
+                "agent_secs": 3,
+                "files": 1,
+                "accepted": false,
+                "not_checked": true,
+            }),
+        );
+        log.set("not_checked", json!(true));
+        log.finish(false);
+
+        let all = runs(root.path());
+        assert_eq!(result_word(&all[0]), "not checked");
+
+        let mut out = Vec::new();
+        assert_eq!(
+            show(
+                &mut out,
+                root.path(),
+                Path::new(""),
+                Some("relay-7-7-7"),
+                false,
+                false
+            ),
+            0
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("(not checked)"), "{text}");
+        assert!(text.contains("accept   (none)"), "{text}");
+        assert!(text.contains("acceptance: not checked"), "{text}");
+        assert!(!text.contains("accepted"), "{text}");
     }
 }

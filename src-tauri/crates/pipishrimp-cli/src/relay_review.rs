@@ -539,6 +539,7 @@ impl<'a> Reviews<'a> {
         command
             .current_dir(work_dir)
             .env("RELAY_BASE", &wt.base)
+            .env("PIPISHRIMP_IN_RELAY", "1")
             .args(unattended_argv_with_model(agent, prompt, model));
         if let Some(extra) = agent.stream_args {
             command.args(extra);
@@ -729,6 +730,9 @@ mod tests {
                 task: "make state.txt say fixed".into(),
                 chain: vec!["agy".into()],
                 accept: "grep -q fixed state.txt".into(),
+                unchecked: false,
+                chain_from: None,
+                picked_note: None,
                 accept_host: None,
                 accept_timeout: Duration::from_secs(600),
                 stage_timeout: Duration::from_secs(120),
@@ -741,6 +745,7 @@ mod tests {
                 wait_for_limit: None,
                 review: Some("cursor-agent".into()),
                 review_rounds: 1,
+                detached: false,
             }
         }
 
@@ -1010,7 +1015,10 @@ mod tests {
         );
         let (code, text) = s.run_and_stop();
         assert_eq!(code, 130, "{text}");
-        assert!(text.contains("to take that work: git merge "), "{text}");
+        assert!(
+            text.contains("to take that work: git merge --no-edit "),
+            "{text}"
+        );
         let (code, text) = s.resume();
         assert_eq!(code, 0, "{text}");
         let prompt = s.noted("agy.3");

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Relay defaults
+
+- Changed `relay` default `--stage-timeout` from 900 s to 2400 s.
+
 ## 2026-05-14
 
 ### AutoResearch Structured Run Detail
