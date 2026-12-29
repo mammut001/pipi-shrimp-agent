@@ -124,6 +124,7 @@ pub const DEFAULT_ACCEPT_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_STAGE_TIMEOUT_SECS: u64 = 2400;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_REPAIR_ROUNDS: usize = 0;
+pub const PICKED_REPAIR_ROUNDS: usize = 1;
 /// Maximum allowed value for `--review-rounds`.
 pub const MAX_REVIEW_ROUNDS: usize = 3;
 pub const DEFAULT_REVIEW_ROUNDS: usize = 1;
@@ -134,6 +135,8 @@ pub struct ResumeOptions {
     pub run: String,
     pub cwd: PathBuf,
     pub log_root: Option<PathBuf>,
+    /// Follow-up text saying what is still wrong or to change (`--resume <RUN> "<text>"`).
+    pub followup: Option<String>,
     pub chain: Option<Vec<String>>,
     pub accept: Option<String>,
     pub accept_host: Option<String>,
@@ -1876,6 +1879,16 @@ fn note_after_merge<W: Write>(w: &mut W, log: &Option<RunLog>) {
     }
 }
 
+/// After the merge line (or where it would be) on endings that leave work on a branch.
+fn note_change_it<W: Write>(w: &mut W, log: &Option<RunLog>) {
+    if let Some(id) = log.as_ref().and_then(|log| log.id()) {
+        let _ = writeln!(
+            w,
+            "Change it:  pipishrimp relay --resume {id} \"<what is still wrong>\""
+        );
+    }
+}
+
 /// After the merge command: what to do when the user signs their commits.
 fn note_unsigned<W: Write>(w: &mut W, wt: &Worktree) {
     let commits = format!("{}..{}", wt.base, wt.branch);
@@ -2092,6 +2105,23 @@ fn branch_unchanged(wt: &Worktree, normalized: Option<&str>, went_back: Option<&
     } else {
         branch_diff_files(wt, normalized).is_empty()
     }
+}
+
+fn branch_diff_from_start_empty(wt: &Worktree, normalized: Option<&str>) -> bool {
+    let from = normalized.unwrap_or(&wt.start);
+    git(
+        &wt.path,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            from,
+            "HEAD",
+        ],
+    )
+    .trim()
+    .is_empty()
 }
 
 /// `(sha, subject)` of the repository's stash entries.
@@ -2339,6 +2369,16 @@ pub fn run_resume_with_stop<W: Write>(
     stop: &StopFlag,
 ) -> i32 {
     run_resume_inner(w, path_var, req, stop, &WaitClock::default())
+}
+
+/// Task text a follow-up run will record, for the start lock and same-task guard.
+pub fn followup_guard_task(
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+    run_ref: &str,
+    followup: &str,
+) -> Option<String> {
+    relay_resume::followup_guard_task(root, cwd, run_ref, followup)
 }
 
 fn run_resume_inner<W: Write>(
@@ -2928,6 +2968,7 @@ fn run_inner_with_resume<W: Write>(
     // The check passed on carried-over work, and nobody knows whether it passes on the base.
     let mut carried_passes = false;
     let from_unchecked = resume.as_ref().is_some_and(|p| p.from_unchecked);
+    let is_followup = resume.as_ref().is_some_and(|p| p.is_followup);
     if opts.unchecked {
         for name in unlinked_dependencies(&wt, &prefix, &links) {
             let _ = writeln!(w, "{}", not_linked_note(&name));
@@ -3230,6 +3271,7 @@ fn run_inner_with_resume<W: Write>(
     let mut current_repair: Option<(usize, usize)> = None;
     let mut waits_done = 0usize;
     let mut waited_total = Duration::ZERO;
+    let followup_already_passes = is_followup && pre_accept_passed;
     loop {
         if accepted {
             if reviews.is_none() {
@@ -4325,12 +4367,17 @@ fn run_inner_with_resume<W: Write>(
             out_of_usage_passed = false;
         }
         // Refuse a later agent's unclean pass only when the check already passed as the usage ran
-        // out (it then proves nothing). A stage cut off by a usage limit never settles.
+        // out (it then proves nothing). On a follow-up whose check already passed on the
+        // carried-over work, a pass with no file change since the follow-up proves nothing either.
+        // A stage cut off by a usage limit never settles.
+        let no_followup_change = followup_already_passes
+            && stage_accepted
+            && branch_diff_from_start_empty(&wt, normalized.as_deref());
         let pass_shows_nothing = !opts.unchecked
             && stage_accepted
-            && (base_passes || carried_passes)
-            && !clean_finish
-            && out_of_usage.is_none();
+            && out_of_usage.is_none()
+            && (((base_passes || carried_passes || followup_already_passes) && !clean_finish)
+                || no_followup_change);
         unproven = pass_shows_nothing.then(|| (f.agent.binary, how.clone()));
         let stage_not_checked = opts.unchecked
             && last_taken
@@ -4743,7 +4790,12 @@ fn run_inner_with_resume<W: Write>(
                     .to_string(),
             );
         }
-        if carried_passes && from_unchecked {
+        if followup_already_passes {
+            cautions.push(
+                "the acceptance command already passed on the carried-over work, so a pass does not show that the follow-up was done"
+                    .to_string(),
+            );
+        } else if carried_passes && from_unchecked {
             cautions.push(
                 "the acceptance command already passed on the carried-over work and was never run without the change, so a pass may not show that the task was done"
                     .to_string(),
@@ -4871,6 +4923,7 @@ fn run_inner_with_resume<W: Write>(
             } else {
                 let _ = writeln!(w, "{label} git merge --no-edit {branch}");
             }
+            note_change_it(w, &log);
             note_unsigned(w, &wt);
             note_log(w, &log);
             return 3;
@@ -4997,6 +5050,7 @@ fn run_inner_with_resume<W: Write>(
             );
         }
         note_after_merge(w, &log);
+        note_change_it(w, &log);
         note_unsigned(w, &wt);
         note_log(w, &log);
         0
@@ -5062,6 +5116,7 @@ fn run_inner_with_resume<W: Write>(
                 let _ = writeln!(w, "  | {line}");
             }
         }
+        note_change_it(w, &log);
         note_log(w, &log);
         note_untried(w, &untried);
         note_continue(w, &log);
@@ -11390,8 +11445,14 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         );
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 2, "{text}");
-        assert_eq!(text.lines().count(), 1, "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains("git merge relay/ok"), "{text}");
+        assert!(
+            text.contains(
+                "To change it further: pipishrimp relay --resume relay-ok \"<what to change>\""
+            ),
+            "{text}"
+        );
 
         // Branch no longer exists.
         write_run_json(
@@ -13110,6 +13171,12 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let why = relay_resume::prepare(&req, &fast_clock()).err().unwrap();
         assert!(
             why.starts_with("older was already continued as newer (accepted)"),
+            "{why}"
+        );
+        assert!(
+            why.contains(
+                "To change it further: pipishrimp relay --resume newer \"<what to change>\""
+            ),
             "{why}"
         );
 

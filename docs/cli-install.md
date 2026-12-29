@@ -405,9 +405,9 @@ pipishrimp relay "fix the failing test in calc.py" --chain agy,grok:grok-4.7 --a
 
 Calls missing `--chain` or `--accept` (or with `--detach`) start in the background so the run survives when the caller
 exits; exit 0 of a detached start means "started", not finished. Pass `--foreground` to stay attached (`--detach`
-and `--foreground` conflict). Calls with `--resume` or both `--chain` and `--accept` stay in the foreground unless
-`--detach` is given. On Windows or without a data directory, relay runs in the foreground with a note. Starting the
-same bare task twice while one is still running in the same repository exits 2.
+and `--foreground` conflict). Calls with `--resume` (without a follow-up text) or both `--chain` and `--accept` stay in the foreground unless
+`--detach` is given. A follow-up (`--resume <id> "<text>"`) detaches like a bare start. On Windows or without a data directory, relay runs in the foreground with a note. Starting the
+same bare task or follow-up twice while one is still running in the same repository exits 2.
 
 `pipishrimp relay-wait [RUN] [--max SECS]` waits up to `--max` seconds (default 100; `0` means no limit), prints the
 last 8 KB of `output.log` (or the `relay-log` view if absent) once the relay process has exited, and returns 0
@@ -552,7 +552,7 @@ be written (a full disk), relay says so.
   255. `run.json` (`accept_host`) and `relay-log` (`check on ...`) record where the check ran. After the run,
   `refs/heads/relay-check/<run id>` is deleted (best effort; if that fails, stderr shows the command that removes it); the reusable worktree stays so build caches remain
   warm. To remove it: `ssh <HOST> 'git -C <PATH> worktree remove --force <PATH>-relay-check'`. Git LFS objects are not sent to the check host.
-- `--repair <N>`: default `0`, at most `5`. When an agent ended normally, changed at least one file, and `--accept`
+- `--repair <N>`: default `1` when relay picked the chain with `--accept`, else `0`; at most `5`. When an agent ended normally, changed at least one file, and `--accept`
   failed, the same agent receives the hand-off packet with the check's output again as a new stage (up to `N`
   times) before moving to the next agent in `--chain`. `--stage-timeout` applies to each round. `relay`,
   `relay-log`, and `relay-status` display `repair 1/2` (`repair` / `repair_max` in `run.json` and `live.json`).
@@ -590,8 +590,8 @@ be written (a full disk), relay says so.
   earlier stages' work is named and not taken, and the relay branch stays as it was); a pass with no file changed is one of the cautions above.
 - When no stage passes, the end of the acceptance output is printed.
 - `pipishrimp relay-clean [<run>] [--days 3] [--yes]` previews (or with `--yes` does) removing what runs left.
-  `<run>` (id, branch name or `last`, as for `relay-log`) takes exactly that run whatever its age, for the run you
-  just merged; a run that is still going is refused (exit 1), and `--days` cannot be combined with it. What
+  `<run>` (id, branch name or `last`, as for `relay-log`) takes that run and the runs it went on from (`resumed_from`, at most 20) whatever their age, each by the same rules;
+  if the named run is still going it is refused (exit 1) and nothing else is touched, and `--days` cannot be combined with it. What
   relay-clean keeps would be lost with `git worktree remove --force`. Without `<run>` it takes worktrees of runs
   older than that many days (finished, or interrupted and the process is dead) and the branches that hold nothing the
   user lacks (no commit of their own, only commits with the same files as the base, or contained in another local or
@@ -628,10 +628,16 @@ this repository).
   and record are only read. `relay-log` and `relay-status` show an older run that did not get there as
   `continued as <id>` (`continued_as` in `--json`). Resuming it again is refused (exit 2) when the continuation is
   running or was accepted, and noted when it was not.
-- The task comes from the old record; giving a `PROMPT` is an error. Every other option keeps the old run's
-  value unless you give it again. The run works in the same repository and subdirectory, wherever you start it.
-- It refuses (exit 2) a run that is unknown, ambiguous, still running, already accepted (it prints the
-  `git merge` command), or whose branch or repository is gone. It also refuses while the agent or check of a killed
+- The task comes from the old record. Giving a text (`pipishrimp relay --resume <id> "<what is still wrong>"`, or `-` for stdin)
+  starts a follow-up from the work so far (also on an accepted or NOT CHECKED run): it appends the text under
+  `## Asked for after looking at the work so far`, always runs an agent, detaches unless `--foreground`, and checks
+  whether `--accept` already passes on the carried-over work (a pass with changes adds a caution; with no file
+  changed since the follow-up it is not accepted). Endings that leave work on a branch print `Change it:`. Every
+  other option keeps the old run's value unless you give it again. After merging, start a new relay for more changes.
+  The run works in the same repository and subdirectory, wherever you start it.
+- It refuses (exit 2) a run that is unknown, ambiguous, still running, already accepted without a follow-up text
+  (it prints the `git merge` and `--resume <id> "<what to change>"` commands), or whose branch (merged or removed;
+  start a new relay with the whole task) or repository is gone. It also refuses while the agent or check of a killed
   relay is still running (macOS and Linux) and prints the `kill -- -<pgid>` that stops it; relay never does that itself.
 - The new branch starts at the tip of the old one. Uncommitted changes in the old worktree (new files too, not
   ignored ones) are added as one commit. Relay prints a note about whatever it cannot carry: commits on another

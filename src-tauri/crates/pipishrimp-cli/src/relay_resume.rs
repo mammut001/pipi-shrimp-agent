@@ -52,6 +52,30 @@ pub(crate) struct ResumePlan {
     pub continued_as: Option<String>,
     /// The run resumed from had no acceptance command (it ended NOT CHECKED).
     pub from_unchecked: bool,
+    /// True when the caller supplied follow-up text (`--resume <run> "<text>"`).
+    pub is_followup: bool,
+}
+
+const FOLLOWUP_HEADING: &str = "## Asked for after looking at the work so far";
+
+fn append_followup(old_task: &str, followup: &str) -> String {
+    format!(
+        "{}\n\n{FOLLOWUP_HEADING}\n{}",
+        old_task.trim_end_matches('\n'),
+        followup.trim()
+    )
+}
+
+/// Task text a follow-up run will record, for the start lock and same-task guard.
+pub(crate) fn followup_guard_task(
+    root: &Path,
+    cwd: &Path,
+    which: &str,
+    followup: &str,
+) -> Option<String> {
+    let old = select_run(root, cwd, which).ok()?;
+    let old_task = old["task"].as_str()?;
+    Some(append_followup(old_task, followup))
 }
 
 impl ResumePlan {
@@ -142,7 +166,7 @@ fn select_run(root: &Path, cwd: &Path, which: &str) -> Result<Value, String> {
     }
 }
 
-fn check_resumable(old: &Value) -> Result<String, String> {
+fn check_resumable(old: &Value, has_followup: bool) -> Result<String, String> {
     let old_id = old["id"].as_str().unwrap_or("?").to_string();
     let finished = old["finished"].as_bool() == Some(true);
     let interrupted = relay_log::is_interrupted(old);
@@ -157,10 +181,10 @@ fn check_resumable(old: &Value) -> Result<String, String> {
             Some(false) => {}
         }
     }
-    if finished && old["accepted"].as_bool() == Some(true) {
+    if finished && old["accepted"].as_bool() == Some(true) && !has_followup {
         let branch = old["branch"].as_str().unwrap_or("?");
         return Err(format!(
-            "{old_id} was already accepted; merge it with: git merge {branch}"
+            "{old_id} was already accepted; merge it with: git merge {branch}\nTo change it further: pipishrimp relay --resume {old_id} \"<what to change>\""
         ));
     }
     Ok(old_id)
@@ -258,10 +282,13 @@ fn merge_options(
     start_dir: PathBuf,
 ) -> Result<RelayOptions, String> {
     let old_id = old["id"].as_str().unwrap_or(&req.run);
-    let task = old["task"]
+    let old_task = old["task"]
         .as_str()
-        .ok_or_else(|| format!("{old_id} has no task recorded"))?
-        .to_string();
+        .ok_or_else(|| format!("{old_id} has no task recorded"))?;
+    let task = match &req.followup {
+        Some(text) => append_followup(old_task, text),
+        None => old_task.to_string(),
+    };
     let chain = req.chain.clone().unwrap_or_else(|| {
         old["chain"]
             .as_array()
@@ -693,8 +720,17 @@ pub(crate) fn prepare(
     let Some(root) = req.log_root.as_deref() else {
         return Err("no data directory available (set PIPI_SHRIMP_DATA_DIR)".to_string());
     };
+    let is_followup = match &req.followup {
+        Some(text) if text.trim().is_empty() => {
+            return Err(
+                "the task is empty (give a prompt, or `-` with the task on stdin)".to_string(),
+            );
+        }
+        Some(_) => true,
+        None => false,
+    };
     let old = select_run(root, &req.cwd, &req.run)?;
-    let old_id = check_resumable(&old)?;
+    let old_id = check_resumable(&old, is_followup)?;
     let all = relay_log::runs(root);
     let mut continued_as = None;
     if let Some(next) = relay_log::continuation(&all, &old_id) {
@@ -703,7 +739,7 @@ pub(crate) fn prepare(
             "accepted" | "accepted (!)" => {
                 let branch = next["branch"].as_str().unwrap_or("?");
                 return Err(format!(
-                    "{old_id} was already continued as {id} (accepted); merge it with: git merge {branch}"
+                    "{old_id} was already continued as {id} (accepted); merge it with: git merge {branch}\nTo change it further: pipishrimp relay --resume {id} \"<what to change>\""
                 ));
             }
             "running" => {
@@ -736,7 +772,9 @@ pub(crate) fn prepare(
     )
     .map(|s| s.trim().to_string())
     .filter(|s| is_hex_sha(s)) else {
-        return Err(format!("branch {old_branch} for {old_id} no longer exists"));
+        return Err(format!(
+            "branch {old_branch} for {old_id} no longer exists (it was merged or removed); start a new relay with the whole task"
+        ));
     };
     let Some(original_base) = old["base"]
         .as_str()
@@ -798,7 +836,8 @@ pub(crate) fn prepare(
         .then(|| old["base_passes"].as_bool().or_else(|| base_answer(&old)))
         .flatten();
     let exhausted = seed_exhausted(&old, &effective_old, &opts.chain, (clock.now_secs)());
-    let can_accept = !opts.unchecked
+    let can_accept = !is_followup
+        && !opts.unchecked
         && !carried_between
         && can_accept_without_agent_base(&old, &effective_old, &opts.accept);
     let adopted = adopted_candidates(&old, &effective_old);
@@ -824,6 +863,7 @@ pub(crate) fn prepare(
         from_unchecked: old["unchecked"].as_bool() == Some(true)
             || old["from_unchecked"].as_bool() == Some(true)
             || matches!(old.get("accept"), Some(Value::Null)),
+        is_followup,
     };
     Ok((opts, plan))
 }

@@ -22,6 +22,8 @@ use crate::relay_remote::sh_quote;
 pub(crate) const DEFAULT_DAYS: u64 = 3;
 /// Worktrees without a record named for each place.
 const MAX_ORPHANS: usize = 20;
+/// Maximum runs taken by `relay-clean <run>` when following `resumed_from` (including the named run).
+const MAX_LINEAGE: usize = 20;
 const STILL_RUNNING: &str = "its agent or check is still running; see `pipishrimp relay-status`";
 
 fn now() -> u64 {
@@ -683,11 +685,11 @@ fn drop_excluded<W: Write>(
     }
 }
 
-/// `only` takes that run alone, whatever its age.
+/// `only` takes those runs alone, whatever their age.
 fn classify_runs(
     root: &Path,
     all: &[Value],
-    only: Option<&str>,
+    only: Option<&[String]>,
     older_than_days: u64,
 ) -> (Vec<Plan>, Vec<Hold>) {
     let cutoff = now().saturating_sub(older_than_days.saturating_mul(86_400));
@@ -699,12 +701,24 @@ fn classify_runs(
         };
         let started = r["started"].as_u64().unwrap_or(u64::MAX);
         match only {
-            Some(only) if only != id => continue,
+            Some(ids) if !ids.iter().any(|x| x == id) => continue,
             None if started > cutoff => continue, // too recent to judge
             _ => {}
         }
         // A dead or interrupted process will not finish. Unknown stays until we can tell.
         if r["finished"].as_bool() != Some(true) && !is_interrupted(r) && alive(r) != Some(false) {
+            if only.is_some() {
+                let reason = if alive(r) == Some(true) {
+                    "it is still running; see `pipishrimp relay-status`"
+                } else {
+                    "it cannot be shown to have stopped (no process info)"
+                };
+                holds.push(Hold {
+                    id: id.to_string(),
+                    path: r["worktree"].as_str().unwrap_or(branch).to_string(),
+                    reason,
+                });
+            }
             continue;
         }
         if !branch.starts_with("relay/") {
@@ -937,7 +951,29 @@ pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) ->
     run_in(w, root, &places, older_than_days, yes)
 }
 
-/// `pipishrimp relay-clean <run>`: that run alone, looked up as `relay-log` does.
+/// `start`'s id followed by the runs it went on from (`resumed_from`), at most `MAX_LINEAGE`
+/// in total, stopping at a missing record or a loop.
+fn lineage(all: &[Value], start: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cur = Some(start);
+    while let Some(r) = cur {
+        if ids.len() >= MAX_LINEAGE {
+            break;
+        }
+        let Some(id) = r["id"].as_str().filter(|s| !s.is_empty()) else {
+            break;
+        };
+        if ids.iter().any(|seen: &String| seen == id) {
+            break;
+        }
+        ids.push(id.to_string());
+        let parent = r["resumed_from"].as_str().filter(|s| !s.is_empty());
+        cur = parent.and_then(|pid| all.iter().find(|o| o["id"].as_str() == Some(pid)));
+    }
+    ids
+}
+
+/// `pipishrimp relay-clean <run>`: that run and the runs it went on from, looked up as `relay-log` does.
 pub fn run_one<W: Write>(w: &mut W, root: &Path, which: &str, yes: bool) -> i32 {
     let all = match try_runs(root) {
         Ok(all) => all,
@@ -973,7 +1009,8 @@ pub fn run_one<W: Write>(w: &mut W, root: &Path, which: &str, yes: bool) -> i32 
         let _ = writeln!(w, "relay-clean: {id}: {why}");
         return 1;
     }
-    report(w, root, &all, Some(id), &[], DEFAULT_DAYS, yes)
+    let ids = lineage(&all, r);
+    report(w, root, &all, Some(&ids), &[], DEFAULT_DAYS, yes)
 }
 
 fn run_in<W: Write>(
@@ -997,7 +1034,7 @@ fn report<W: Write>(
     w: &mut W,
     root: &Path,
     all: &[Value],
-    only: Option<&str>,
+    only: Option<&[String]>,
     places: &[PathBuf],
     older_than_days: u64,
     yes: bool,
@@ -1012,7 +1049,7 @@ fn report<W: Write>(
         .collect();
     if plans.is_empty() && holds.is_empty() && unrecorded.is_empty() {
         let _ = match only {
-            Some(id) => writeln!(w, "nothing to clean for {id} (no worktree, and no branch that holds nothing new)"),
+            Some(ids) => writeln!(w, "nothing to clean for {} (no worktree, and no branch that holds nothing new)", ids[0]),
             None => writeln!(w, "nothing to clean (runs older than {older_than_days} day(s) with a worktree or a branch that holds nothing new)"),
         };
         return 0;
@@ -1066,7 +1103,7 @@ fn report<W: Write>(
     }
     if !yes && !plans.is_empty() {
         let args = match only {
-            Some(id) => format!(" {id}"),
+            Some(ids) => format!(" {}", ids[0]),
             None if older_than_days == DEFAULT_DAYS => String::new(),
             None => format!(" --days {older_than_days}"),
         };
@@ -2454,5 +2491,35 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text.matches("emptied by the system").count(), MAX_ORPHANS);
         assert!(text.contains("... and 3 more"), "{text}");
+    }
+
+    #[test]
+    fn lineage_stops_at_missing_parent_loop_and_cap() {
+        let mk = |id: &str, from: Option<&str>| match from {
+            Some(p) => json!({ "id": id, "resumed_from": p }),
+            None => json!({ "id": id }),
+        };
+        let chain = vec![
+            mk("c", Some("b")),
+            mk("b", Some("a")),
+            mk("a", Some("missing")),
+        ];
+        assert_eq!(lineage(&chain, &chain[0]), vec!["c", "b", "a"]);
+
+        let looped = vec![mk("b", Some("a")), mk("a", Some("b"))];
+        assert_eq!(lineage(&looped, &looped[0]), vec!["b", "a"]);
+
+        let long: Vec<Value> = (0..25)
+            .map(|i| {
+                mk(
+                    &format!("r{i}"),
+                    (i > 0).then(|| format!("r{}", i - 1)).as_deref(),
+                )
+            })
+            .collect();
+        let got = lineage(&long, long.last().unwrap());
+        assert_eq!(got.len(), MAX_LINEAGE);
+        assert_eq!(got[0], "r24");
+        assert_eq!(got[MAX_LINEAGE - 1], "r5");
     }
 }

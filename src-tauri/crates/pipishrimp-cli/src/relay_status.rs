@@ -2307,6 +2307,7 @@ mod tests {
             run: "relay-1".into(),
             cwd: root.path().to_path_buf(),
             log_root: Some(root.path().to_path_buf()),
+            followup: None,
             chain: None,
             accept: None,
             accept_host: None,

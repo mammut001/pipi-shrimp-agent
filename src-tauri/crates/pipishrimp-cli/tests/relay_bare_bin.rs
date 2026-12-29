@@ -771,3 +771,390 @@ fn unchecked_left_aside_last_stage_exits_1_as_not_finished() {
     );
     assert!(!out.contains("Finished, NOT CHECKED:"), "{out}");
 }
+
+#[test]
+fn followup_on_accepted_run_carries_work_prompt_and_caution() {
+    let e = Env::new();
+    let rec = tempfile::tempdir().unwrap();
+    let prompt_file = rec.path().join("prompt.txt");
+    let seen_file = rec.path().join("seen.txt");
+    e.stand_in("agy", "echo fixed > state.txt");
+
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt to say fixed",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+    assert!(
+        out1.contains(&format!(
+            "Change it:  pipishrimp relay --resume {id1} \"<what is still wrong>\""
+        )),
+        "{out1}"
+    );
+
+    // Plain --resume without a text still refuses an accepted run and teaches the follow-up.
+    let (rcode, rout, rerr) = e.run(&["relay", "--resume", &id1]);
+    assert_eq!(rcode, 2, "stdout:\n{rout}\nstderr:\n{rerr}");
+    assert!(
+        rout.contains(&format!(
+            "To change it further: pipishrimp relay --resume {id1} \"<what to change>\""
+        )),
+        "{rout}"
+    );
+
+    // Empty follow-up text is refused with exit 2.
+    let (ecode, eout, eerr) = e.run(&["relay", "--resume", &id1, "   "]);
+    assert_eq!(ecode, 2, "stdout:\n{eout}\nstderr:\n{eerr}");
+    assert!(eerr.contains("the task is empty"), "{eerr}");
+
+    // Single-word follow-up is allowed; file-name and subcommand guards still apply.
+    let (scode, _sout, serr) = e.run(&["relay", "--resume", &id1, "status"]);
+    assert_eq!(scode, 2, "{serr}");
+    assert!(serr.contains("pipishrimp relay-status"), "{serr}");
+
+    // Follow-up runs an agent even though --accept already passes on the carried-over work.
+    e.stand_in(
+        "agy",
+        &format!(
+            "printf '%s' \"$2\" > '{}'; cat state.txt > '{}'; echo accents > extra.txt",
+            prompt_file.display(),
+            seen_file.display()
+        ),
+    );
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "accented letters get lost",
+        "--foreground",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    let id2 = find_id(&out2).to_string();
+    assert!(!out2.contains("Accepted without another agent"), "{out2}");
+    assert!(out2.contains("Accepted, but check these first:"), "{out2}");
+    assert!(
+        out2.contains("already passed on the carried-over work"),
+        "{out2}"
+    );
+    assert!(
+        out2.contains(&format!(
+            "Change it:  pipishrimp relay --resume {id2} \"<what is still wrong>\""
+        )),
+        "{out2}"
+    );
+    assert_eq!(std::fs::read_to_string(&seen_file).unwrap().trim(), "fixed");
+    let prompt2 = std::fs::read_to_string(&prompt_file).unwrap();
+    assert!(prompt2.contains("fix state.txt to say fixed"), "{prompt2}");
+    assert!(
+        prompt2
+            .contains("## Asked for after looking at the work so far\naccented letters get lost"),
+        "{prompt2}"
+    );
+    let rec2 = e.latest_run_json();
+    assert_eq!(
+        rec2["task"],
+        "fix state.txt to say fixed\n\n## Asked for after looking at the work so far\naccented letters get lost"
+    );
+
+    // A second follow-up via stdin `-` keeps all prior sections.
+    let mut child = e
+        .cmd(&["relay", "--resume", &id2, "-", "--foreground"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"keep newlines too\n")
+            .unwrap();
+    }
+    let out3 = child.wait_with_output().unwrap();
+    assert_eq!(
+        out3.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out3.stdout),
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let prompt3 = std::fs::read_to_string(&prompt_file).unwrap();
+    assert!(prompt3.contains("fix state.txt to say fixed"), "{prompt3}");
+    assert!(prompt3.contains("accented letters get lost"), "{prompt3}");
+    assert!(prompt3.contains("keep newlines too"), "{prompt3}");
+    assert_eq!(
+        e.latest_run_json()["task"],
+        "fix state.txt to say fixed\n\n## Asked for after looking at the work so far\naccented letters get lost\n\n## Asked for after looking at the work so far\nkeep newlines too"
+    );
+}
+
+#[test]
+fn followup_on_not_checked_run_keeps_work_and_both_texts() {
+    let e = Env::new();
+    let rec = tempfile::tempdir().unwrap();
+    let prompt_file = rec.path().join("prompt.txt");
+    e.stand_in("agy", "echo fixed > state.txt");
+
+    let (code1, out1, err1) = e.run(&["relay", "fix state.txt", "--foreground"]);
+    assert_eq!(code1, 3, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+    assert!(
+        out1.contains(&format!(
+            "Change it:  pipishrimp relay --resume {id1} \"<what is still wrong>\""
+        )),
+        "{out1}"
+    );
+
+    e.stand_in(
+        "agy",
+        &format!(
+            "printf '%s' \"$2\" > '{}'; grep -q fixed state.txt && echo more >> state.txt",
+            prompt_file.display()
+        ),
+    );
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "add more to state.txt",
+        "--foreground",
+    ]);
+    assert_eq!(code2, 3, "stdout:\n{out2}\nstderr:\n{err2}");
+    let id2 = find_id(&out2).to_string();
+    assert!(
+        out2.contains(&format!(
+            "Change it:  pipishrimp relay --resume {id2} \"<what is still wrong>\""
+        )),
+        "{out2}"
+    );
+    let prompt = std::fs::read_to_string(&prompt_file).unwrap();
+    assert!(prompt.contains("fix state.txt"), "{prompt}");
+    assert!(
+        prompt.contains("## Asked for after looking at the work so far\nadd more to state.txt"),
+        "{prompt}"
+    );
+    assert_eq!(e.latest_run_json()["unchecked"], true);
+}
+
+#[test]
+fn followup_with_no_file_change_is_not_accepted_when_check_already_passes() {
+    let e = Env::new();
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+
+    // Agent exits 0 without changing any file since the follow-up.
+    e.stand_in("agy", "echo 'nothing to do'");
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "accented letters get lost",
+        "--foreground",
+    ]);
+    assert_eq!(code2, 1, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(out2.contains("Not finished:"), "{out2}");
+    assert!(
+        out2.contains("it also passed on the carried-over work"),
+        "{out2}"
+    );
+    let rec2 = e.latest_run_json();
+    assert_eq!(rec2["accepted"], false, "{rec2}");
+    assert!(rec2["unproven"].is_object(), "{rec2}");
+}
+
+#[test]
+fn followup_without_branch_exits_2_telling_to_start_new_relay() {
+    let e = Env::new();
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+    let branch = e.latest_run_json()["branch"].as_str().unwrap().to_string();
+
+    let status = Command::new("git")
+        .current_dir(e.repo.path())
+        .env("HOME", e.home.path())
+        .args(["branch", "-D", &branch])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let (code2, out2, err2) = e.run(&["relay", "--resume", &id1, "more work", "--foreground"]);
+    assert_eq!(code2, 2, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(out2.contains("no longer exists"), "{out2}");
+    assert!(out2.contains("merged or removed"), "{out2}");
+    assert!(
+        out2.contains("start a new relay with the whole task"),
+        "{out2}"
+    );
+}
+
+#[test]
+fn picked_chain_with_accept_gets_one_repair_round_and_typed_chain_gets_none() {
+    let e = Env::new();
+    let agent = "if grep -q attempt1 state.txt; then echo fixed > state.txt; else echo attempt1 > state.txt; fi";
+    e.stand_in("agy", agent);
+
+    // Picked chain + --accept without --repair defaults to repair = 1.
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--accept",
+        "grep -q fixed state.txt",
+        "--foreground",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    assert!(out1.contains("repair 1/1"), "{out1}");
+    let rec1 = e.latest_run_json();
+    assert_eq!(rec1["chain_from"], "picked");
+    assert_eq!(rec1["repair"], 1);
+    assert_eq!(rec1["stages"].as_array().unwrap().len(), 2);
+    assert_eq!(rec1["stages"][1]["repair"], 1);
+
+    // --repair 0 turns it off for a picked chain.
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--accept",
+        "grep -q fixed state.txt",
+        "--repair",
+        "0",
+        "--foreground",
+    ]);
+    assert_eq!(code2, 1, "stdout:\n{out2}\nstderr:\n{err2}");
+    let rec2 = e.latest_run_json();
+    assert_eq!(rec2["repair"], 0);
+    assert_eq!(rec2["stages"].as_array().unwrap().len(), 1);
+    assert!(
+        out2.contains(&format!(
+            "Change it:  pipishrimp relay --resume {} \"<what is still wrong>\"",
+            find_id(&out2)
+        )),
+        "{out2}"
+    );
+
+    // Typed --chain keeps repair = 0.
+    let (code3, out3, err3) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code3, 1, "stdout:\n{out3}\nstderr:\n{err3}");
+    let rec3 = e.latest_run_json();
+    assert_eq!(rec3["chain_from"], "typed");
+    assert_eq!(rec3["repair"], 0);
+    assert_eq!(rec3["stages"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn relay_clean_takes_lineage_respecting_dirty_and_refused_named_run() {
+    let e = Env::new();
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+    let rec1 = e.latest_run_json();
+    let wt1 = std::path::PathBuf::from(rec1["worktree"].as_str().unwrap());
+
+    e.stand_in("agy", "echo more > extra.txt");
+    let (code2, out2, err2) = e.run(&["relay", "--resume", &id1, "add extra.txt", "--foreground"]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    let id2 = find_id(&out2).to_string();
+    let rec2 = e.latest_run_json();
+    let wt2 = std::path::PathBuf::from(rec2["worktree"].as_str().unwrap());
+    let branch2 = rec2["branch"].as_str().unwrap().to_string();
+
+    let status = Command::new("git")
+        .current_dir(e.repo.path())
+        .env("HOME", e.home.path())
+        .args(["merge", "--no-edit", &branch2])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Preview lists both runs and leaves both worktrees on disk.
+    let (pcode, pout, perr) = e.run(&["relay-clean", &id2]);
+    assert_eq!(pcode, 0, "stdout:\n{pout}\nstderr:\n{perr}");
+    assert!(pout.contains(&id2) && pout.contains(&id1), "{pout}");
+    assert!(wt1.exists() && wt2.exists());
+
+    // With --yes, both worktrees are removed.
+    let (ccode, cout, cerr) = e.run(&["relay-clean", &id2, "--yes"]);
+    assert_eq!(ccode, 0, "stdout:\n{cout}\nstderr:\n{cerr}");
+    assert!(!wt1.exists() && !wt2.exists(), "{cout}");
+
+    // Dirty ancestor is kept with reason while child is cleaned; refused named run touches nothing.
+    e.stand_in("agy", "echo again > state.txt");
+    let (code3, out3, err3) = e.run(&["relay", "third task", "--foreground"]);
+    assert_eq!(code3, 3, "stdout:\n{out3}\nstderr:\n{err3}");
+    let id3 = find_id(&out3).to_string();
+    let wt3 = std::path::PathBuf::from(e.latest_run_json()["worktree"].as_str().unwrap());
+
+    e.stand_in("agy", "echo fourth > fourth.txt");
+    let (code4, out4, err4) = e.run(&["relay", "--resume", &id3, "add fourth.txt", "--foreground"]);
+    assert_eq!(code4, 3, "stdout:\n{out4}\nstderr:\n{err4}");
+    let id4 = find_id(&out4).to_string();
+    let wt4 = std::path::PathBuf::from(e.latest_run_json()["worktree"].as_str().unwrap());
+
+    std::fs::write(wt3.join("dirty.txt"), "keep me\n").unwrap();
+
+    // Mark id4 as unfinished without a pid so relay-clean refuses it.
+    let run4_path = e.data.path().join("relay-runs").join(&id4).join("run.json");
+    let mut run4: Value =
+        serde_json::from_str(&std::fs::read_to_string(&run4_path).unwrap()).unwrap();
+    run4["finished"] = Value::Bool(false);
+    run4.as_object_mut().unwrap().remove("pid");
+    std::fs::write(&run4_path, run4.to_string()).unwrap();
+
+    let (fcode, fout, ferr) = e.run(&["relay-clean", &id4, "--yes"]);
+    assert_eq!(fcode, 1, "stdout:\n{fout}\nstderr:\n{ferr}");
+    assert!(
+        wt3.exists() && wt4.exists(),
+        "refused named run must touch nothing"
+    );
+
+    // Once id4 is finished again, id4 is cleaned and dirty id3 is kept with the reason.
+    run4["finished"] = Value::Bool(true);
+    std::fs::write(&run4_path, run4.to_string()).unwrap();
+    let (gcode, gout, gerr) = e.run(&["relay-clean", &id4, "--yes"]);
+    assert_eq!(gcode, 0, "stdout:\n{gout}\nstderr:\n{gerr}");
+    assert!(!wt4.exists(), "{gout}");
+    assert!(
+        wt3.exists() && gout.contains("uncommitted changes"),
+        "{gout}"
+    );
+}

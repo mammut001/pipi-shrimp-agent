@@ -415,10 +415,9 @@ enum Command {
     /// Run a task through a chain of other coding agents, checking the result after each one
     #[command(before_help = RELAY_HELP_HEADER)]
     Relay {
-        /// The task; `-` reads it from stdin (not allowed with `--resume`)
-        #[arg(conflicts_with = "resume")]
+        /// The task, or with `--resume`, what is still wrong or to change; `-` reads it from stdin
         prompt: Option<String>,
-        /// Continue a previous relay run that ended without an accepted result (run id, unique prefix, or `last`)
+        /// Continue a previous relay run (run id, unique prefix, or `last`); add a text to say what is still wrong, also on an accepted or NOT CHECKED run
         #[arg(long, value_name = "RUN")]
         resume: Option<String>,
         /// Agents in order, e.g. `agy,cursor-agent` (see `pipishrimp agents`); `agent:model` picks that agent's model, e.g. `agy:gemini-helium-high,claude:claude-sonnet-5-5`
@@ -438,7 +437,7 @@ enum Command {
         #[arg(long, value_name = "SECS",
               value_parser = clap::value_parser!(u64).range(1..))]
         stage_timeout: Option<u64>,
-        /// Give the same agent up to N more rounds when it ended normally, changed files, and --accept failed (0..=5, default 0)
+        /// Give the same agent up to N more rounds when it ended normally, changed files, and --accept failed (0..=5; default 1 when relay picks the chain with --accept, else 0)
         #[arg(long, value_name = "N",
               value_parser = clap::value_parser!(u8).range(0..=5))]
         repair: Option<u8>,
@@ -963,6 +962,8 @@ async fn real_main(cli: Cli) -> i32 {
             use std::io::IsTerminal;
             let cwd = std::env::current_dir().unwrap_or_default();
             let is_bare = resume.is_none() && (chain.is_none() || accept.is_none());
+            let is_followup = resume.is_some() && prompt.is_some();
+            let use_start_guard = is_bare || is_followup;
             if is_bare && relay_defaults::in_relay() {
                 eprintln!("relay: {}", relay_defaults::NESTED_MSG);
                 std::process::exit(EXIT_USAGE);
@@ -991,7 +992,7 @@ async fn real_main(cli: Cli) -> i32 {
             // Read `-` (or piped input with no task arg) from stdin before setting up the stop
             // flag and signal handler so Ctrl-C still ends a relay waiting on stdin.
             let mut from_stdin = false;
-            let task = if resume.is_none() {
+            let task = if resume.is_none() || prompt.is_some() {
                 match prompt {
                     Some(p) if p == "-" => {
                         from_stdin = true;
@@ -1002,10 +1003,27 @@ async fn real_main(cli: Cli) -> i32 {
                             eprintln!("relay: could not read the task from stdin: {e}");
                             std::process::exit(EXIT_USAGE);
                         }
+                        if is_followup && text.trim().is_empty() {
+                            eprintln!(
+                                "relay: the task is empty (give a prompt, or `-` with the task on stdin)"
+                            );
+                            std::process::exit(EXIT_USAGE);
+                        }
                         text
                     }
                     Some(p) => {
-                        if is_bare {
+                        if is_followup {
+                            if p.trim().is_empty() {
+                                eprintln!(
+                                    "relay: the task is empty (give a prompt, or `-` with the task on stdin)"
+                                );
+                                std::process::exit(EXIT_USAGE);
+                            }
+                            if let Err(e) = relay_defaults::check_followup_task(&p, &cwd) {
+                                eprintln!("relay: {e}");
+                                std::process::exit(EXIT_USAGE);
+                            }
+                        } else if is_bare {
                             if let Err(e) = relay_defaults::check_bare_task(&p, &cwd) {
                                 eprintln!("relay: {e}");
                                 std::process::exit(EXIT_USAGE);
@@ -1044,9 +1062,9 @@ async fn real_main(cli: Cli) -> i32 {
                 let (mode, warn_fg) = relay_detach::decide_mode(
                     foreground,
                     detach,
-                    resume.is_some(),
-                    chain.is_some(),
-                    accept.is_some(),
+                    resume.is_some() && !is_followup,
+                    chain.is_some() && !is_followup,
+                    accept.is_some() && !is_followup,
                     can_detach,
                 );
                 if mode == relay_detach::RunMode::Detached {
@@ -1066,12 +1084,22 @@ async fn real_main(cli: Cli) -> i32 {
                     spawn_stop_flag_handler(stop.clone());
                     let need_chain_check = resume.is_none() && chain.is_none();
                     let code = tokio::task::spawn_blocking(move || {
-                        let start_lock = if is_bare {
-                            let lock = match relay_detach::lock_start(&root, &cwd, &task, &stop) {
-                                Ok(lock) => lock,
-                                Err(sig_code) => return sig_code,
+                        let start_lock = if use_start_guard {
+                            let guard_task = match resume.as_deref() {
+                                Some(run_ref) => {
+                                    relay::followup_guard_task(&root, &cwd, run_ref, &task)
+                                        .unwrap_or_else(|| task.clone())
+                                }
+                                None => task.clone(),
                             };
-                            if let Some(id) = relay_detach::same_task_running(&root, &cwd, &task) {
+                            let lock =
+                                match relay_detach::lock_start(&root, &cwd, &guard_task, &stop) {
+                                    Ok(lock) => lock,
+                                    Err(sig_code) => return sig_code,
+                                };
+                            if let Some(id) =
+                                relay_detach::same_task_running(&root, &cwd, &guard_task)
+                            {
                                 eprintln!("relay: {}", relay_detach::format_already_running(&id));
                                 return EXIT_USAGE;
                             }
@@ -1104,9 +1132,14 @@ async fn real_main(cli: Cli) -> i32 {
                     .unwrap_or(2);
                     std::process::exit(code);
                 }
-                if is_bare {
+                if use_start_guard {
                     if let Some(root) = log_root.as_deref() {
-                        if let Some(id) = relay_detach::same_task_running(root, &cwd, &task) {
+                        let guard_task = match resume.as_deref() {
+                            Some(run_ref) => relay::followup_guard_task(root, &cwd, run_ref, &task)
+                                .unwrap_or_else(|| task.clone()),
+                            None => task.clone(),
+                        };
+                        if let Some(id) = relay_detach::same_task_running(root, &cwd, &guard_task) {
                             eprintln!("relay: {}", relay_detach::format_already_running(&id));
                             std::process::exit(EXIT_USAGE);
                         }
@@ -1141,6 +1174,7 @@ async fn real_main(cli: Cli) -> i32 {
                     run: run_ref,
                     cwd,
                     log_root,
+                    followup: is_followup.then_some(task),
                     chain,
                     accept,
                     accept_host,
@@ -1163,6 +1197,11 @@ async fn real_main(cli: Cli) -> i32 {
             } else {
                 let idle_secs = idle_timeout.unwrap_or(relay::DEFAULT_IDLE_TIMEOUT_SECS);
                 let unchecked = accept.is_none();
+                let default_repair = if chain_from.as_deref() == Some("picked") && !unchecked {
+                    relay::PICKED_REPAIR_ROUNDS
+                } else {
+                    relay::DEFAULT_REPAIR_ROUNDS
+                };
                 let opts = relay::RelayOptions {
                     task,
                     chain: picked_chain.unwrap_or_default(),
@@ -1177,7 +1216,7 @@ async fn real_main(cli: Cli) -> i32 {
                     stage_timeout: std::time::Duration::from_secs(
                         stage_timeout.unwrap_or(relay::DEFAULT_STAGE_TIMEOUT_SECS),
                     ),
-                    repair: usize::from(repair.unwrap_or(relay::DEFAULT_REPAIR_ROUNDS as u8)),
+                    repair: usize::from(repair.unwrap_or(default_repair as u8)),
                     idle_timeout: (idle_secs != 0)
                         .then_some(std::time::Duration::from_secs(idle_secs)),
                     result_grace: relay::RESULT_GRACE,
@@ -2407,8 +2446,25 @@ mod tests {
             "--foreground"
         ])
         .is_err());
-        assert!(Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "prompt"]).is_err());
-        assert!(Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "-"]).is_err());
+        let parsed =
+            Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "prompt"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Relay {
+                prompt: Some(ref p),
+                resume: Some(ref r),
+                ..
+            }) if r == "abc" && p == "prompt"
+        ));
+        let parsed = Cli::try_parse_from(["pipishrimp", "relay", "--resume", "abc", "-"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Command::Relay {
+                prompt: Some(ref p),
+                resume: Some(ref r),
+                ..
+            }) if r == "abc" && p == "-"
+        ));
         assert!(Cli::try_parse_from([
             "pipishrimp",
             "relay",

@@ -208,6 +208,15 @@ pub fn in_relay() -> bool {
 
 /// Guard a positional task argument on a bare call when it is ASCII only with no whitespace.
 pub fn check_bare_task(task: &str, cwd: &Path) -> Result<(), String> {
+    check_task_words(task, cwd, true)
+}
+
+/// Guard a follow-up text on `--resume <run> "<text>"`: same checks except allowing one word.
+pub fn check_followup_task(task: &str, cwd: &Path) -> Result<(), String> {
+    check_task_words(task, cwd, false)
+}
+
+fn check_task_words(task: &str, cwd: &Path, reject_one_word: bool) -> Result<(), String> {
     if task.is_empty() || !task.is_ascii() || task.chars().any(char::is_whitespace) {
         return Ok(());
     }
@@ -222,9 +231,10 @@ pub fn check_bare_task(task: &str, cwd: &Path) -> Result<(), String> {
         "stop" => Err("did you mean: pipishrimp relay-stop".to_string()),
         "log" => Err("did you mean: pipishrimp relay-log".to_string()),
         "clean" => Err("did you mean: pipishrimp relay-clean".to_string()),
-        _ => Err(format!(
+        _ if reject_one_word => Err(format!(
             "\"{task}\" is one word. Say what to change and where."
         )),
+        _ => Ok(()),
     }
 }
 
@@ -555,6 +565,15 @@ mod tests {
         );
         assert!(check_bare_task("修复测试", dir.path()).is_ok());
         assert!(check_bare_task("fix the bug", dir.path()).is_ok());
+        assert!(check_followup_task("fix", dir.path()).is_ok());
+        assert_eq!(
+            check_followup_task("task.md", dir.path()).unwrap_err(),
+            "\"task.md\" is a file name, not a task. Type: pipishrimp relay - < task.md"
+        );
+        assert_eq!(
+            check_followup_task("status", dir.path()).unwrap_err(),
+            "did you mean: pipishrimp relay-status"
+        );
     }
 
     #[cfg(unix)]

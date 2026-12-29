@@ -26,11 +26,12 @@ work goes on. The agents see only the last commit and your text, not this conver
    - `Finished, NOT CHECKED` (exit 3): read the diff and run the project's tests in the worktree it names.
    - `Accepted` (exit 0): your check passed. Still read the diff.
    - `Accepted, but check these first`: look into every line listed.
+   - Not right yet, or more to change before the merge: `pipishrimp relay --resume <id> "what is still wrong"`.
    - Anything else: read the reason, fix it, then run the `Continue:` line.
 4. **Merge** only when the work is right and the user wants it: run the printed `git merge` line, then
    `pipishrimp relay-clean <id> --yes`. What it keeps would be lost with `git worktree remove --force`: look at it.
 
-Tell the user what relay reported and what you tested yourself. For more changes, merge, then start a new relay.
+Tell the user what relay reported and what you tested yourself. After merging, start a new relay for more changes.
 
 ## Better: give it a check
 Add `--accept '<command that passes only when the task is done>'`, for example
