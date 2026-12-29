@@ -1588,12 +1588,16 @@ fn unmerged_paths(wt_path: &Path) -> Option<Vec<String>> {
     Some(set.into_iter().collect())
 }
 
-fn unmerged_info(wt_path: &Path) -> Option<(BTreeMap<String, (bool, bool)>, bool)> {
+/// For each unmerged path: whether our side has it, and whether theirs has it.
+type UnmergedSides = BTreeMap<String, (bool, bool)>;
+
+/// The unmerged paths, and whether one of them is a submodule.
+fn unmerged_info(wt_path: &Path) -> Option<(UnmergedSides, bool)> {
     let out = git_ok_no_optional_locks(
         wt_path,
         &["-c", "core.quotepath=false", "ls-files", "--unmerged", "-z"],
     )?;
-    let mut stages: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    let mut stages = UnmergedSides::new();
     let mut has_gitlink = false;
     for entry in out.split('\0') {
         if entry.is_empty() {
