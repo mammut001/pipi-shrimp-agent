@@ -2279,6 +2279,7 @@ fn note_merge_target<W: Write>(
     if wt.bare {
         return;
     }
+    let mut advised = false;
     if let Some(started) = started_on {
         if let Some(now) = head_label(&wt.repo) {
             if now != started {
@@ -2332,6 +2333,7 @@ fn note_merge_target<W: Write>(
                                     printable(started)
                                 );
                             } else {
+                                advised = true;
                                 let advice = match run_id {
                                     Some(id) => format!(
                                         ". If it does: git merge --abort, then: pipishrimp relay --resume {id} \"keep both changes\""
@@ -2389,6 +2391,13 @@ fn note_merge_target<W: Write>(
             w,
             "note: untracked files in your checkout are in the way: {}; git merge will refuse until they are moved",
             some_of(&untracked)
+        );
+    }
+    // The user's branch may move after this ending; git's own message then says to edit by hand.
+    if let (false, Some(_), Some(id)) = (advised, started_on, run_id) {
+        let _ = writeln!(
+            w,
+            "If the merge conflicts:  git merge --abort, then: pipishrimp relay --resume {id} \"keep both changes\""
         );
     }
 }

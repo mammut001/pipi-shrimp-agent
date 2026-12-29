@@ -1207,7 +1207,7 @@ fn broken_check_reports_before_agent_and_same_output_note() {
     ]);
     assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
     let check_line = "check:  fails before any agent runs, as it should: ModuleNotFoundError: No module named slug";
-    let same_note = "note: the check printed the same as before any agent ran; if that is not the failure you expect, the command itself is wrong: ModuleNotFoundError: No module named slug";
+    let same_note = "note: the check says the same as before; if that is not the failure you expect, the command itself is wrong: ModuleNotFoundError: No module named slug";
     let check_pos = out.find(check_line).expect(&out);
     let stage1_pos = out.find("stage 1").expect(&out);
     assert!(check_pos < stage1_pos, "{out}");
@@ -1232,7 +1232,7 @@ fn broken_check_reports_before_agent_and_same_output_note() {
         "{qout}"
     );
     assert!(
-        !qout.contains("the check printed the same as before any agent ran"),
+        !qout.contains("the check says the same as before"),
         "{qout}"
     );
 
@@ -1276,9 +1276,28 @@ fn broken_check_reports_before_agent_and_same_output_note() {
     ]);
     assert_eq!(ccode, 1, "stdout:\n{cout}\nstderr:\n{cerr}");
     assert!(
-        !cout.contains("the check printed the same as before any agent ran"),
+        !cout.contains("the check says the same as before"),
         "{cout}"
     );
+}
+
+#[test]
+fn an_ending_with_a_merge_line_says_what_to_do_when_it_conflicts() {
+    let e = Env::new();
+    e.stand_in("agy", "echo fixed > state.txt");
+    for accept in [&["--accept", "grep -q fixed state.txt"][..], &[]] {
+        let mut args = vec!["relay", "fix state.txt", "--chain", "agy", "--foreground"];
+        args.extend(accept);
+        let (_, out, err) = e.run(&args);
+        assert!(out.contains("git merge "), "stdout:\n{out}\nstderr:\n{err}");
+        let id = find_id(&out);
+        assert!(
+            out.contains(&format!(
+                "If the merge conflicts:  git merge --abort, then: pipishrimp relay --resume {id} \"keep both changes\""
+            )),
+            "{out}"
+        );
+    }
 }
 
 #[test]
@@ -1321,6 +1340,7 @@ fn merge_target_notes_user_commit_uncommitted_and_switch() {
         )),
         "{out}"
     );
+    assert!(!out.contains("If the merge conflicts:"), "{out}");
     assert!(
         out.contains(
             "note: your checkout has uncommitted changes in state.txt; git merge will refuse until they are committed or stashed"
