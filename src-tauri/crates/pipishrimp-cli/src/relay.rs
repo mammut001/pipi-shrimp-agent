@@ -8986,7 +8986,7 @@ mod tests {
 
     #[test]
     fn a_stage_that_failed_is_described_with_its_stage_line_words() {
-        let prompt = second_prompt("echo 'boom details' >&2; exit 3");
+        let prompt = second_prompt("echo half > own.txt; echo 'boom details' >&2; exit 3");
         assert!(
             prompt.contains("How the previous stage ended: exit 3\n"),
             "{prompt}"
@@ -9014,7 +9014,7 @@ mod tests {
     #[test]
     fn the_errors_list_of_an_error_result_is_handed_on() {
         let prompt = second_prompt(
-            "cat <<'EOF'\n{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"first reason\",\"second reason\"]}\nEOF",
+            "echo half > own.txt\ncat <<'EOF'\n{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"first reason\",\"second reason\"]}\nEOF",
         );
         assert!(
             prompt.contains("How the previous stage ended: ended with an error result"),
@@ -13200,18 +13200,10 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
     #[test]
     fn the_result_error_beats_a_harmless_stderr_line_everywhere() {
         let bin = tempfile::tempdir().unwrap();
-        let rec = tempfile::tempdir().unwrap();
         let logs = tempfile::tempdir().unwrap();
-        script(
-            bin.path(),
-            "grok",
-            "echo '[claude-code:unrecognized_model] {}' >&2\ncat <<'EOF'\n{\"type\":\"result\",\"is_error\":true,\"result\":\"the model is not available\"}\nEOF\nexit 1",
-        );
-        script(
-            bin.path(),
-            "cursor-agent",
-            &format!("echo \"$2\" > {}/prompt2.txt; exit 1", rec.path().display()),
-        );
+        let body = "echo '[claude-code:unrecognized_model] {}' >&2\ncat <<'EOF'\n{\"type\":\"result\",\"is_error\":true,\"result\":\"the model is not available\"}\nEOF\nexit 1";
+        script(bin.path(), "grok", body);
+        script(bin.path(), "cursor-agent", "exit 1");
         let r = repo();
         let mut o = opts(r.path(), &["grok", "cursor-agent"], Duration::from_secs(20));
         o.log_root = Some(logs.path().to_path_buf());
@@ -13225,7 +13217,8 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         );
         let run_rec = &crate::relay_log::runs(logs.path())[0];
         assert_eq!(run_rec["stages"][0]["reason"], "the model is not available");
-        let prompt = std::fs::read_to_string(rec.path().join("prompt2.txt")).unwrap();
+        // An agent that did nothing hands nothing on; one that changed a file does.
+        let prompt = second_prompt(&format!("echo half > own.txt\n{body}"));
         assert!(
             prompt.contains("The agent's last error output:\nthe model is not available\n"),
             "{prompt}"
@@ -13289,7 +13282,11 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
     fn the_hand_off_gets_the_line_that_says_why() {
         let bin = tempfile::tempdir().unwrap();
         let rec = tempfile::tempdir().unwrap();
-        script(bin.path(), "grok", &fails_with(REFUSED_OPTION));
+        script(
+            bin.path(),
+            "grok",
+            &format!("echo half > own.txt\n{}", fails_with(REFUSED_OPTION)),
+        );
         script(
             bin.path(),
             "cursor-agent",
@@ -18999,6 +18996,13 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         assert!(!clean_prompt.contains("(claude)"), "{clean_prompt}");
 
         // Dirty worktree: carried-over edits belong to `claude`, so `claude` stays previous.
+        // The accepted run from above would refuse another one from `relay-b`.
+        for entry in std::fs::read_dir(logs2.path()).unwrap().flatten() {
+            if entry.file_name() != "relay-a" && entry.file_name() != "relay-b" {
+                let _ = std::fs::remove_dir_all(entry.path());
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         std::fs::write(wt_b.join("wip.txt"), "uncommitted\n").unwrap();
         script(
             bin.path(),
