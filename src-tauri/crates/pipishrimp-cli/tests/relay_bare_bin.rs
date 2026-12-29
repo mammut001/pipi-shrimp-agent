@@ -3,9 +3,12 @@
 
 #![cfg(unix)]
 
+use pipishrimp_core::external::KNOWN;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 struct Env {
     bin: tempfile::TempDir,
@@ -14,6 +17,31 @@ struct Env {
     cfg: tempfile::TempDir,
     data: tempfile::TempDir,
     repo: tempfile::TempDir,
+}
+
+/// The commands of `/usr/bin` and `/bin` without any coding agent, so that an agent installed there
+/// is never started by a test.
+fn system_bin() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("system-bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        for from in ["/usr/bin", "/bin"] {
+            for entry in std::fs::read_dir(from).unwrap().flatten() {
+                let name = entry.file_name();
+                if KNOWN.iter().any(|a| name == a.binary) {
+                    continue;
+                }
+                match std::os::unix::fs::symlink(entry.path(), dir.join(&name)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                        panic!("link {name:?}: {e}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        dir
+    })
 }
 
 impl Env {
@@ -56,13 +84,15 @@ impl Env {
             .current_dir(self.repo.path())
             .env(
                 "PATH",
-                format!("{}:/usr/bin:/bin", self.bin.path().display()),
+                format!("{}:{}", self.bin.path().display(), system_bin().display()),
             )
             .env("HOME", self.home.path())
             .env("TMPDIR", self.tmp.path())
             .env("PIPISHRIMP_CONFIG_DIR", self.cfg.path())
             .env("PIPI_SHRIMP_DATA_DIR", self.data.path())
             .env_remove("PIPISHRIMP_IN_RELAY")
+            .env_remove("CODEX_API_KEY")
+            .env_remove("CODEX_HOME")
             .stdin(Stdio::null());
         c
     }
@@ -113,7 +143,7 @@ fn bare_call_picks_agents_runs_unchecked_and_exits_3() {
     e.stand_in(
         "agy",
         &format!(
-            "echo fixed > state.txt; printf '%s' \"$PIPISHRIMP_IN_RELAY\" > {}/in_relay; echo 'done making fix'",
+            "if [ \"$1\" = models ]; then exit 0; fi\necho fixed > state.txt; printf '%s' \"$PIPISHRIMP_IN_RELAY\" > {}/in_relay; echo 'done making fix'",
             rec.path().display()
         ),
     );
@@ -195,7 +225,7 @@ fn bare_call_with_no_agents_exits_2() {
     assert_eq!(code, 2, "{err}");
     assert!(
         err.contains(
-            "relay: none of the agents it can start is on PATH (agy, cursor-agent, grok, claude). Install one, sign in to it, and run the same command again."
+            "relay: none of the agents it can start is on PATH (agy, cursor-agent, grok, codex, claude). Install one, sign in to it, and run the same command again."
         ),
         "{err}"
     );
@@ -225,7 +255,10 @@ fn bare_call_refuses_review_and_accept_host_without_accept() {
 #[test]
 fn bare_call_input_guards_nested_env_and_cjk() {
     let e = Env::new();
-    e.stand_in("agy", "echo fixed > state.txt");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo fixed > state.txt",
+    );
     std::fs::write(e.repo.path().join("task.md"), "do the thing").unwrap();
 
     // No task with empty stdin (immediate EOF).
@@ -352,7 +385,10 @@ fn relay_help_and_top_level_examples_show_bare_start() {
 #[test]
 fn resume_unchecked_without_and_with_accept() {
     let e = Env::new();
-    e.stand_in("agy", "echo fixed > state.txt");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo fixed > state.txt",
+    );
 
     let (code, out, err) = e.run(&["relay", "fix state.txt", "--foreground"]);
     assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
@@ -403,7 +439,10 @@ fn bare_call_exits_1_when_no_file_changed_or_agent_cut_off() {
         "{out}"
     );
 
-    e.stand_in("agy", "echo wip > state.txt; exit 1");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo wip > state.txt; exit 1",
+    );
     let (code2, out2, err2) = e.run(&["relay", "fix state.txt", "--foreground"]);
     assert_eq!(code2, 1, "stdout:\n{out2}\nstderr:\n{err2}");
     assert!(
@@ -425,7 +464,7 @@ fn detached_start_duplicate_guard_wait_and_output_log() {
     e.stand_in(
         "agy",
         &format!(
-            "while [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt; echo 'done detached'",
+            "if [ \"$1\" = models ]; then exit 0; fi\nwhile [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt; echo 'done detached'",
             release.display()
         ),
     );
@@ -507,7 +546,7 @@ fn detached_stop_and_stdin_pipe() {
     e.stand_in(
         "agy",
         &format!(
-            "while [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt",
+            "if [ \"$1\" = models ]; then exit 0; fi\nwhile [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt",
             release.display()
         ),
     );
@@ -574,7 +613,7 @@ fn two_simultaneous_bare_starts_run_one_agent() {
     e.stand_in(
         "agy",
         &format!(
-            "printf 'x\\n' >> '{}'; while [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt",
+            "if [ \"$1\" = models ]; then exit 0; fi\nprintf 'x\\n' >> '{}'; while [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt",
             started_file.display(),
             release.display()
         ),
@@ -631,7 +670,7 @@ fn work_not_taken_reports_not_finished_and_worktree() {
     let e = Env::new();
     e.stand_in(
         "agy",
-        "echo fixed > state.txt; git checkout -q --orphan elsewhere; git add -A; git commit -q -m elsewhere",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo fixed > state.txt; git checkout -q --orphan elsewhere; git add -A; git commit -q -m elsewhere",
     );
 
     let (code, out, err) = e.run(&["relay", "fix state.txt", "--foreground"]);
@@ -667,7 +706,10 @@ fn submodule_only_edit_reports_nothing_on_branch() {
     git(&["update-index", "--add", "--cacheinfo", &link]);
     git(&["commit", "-q", "-m", "add submodule"]);
 
-    e.stand_in("agy", "echo inner > sub/file.txt");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo inner > sub/file.txt",
+    );
 
     let (code, out, err) = e.run(&["relay", "update submodule file", "--foreground"]);
     assert_eq!(code, 1, "stdout:\n{out}\nstderr:\n{err}");
@@ -717,7 +759,10 @@ fn from_unchecked_carries_across_resumes() {
     let e = Env::new();
 
     // Run A: no --accept, leaves a change and exits 3.
-    e.stand_in("agy", "echo fixed > state.txt");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo fixed > state.txt",
+    );
     let (code_a, out_a, err_a) = e.run(&["relay", "fix state.txt", "--foreground"]);
     assert_eq!(code_a, 3, "stdout:\n{out_a}\nstderr:\n{err_a}");
     let id_a = find_id(&out_a).to_string();
@@ -759,7 +804,10 @@ fn from_unchecked_carries_across_resumes() {
 #[test]
 fn unchecked_left_aside_last_stage_exits_1_as_not_finished() {
     let e = Env::new();
-    e.stand_in("agy", "echo first > state.txt; exit 1");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo first > state.txt; exit 1",
+    );
     e.stand_in(
         "cursor-agent",
         "git checkout -q -b other HEAD~1; echo second > other.txt; git add other.txt; git commit -q -m other",
@@ -915,7 +963,10 @@ fn followup_on_not_checked_run_keeps_work_and_both_texts() {
     let e = Env::new();
     let rec = tempfile::tempdir().unwrap();
     let prompt_file = rec.path().join("prompt.txt");
-    e.stand_in("agy", "echo fixed > state.txt");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo fixed > state.txt",
+    );
 
     let (code1, out1, err1) = e.run(&["relay", "fix state.txt", "--foreground"]);
     assert_eq!(code1, 3, "stdout:\n{out1}\nstderr:\n{err1}");
@@ -1038,7 +1089,8 @@ fn followup_without_branch_exits_2_telling_to_start_new_relay() {
 #[test]
 fn picked_chain_with_accept_gets_one_repair_round_and_typed_chain_gets_none() {
     let e = Env::new();
-    let agent = "if grep -q attempt1 state.txt; then echo fixed > state.txt; else echo attempt1 > state.txt; fi";
+    let agent =
+        "if [ \"$1\" = models ]; then exit 0; fi\nif grep -q attempt1 state.txt; then echo fixed > state.txt; else echo attempt1 > state.txt; fi";
     e.stand_in("agy", agent);
 
     // Picked chain + --accept without --repair defaults to repair = 1.
@@ -1140,7 +1192,10 @@ fn relay_clean_takes_lineage_respecting_dirty_and_refused_named_run() {
     assert!(!wt1.exists() && !wt2.exists(), "{cout}");
 
     // Dirty ancestor is kept with reason while child is cleaned; refused named run touches nothing.
-    e.stand_in("agy", "echo again > state.txt");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo again > state.txt",
+    );
     let (code3, out3, err3) = e.run(&["relay", "third task", "--foreground"]);
     assert_eq!(code3, 3, "stdout:\n{out3}\nstderr:\n{err3}");
     let id3 = find_id(&out3).to_string();
@@ -1378,7 +1433,9 @@ fn merge_target_notes_user_commit_uncommitted_and_switch() {
     let repo2 = e2.repo.path().display().to_string();
     e2.stand_in(
         "agy",
-        &format!("echo fixed > state.txt; git -C '{repo2}' checkout -q -b moved"),
+        &format!(
+            "if [ \"$1\" = models ]; then exit 0; fi; echo fixed > state.txt; git -C '{repo2}' checkout -q -b moved"
+        ),
     );
     let (code2, out2, err2) = e2.run(&["relay", "fix state.txt switched", "--foreground"]);
     assert_eq!(code2, 3, "stdout:\n{out2}\nstderr:\n{err2}");
@@ -1395,7 +1452,10 @@ fn merge_target_notes_user_commit_uncommitted_and_switch() {
     assert!(!out2.contains("keep both changes"), "{out2}");
     let id2 = find_id(&out2).to_string();
 
-    e2.stand_in("agy", "echo fixed-again > state.txt");
+    e2.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo fixed-again > state.txt",
+    );
     let (code3, out3, err3) = e2.run(&["relay", "--resume", &id2]);
     assert_eq!(code3, 3, "stdout:\n{out3}\nstderr:\n{err3}");
     assert_eq!(
@@ -1892,7 +1952,10 @@ fn outdated_skill_warns_on_new_run_and_detached_not_resume() {
 
     // User-owned file without marker stays silent.
     std::fs::write(&claude_skill, "custom user skill").unwrap();
-    e.stand_in("agy", "echo fixed > state.txt");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo fixed > state.txt",
+    );
     let (ucode, uout, uerr) = e.run(&["relay", "fix state.txt user skill", "--foreground"]);
     assert_eq!(ucode, 3, "stdout:\n{uout}\nstderr:\n{uerr}");
     assert!(!uout.contains("the relay skill in "), "{uout}");
@@ -1923,7 +1986,7 @@ fn outdated_skill_warns_on_new_run_and_detached_not_resume() {
     e.stand_in(
         "agy",
         &format!(
-            "while [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt",
+            "if [ \"$1\" = models ]; then exit 0; fi\nwhile [ ! -f '{}' ]; do sleep 0.1; done; echo fixed > state.txt",
             release.display()
         ),
     );
@@ -1940,7 +2003,10 @@ fn outdated_skill_warns_on_new_run_and_detached_not_resume() {
 fn unchecked_followup_without_changes_warns_and_plain_resume_keeps_followup() {
     // Item 1: unchecked follow-up with no file change warns under Check these first:.
     let e = Env::new();
-    e.stand_in("agy", "echo fixed > state.txt");
+    e.stand_in(
+        "agy",
+        "if [ \"$1\" = models ]; then exit 0; fi; echo fixed > state.txt",
+    );
     let (code1, out1, err1) = e.run(&["relay", "fix state.txt", "--foreground"]);
     assert_eq!(code1, 3, "stdout:\n{out1}\nstderr:\n{err1}");
     assert!(
@@ -2682,4 +2748,176 @@ fn followup_conflict_does_not_commit_post_checkout_hook_file() {
     assert!(!files.contains(".envrc"), "{files}");
     let tree = git_out(e.repo.path(), &["ls-tree", "-r", "--name-only", new_branch]);
     assert!(!tree.contains(".envrc"), "{tree}");
+}
+
+#[test]
+fn codex_login_status_checked_once_on_bare_detached_and_never_with_explicit_chain() {
+    let e = Env::new();
+    let rec = tempfile::tempdir().unwrap();
+    let calls = rec.path().join("codex.calls");
+    let release = rec.path().join("release");
+    e.stand_in(
+        "codex",
+        &format!(
+            "if [ \"$1\" = login ] && [ \"$2\" = status ]; then\n\
+               printf '%s\\n' \"$*\" >> '{}'\n\
+               exit 1\n\
+             fi\n\
+             echo fixed > state.txt\n\
+             printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"turn.started\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1,\"reasoning_output_tokens\":0}}}}'",
+            calls.display()
+        ),
+    );
+    e.stand_in(
+        "claude",
+        &format!(
+            "while [ ! -f '{}' ]; do sleep 0.1; done\necho fixed > state.txt",
+            release.display()
+        ),
+    );
+
+    // Detached bare run asks `codex login status` once (not twice), picks claude over codex,
+    // and notes why right after `where:`.
+    let (code, out, err) = e.run(&["relay", "fix state.txt detached"]);
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    let id = find_id(&out).to_string();
+    assert!(out.contains(&format!("Started: {id}")), "{out}");
+    std::fs::write(&release, "").unwrap();
+    let (wcode, wout, werr) = e.run(&["relay-wait", &id, "--max", "30"]);
+    assert_eq!(wcode, 3, "stdout:\n{wout}\nstderr:\n{werr}");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+    let output_log = std::fs::read_to_string(
+        e.data
+            .path()
+            .join("relay-runs")
+            .join(&id)
+            .join("output.log"),
+    )
+    .unwrap();
+    assert!(
+        output_log.contains(
+            "where:  a separate copy of your last commit; your own files stay as they are until you merge\nnote: codex is installed but not signed in, so it comes last (sign in with: codex login)\n"
+        ),
+        "{output_log}"
+    );
+    let rec_json = e.latest_run_json();
+    assert_eq!(rec_json["chain_from"], "picked");
+    assert_eq!(rec_json["chain"], serde_json::json!(["claude", "codex"]));
+    assert_eq!(rec_json["stages"][0]["agent"], "claude");
+
+    // Explicit `--chain codex` never asks `codex login status` and never prints the note.
+    let _ = std::fs::remove_file(&calls);
+    let (code, out, err) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "codex",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        !calls.exists(),
+        "explicit --chain must not call login status"
+    );
+    assert!(
+        !out.contains("note: codex is installed but not signed in"),
+        "{out}"
+    );
+    assert_eq!(e.latest_run_json()["stages"][0]["agent"], "codex");
+
+    // After a normal codex stage in the last 24h, a bare run skips `login status`, picks codex,
+    // and prints no note.
+    let _ = std::fs::remove_file(&calls);
+    let (code, out, err) = e.run(&["relay", "fix state.txt again", "--foreground"]);
+    assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        !calls.exists(),
+        "recent normal codex stage must skip login status"
+    );
+    assert!(
+        !out.contains("note: codex is installed but not signed in"),
+        "{out}"
+    );
+    let rec_json = e.latest_run_json();
+    assert_eq!(rec_json["chain"], serde_json::json!(["codex", "claude"]));
+    assert_eq!(rec_json["stages"][0]["agent"], "codex");
+
+    // Rejected CODEX_API_KEY: records `codex_api_key: true`, prints the variable hint (never its
+    // value), and causes the next bare run with CODEX_API_KEY set to put codex last.
+    let secret = "sk-secret-value-never-printed";
+    e.stand_in(
+        "codex",
+        &format!(
+            "if [ \"$1\" = login ] && [ \"$2\" = status ]; then\n\
+               printf '%s\\n' \"$*\" >> '{}'\n\
+               exit 0\n\
+             fi\n\
+             echo 'unexpected status 401 Unauthorized: invalid key' >&2\n\
+             exit 1",
+            calls.display()
+        ),
+    );
+    let _ = std::fs::remove_file(&calls);
+    let out = e
+        .cmd(&[
+            "relay",
+            "fix state.txt",
+            "--chain",
+            "codex",
+            "--accept",
+            "grep -q fixed state.txt",
+        ])
+        .env("CODEX_API_KEY", secret)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("(codex used CODEX_API_KEY: correct it or unset it)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(secret), "{stdout}");
+    assert!(!stderr.contains(secret), "{stderr}");
+    let rec_json = e.latest_run_json();
+    assert_eq!(rec_json["stages"][0]["needs_sign_in"], true, "{rec_json}");
+    assert_eq!(rec_json["stages"][0]["codex_api_key"], true, "{rec_json}");
+    assert!(
+        !serde_json::to_string(&rec_json).unwrap().contains(secret),
+        "{rec_json}"
+    );
+
+    let out = e
+        .cmd(&["relay", "fix state.txt with bad key", "--foreground"])
+        .env("CODEX_API_KEY", secret)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !calls.exists(),
+        "must not ask login status with CODEX_API_KEY"
+    );
+    assert!(
+        stdout.contains(
+            "note: codex could not sign in at its last run, so it comes last (correct or unset CODEX_API_KEY)"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(secret), "{stdout}");
+    let rec_json = e.latest_run_json();
+    assert_eq!(rec_json["chain"], serde_json::json!(["claude", "codex"]));
+    assert_eq!(rec_json["stages"][0]["agent"], "claude");
 }

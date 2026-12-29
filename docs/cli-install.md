@@ -379,7 +379,7 @@ of tokens into the context. `PIPISHRIMP_OUTPUT_CAP_CHARS=<n>` changes the limit.
 
 ## Other coding agents on this machine
 
-`pipishrimp agents` lists the other coding-agent command lines it finds on PATH (Claude Code, Antigravity,
+`pipishrimp agents` lists the other coding-agent command lines it finds on PATH (Claude Code, Codex, Antigravity,
 Grok, opencode, Cursor Agent, Qwen Code, GitHub Copilot CLI) and, for each, how it takes one
 prompt non-interactively, whether it can run as an ACP server and how it lists its models. The commands come
 from each tool's own `--help`. By default nothing is run, only PATH is searched. `--probe` also runs
@@ -393,10 +393,12 @@ is signed in; relay uses each tool's own login.
 
 No API key or provider setup is needed: the agents use their own logins. Both `--chain` and `--accept` are optional:
 without `--chain`, relay picks up to two agents (from your last qualifying run here, another repository, or installed
-agents in order `agy`, `cursor-agent`, `grok`, `claude`). If none of them could work (no file changed and no normal
-finish), relay goes on by itself with the remaining installed agents in that same order (leaving out any known to be
-out of usage, and trying any recorded as not signed in last) until one works or none is left; without `--accept`, no
-check runs and a normal finish with changes exits 3 (`Finished, NOT CHECKED`).
+agents in order `agy`, `cursor-agent`, `grok`, `codex`, `claude`). An `agy` that nobody is signed in to (relay asks it
+with `agy models`, unless it worked within the last day) goes behind the agents that can work, also on `--resume`. If
+none of them could work (no file changed and no normal finish), relay goes on by itself with the remaining installed
+agents in that same order (leaving out any known to be out of usage, and trying any recorded as not signed in last)
+until one works or none is left; without `--accept`, no check runs and a normal finish with changes exits 3
+(`Finished, NOT CHECKED`).
 
 ```bash
 pipishrimp relay "fix the failing test in calc.py"
@@ -426,7 +428,7 @@ The worktree has only tracked files: `node_modules`, `.venv` and other untracked
 `--link node_modules` to link yours in.
 
 The first agent works in a new git worktree on a branch `relay/<n>` (the run id is `relay-<n>`; started from your last commit; your own
-checkout is never touched). Tasks over 100,000 bytes are refused. `claude`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
+checkout is never touched). Tasks over 100,000 bytes are refused. `claude`, `codex`, `agy`, `cursor-agent` and `grok` print one JSON event per line while they
 work. When the agent stops, pipishrimp itself
 runs the `--accept` command; what the agent says about its own work is not the result. If it passes, the relay
 ends. If not, the next agent in the chain gets the task plus a handoff made of facts: the files the previous agent
@@ -441,8 +443,13 @@ The worktrees are in `$PIPI_SHRIMP_DATA_DIR/relay-worktrees/` when that is set, 
 `~/pipishrimp-relay-worktrees/` (the temp directory only when neither can be used or it would lie inside your
 checkout), and take disk space until removed (`relay-clean`, or `git worktree remove`).
 
-Only agents it has been run with unattended are accepted (`claude`, `agy`, `cursor-agent`, `grok`); the others are
-refused rather than started with guessed flags. `grok` is the SuperGrok / xAI login and is started with
+Only agents it has been run with unattended are accepted (`claude`, `codex`, `agy`, `cursor-agent`, `grok`); the others are
+refused rather than started with guessed flags. `codex` (checked with `codex-cli 0.138.0`) needs `codex login` (and a
+`config.toml` that Codex can load; a broken one moves it last with the reason) and is
+started with `exec --sandbox workspace-write` (plus `--add-dir <worktree>` when started from a subfolder): it writes
+only in the worktree and `/tmp`, has no network by
+default (link dependencies with `--link` or allow the network in `~/.codex/config.toml`), and cannot commit in a
+worktree (relay commits); `CODEX_HOME` is passed on while `OPENAI_*` stays removed. `grok` is the SuperGrok / xAI login and is started with
 `--permission-mode auto --sandbox workspace`. The agents run with your own logins. Relay removes the `ANTHROPIC_*`,
 `CLAUDE*`, `AI_AGENT*` and `OPENAI_*` variables, and git's repository variables such as `GIT_DIR`, from their
 environment; all others, such as `GITHUB_TOKEN` or `AWS_*`, reach them. Be aware they can edit files and run commands in that worktree
@@ -719,7 +726,7 @@ main agent is told which profiles exist and can start one with `spawn_agent prof
 
 A worker can also be another coding agent installed on this machine instead of a model. In the `/orchestrate`
 panel, on every worker tab (`subs`, the four roles and your profiles; not `main`), the agents found here are
-listed right after `inherit` (`agent:claude`, `agent:agy`, `agent:cursor-agent`). Enter on one opens
+listed right after `inherit` (`agent:claude`, `agent:codex`, `agent:agy`, `agent:cursor-agent`). Enter on one opens
 that agent's own model list: its default first, then the models it offers (`agy` and `cursor-agent` print their
 own list, fetched in the background; `claude` offers `sonnet`, `opus`, `haiku` and your provider's claude ids; you
 can also type any model id). In the config this is `workerModels.code = "agent:claude"` or

@@ -54,6 +54,18 @@ pub const KNOWN: &[KnownAgent] = &[
         model_flag: Some("--model"),
     },
     KnownAgent {
+        name: "Codex",
+        binary: "codex",
+        headless: "codex exec <prompt>",
+        acp: None,
+        models: None,
+        // Writes only in the working directory and /tmp, has no network unless ~/.codex/config.toml
+        // allows it, and cannot commit in a worktree (relay commits).
+        unattended: Some(&["exec", "--sandbox", "workspace-write", "{prompt}"]),
+        stream_args: Some(&["--json"]),
+        model_flag: Some("--model"),
+    },
+    KnownAgent {
         name: "Antigravity",
         binary: "agy",
         headless: "agy -p <prompt>",
@@ -2821,17 +2833,22 @@ pub fn unattended_argv(agent: &KnownAgent, prompt: &str) -> Vec<String> {
             }
         })
         .collect();
-    // A task that starts with '-' would be read as an option by the tool; one leading space keeps it
-    // a plain argument (and means nothing to the model).
+    // A task that starts with '-' would be read as an option by the tool. Keep it a plain argument
+    // with one leading space after a flag, or a line break when `{prompt}` is a bare positional
+    // argument (clap refuses a bare argument starting with '-').
+    let args = agent.unattended.unwrap_or(&[]);
+    let follows_flag = args
+        .iter()
+        .position(|a| *a == "{prompt}")
+        .and_then(|i| i.checked_sub(1))
+        .is_some_and(|i| args[i].starts_with('-'));
     let prompt = if cleaned.starts_with('-') {
-        format!(" {cleaned}")
+        let prefix = if follows_flag { ' ' } else { '\n' };
+        format!("{prefix}{cleaned}")
     } else {
         cleaned
     };
-    agent
-        .unattended
-        .unwrap_or(&[])
-        .iter()
+    args.iter()
         .map(|a| a.replace("{prompt}", &prompt))
         .collect()
 }
@@ -5698,6 +5715,39 @@ mod tests {
 
         other.discard();
         wt.discard();
+    }
+
+    #[test]
+    fn codex_is_relayable_with_model_and_newline_for_leading_dash() {
+        let claude_at = KNOWN.iter().position(|a| a.binary == "claude").unwrap();
+        assert_eq!(KNOWN[claude_at + 1].binary, "codex");
+        let codex = known("codex").unwrap();
+        assert_eq!(codex.name, "Codex");
+        assert_eq!(codex.headless, "codex exec <prompt>");
+        assert_eq!(codex.acp, None);
+        assert_eq!(codex.models, None);
+        assert_eq!(codex.stream_args, Some(&["--json"][..]));
+        assert_eq!(codex.model_flag, Some("--model"));
+        assert_eq!(
+            unattended_argv_with_model(codex, "fix the tests", None),
+            ["exec", "--sandbox", "workspace-write", "fix the tests"]
+        );
+        assert_eq!(
+            unattended_argv_with_model(codex, "fix the tests", Some("gpt-5")),
+            [
+                "exec",
+                "--sandbox",
+                "workspace-write",
+                "fix the tests",
+                "--model",
+                "gpt-5",
+            ]
+        );
+        let dashed = unattended_argv(codex, "--version please");
+        assert_eq!(
+            dashed,
+            ["exec", "--sandbox", "workspace-write", "\n--version please"]
+        );
     }
 
     #[test]

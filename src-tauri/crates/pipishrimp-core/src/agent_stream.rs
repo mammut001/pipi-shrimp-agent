@@ -1,7 +1,7 @@
 //! Live events from another coding agent's stdout.
 //!
-//! `cursor-agent` and `grok` (`streaming-json`), `agy` (`stream-json`) and Claude Code
-//! (`stream-json`) each print one JSON object per line, in their own shape. [`parse_line`] turns
+//! `cursor-agent` and `grok` (`streaming-json`), `agy` (`stream-json`), Claude Code (`stream-json`)
+//! and Codex (`--json`) each print one JSON object per line, in their own shape. [`parse_line`] turns
 //! one line into the events it contains. [`StreamState`] folds those into what the relay needs
 //! while the agent is still running: whether the stream is one we understand, whether a tool is
 //! in flight, and the text to keep if the agent stops.
@@ -94,6 +94,11 @@ pub fn parse_line(line: &str) -> Vec<AgentEvent> {
                 | StreamEvent::ShellEnded { .. }
                 | StreamEvent::ShellsAborted => Some(AgentEvent::Other),
                 StreamEvent::ShellBackgrounded { .. } | StreamEvent::NewRound => None,
+                StreamEvent::CodexMessage(text) => Some(AgentEvent::Text(text)),
+                StreamEvent::TurnCompleted => Some(AgentEvent::Finished {
+                    ok: true,
+                    text: String::new(),
+                }),
             })
             .collect(),
     }
@@ -149,6 +154,8 @@ pub struct StreamState {
     background: Option<String>,
     /// agy reported an error without text, and no tool call or answer has come since.
     silent_error: bool,
+    /// The last `agent_message` text seen in a Codex run, used as the `turn.completed` result.
+    codex_last_message: Option<String>,
     /// Inside a `{` line too long to arrive whole.
     oversized: bool,
     /// The last line pushed was a piece of such a line.
@@ -261,6 +268,14 @@ impl StreamState {
                             self.keep_round(&text);
                         }
                         self.result_error_text = None;
+                    }
+                    StreamEvent::CodexMessage(text) => {
+                        self.codex_last_message = Some(text.clone());
+                        self.apply(AgentEvent::Text(text), false);
+                    }
+                    StreamEvent::TurnCompleted => {
+                        let text = self.codex_last_message.take().unwrap_or_default();
+                        self.on_finished(true, text, None);
                     }
                 }
             }
@@ -753,6 +768,10 @@ enum StreamEvent {
     ShellsAborted,
     /// The start of a turn of the main agent.
     NewRound,
+    /// A completed Codex `agent_message` item (kept as the `turn.completed` result text).
+    CodexMessage(String),
+    /// Codex `turn.completed`: succeeds with the last `agent_message` of the run.
+    TurnCompleted,
 }
 
 enum Parsed {
@@ -944,6 +963,34 @@ fn classify_type(typ: &str, value: &Value) -> Option<Parsed> {
                 error_text,
             }])
         }
+        "thread.started" => public_events(vec![AgentEvent::Started {
+            model: model_of(value.get("model")),
+        }]),
+        "turn.started" => public_events(vec![]),
+        "turn.completed" => Parsed::Known(vec![StreamEvent::TurnCompleted]),
+        "turn.failed" => {
+            let raw = value
+                .get("error")
+                .map(error_text)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let text = unwrap_error_json(&raw);
+            let error_text = (!text.is_empty()).then(|| text.clone());
+            Parsed::Known(vec![StreamEvent::Finished {
+                ok: false,
+                text,
+                error_text,
+            }])
+        }
+        "item.started" => Parsed::Known(codex_item_events(true, value)),
+        "item.completed" => Parsed::Known(codex_item_events(false, value)),
         _ => return None,
     };
     Some(parsed)
@@ -1323,6 +1370,199 @@ fn first_detail(map: &serde_json::Map<String, Value>) -> String {
         }
     }
     String::new()
+}
+
+fn codex_item_events(started: bool, value: &Value) -> Vec<StreamEvent> {
+    let Some(item) = value.get("item") else {
+        return Vec::new();
+    };
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+    match item_type {
+        // Codex opens a `todo_list` item with the first plan and completes it only at turn end.
+        "reasoning" | "todo_list" => Vec::new(),
+        "agent_message" => {
+            if started {
+                return Vec::new();
+            }
+            match item.get("text").and_then(Value::as_str) {
+                Some(text) if !text.is_empty() => vec![StreamEvent::CodexMessage(text.to_string())],
+                _ => Vec::new(),
+            }
+        }
+        "error" => {
+            if started {
+                return Vec::new();
+            }
+            agent_error_text(item)
+                .into_iter()
+                .map(|msg| StreamEvent::Public(AgentEvent::Retry(msg)))
+                .collect()
+        }
+        _ => {
+            let id = id_str(item.get("id"));
+            let (name, detail) = codex_tool_name_and_detail(item_type, item);
+            if started {
+                return vec![StreamEvent::Public(AgentEvent::ToolStarted {
+                    id,
+                    name,
+                    detail,
+                })];
+            }
+            if id.is_empty() {
+                return vec![StreamEvent::AgyIdlessFinished {
+                    name,
+                    detail,
+                    subagent: false,
+                }];
+            }
+            vec![
+                StreamEvent::Public(AgentEvent::ToolStarted {
+                    id: id.clone(),
+                    name,
+                    detail,
+                }),
+                StreamEvent::Public(AgentEvent::ToolFinished { id }),
+            ]
+        }
+    }
+}
+
+fn codex_tool_name_and_detail(item_type: &str, item: &Value) -> (String, String) {
+    match item_type {
+        "command_execution" => {
+            let command = item.get("command").and_then(Value::as_str).unwrap_or("");
+            ("shell".to_string(), strip_shell_wrapper(command))
+        }
+        "file_change" => ("edit".to_string(), codex_file_change_detail(item)),
+        "mcp_tool_call" => {
+            let server = item
+                .get("server")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let tool = item
+                .get("tool")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let detail = match (server, tool) {
+                (Some(s), Some(t)) => cut_start(&one_line(&format!("{s}.{t}")), DETAIL_CAP),
+                (None, Some(t)) => cut_start(&one_line(t), DETAIL_CAP),
+                _ => item.as_object().map(first_detail).unwrap_or_default(),
+            };
+            ("mcp_tool_call".to_string(), detail)
+        }
+        "web_search" => {
+            let detail = item
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|q| cut_start(&one_line(q), DETAIL_CAP))
+                .unwrap_or_else(|| item.as_object().map(first_detail).unwrap_or_default());
+            ("web_search".to_string(), detail)
+        }
+        _ => {
+            let detail = item.as_object().map(first_detail).unwrap_or_default();
+            (normalize_name(item_type), detail)
+        }
+    }
+}
+
+fn codex_file_change_detail(item: &Value) -> String {
+    let Some(changes) = item.get("changes").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let paths: Vec<&str> = changes
+        .iter()
+        .filter_map(|c| c.get("path").and_then(Value::as_str))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let Some((first, rest)) = paths.split_first() else {
+        return String::new();
+    };
+    let detail = if rest.is_empty() {
+        (*first).to_string()
+    } else {
+        format!("{first} +{} more", rest.len())
+    };
+    cut_start(&one_line(&detail), DETAIL_CAP)
+}
+
+/// Remove a `/bin/bash -lc` or `/bin/zsh -lc` wrapper and undo simple shell quoting;
+/// otherwise keep `command` as it is.
+fn strip_shell_wrapper(command: &str) -> String {
+    let trimmed = command.trim();
+    let Some(arg) = trimmed
+        .strip_prefix("/bin/bash -lc ")
+        .or_else(|| trimmed.strip_prefix("/bin/zsh -lc "))
+    else {
+        return cut_start(&one_line(command), DETAIL_CAP);
+    };
+    let unwrapped = if arg.starts_with('\'') {
+        unquote_single(arg)
+    } else if arg.starts_with('"') {
+        unquote_double_simple(arg)
+    } else {
+        Some(arg.to_string())
+    };
+    let shown = unwrapped.unwrap_or_else(|| command.to_string());
+    cut_start(&one_line(&shown), DETAIL_CAP)
+}
+
+/// Undo a single-quoted shell argument, allowing POSIX `'\''` (and trailing `\'`) for `'`.
+fn unquote_single(arg: &str) -> Option<String> {
+    let mut rest = arg.strip_prefix('\'')?;
+    let mut out = String::new();
+    loop {
+        let close = rest.find('\'')?;
+        out.push_str(&rest[..close]);
+        rest = &rest[close + 1..];
+        if rest.is_empty() {
+            return Some(out);
+        }
+        let after = rest.strip_prefix("\\'")?;
+        out.push('\'');
+        if after.is_empty() {
+            return Some(out);
+        }
+        rest = after.strip_prefix('\'')?;
+    }
+}
+
+/// Undo a simple double-quoted shell argument with no expansions (`$`, `` ` ``) and only
+/// `\"` / `\\` escapes.
+fn unquote_double_simple(arg: &str) -> Option<String> {
+    let rest = arg.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return chars.next().is_none().then_some(out),
+            '$' | '`' => return None,
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                _ => return None,
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// If `msg` is itself a JSON object carrying `error.message`, return only that message.
+fn unwrap_error_json(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(inner) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(nested) = inner
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return nested.to_string();
+            }
+        }
+    }
+    msg.to_string()
 }
 
 /// `type: error` with `message`, or `error` as a string, or `error.message`.
@@ -1782,6 +2022,19 @@ fn next_local_time_with(
         date = date.succ_opt()?;
     }
     None
+}
+
+/// Unix timestamp for local wall-clock date and time `(year, month, day, hour, min, 0)`.
+/// On a fall-back night picks the earlier occurrence; on a spring-forward gap returns `None`.
+pub fn local_datetime_unix(year: i32, month: u32, day: u32, hour: u32, min: u32) -> Option<i64> {
+    use chrono::{Local, LocalResult, NaiveDate, NaiveTime, TimeZone};
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let time = NaiveTime::from_hms_opt(hour, min, 0)?;
+    match Local.from_local_datetime(&date.and_time(time)) {
+        LocalResult::Single(dt) => Some(dt.timestamp()),
+        LocalResult::Ambiguous(first, _) => Some(first.timestamp()),
+        LocalResult::None => None,
+    }
 }
 
 /// Format unix seconds as local `HH:MM`.
@@ -3560,5 +3813,144 @@ mod tests {
         assert_eq!(state.final_text(), "");
         state.push_line(r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#);
         assert_eq!(state.finished(), Some(false));
+    }
+
+    #[test]
+    fn codex_stream_events_status_tools_and_failures() {
+        let recorded = [
+            r#"{"type":"thread.started","thread_id":"01a2a9f8-ac38-7822-b232-dd331c28e072"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Looking at the repo**"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"I will write the file."}}"#,
+            r#"{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/bin/bash -lc 'echo good > f && cat f'","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/bin/bash -lc 'echo good > f && cat f'","aggregated_output":"good\n","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc false","aggregated_output":"","exit_code":1,"status":"failed"}}"#,
+            r#"{"type":"item.started","item":{"id":"item_0","type":"file_change","changes":[{"path":"/w/f","kind":"add"}],"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"file_change","changes":[{"path":"/w/f","kind":"add"}],"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_6","type":"agent_message","text":"Wrote f.\n\nAll done."}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0}}"#,
+        ];
+
+        assert_eq!(
+            parse_line(recorded[0]),
+            vec![AgentEvent::Started { model: None }]
+        );
+        assert!(parse_line(recorded[1]).is_empty());
+        assert!(parse_line(recorded[2]).is_empty());
+        assert_eq!(
+            parse_line(recorded[3]),
+            vec![AgentEvent::Text("I will write the file.".into())]
+        );
+        assert_eq!(
+            parse_line(r#"{"type":"mystery.event"}"#),
+            vec![AgentEvent::Other]
+        );
+
+        let mut state = StreamState::default();
+        state.in_worktree("/w");
+        state.push_line(recorded[0]);
+        state.push_line(recorded[1]);
+        state.push_line(recorded[2]);
+        assert!(state.saw_events());
+        assert_eq!(state.final_text(), "");
+        assert_eq!(state.tool_calls(), 0);
+        state.push_line(recorded[3]);
+        assert_eq!(state.final_text(), "I will write the file.");
+        state.push_line(recorded[4]);
+        assert!(state.tool_running());
+        assert_eq!(state.tool_calls(), 1);
+        assert_eq!(state.last_action(), Some("shell: echo good > f && cat f"));
+        state.push_line(recorded[5]);
+        assert!(!state.tool_running());
+        assert_eq!(state.tool_calls(), 1);
+        state.push_line(recorded[6]);
+        assert!(!state.tool_running());
+        assert_eq!(state.tool_calls(), 2);
+        assert_eq!(state.last_action(), Some("shell: false"));
+        state.push_line(recorded[7]);
+        assert!(state.tool_running());
+        assert_eq!(state.tool_calls(), 3);
+        assert_eq!(state.last_action(), Some("edit: f"));
+        state.push_line(recorded[8]);
+        assert!(!state.tool_running());
+        assert_eq!(state.tool_calls(), 3);
+        state.push_line(recorded[9]);
+        state.push_line(recorded[10]);
+        assert_eq!(state.finished(), Some(true));
+        assert!(!state.tool_running());
+        assert_eq!(state.final_text(), "Wrote f.\n\nAll done.");
+
+        // Multi-file edit, other/unknown item types, shell wrapper quoting, and open command.
+        let mut s = StreamState::default();
+        s.in_worktree("/w");
+        s.push_line(r#"{"type":"item.completed","item":{"id":"fc","type":"file_change","changes":[{"path":"/w/a.rs","kind":"edit"},{"path":"/w/b.rs","kind":"edit"},{"path":"/w/c.rs","kind":"add"}]}}"#);
+        assert_eq!(s.last_action(), Some("edit: a.rs +2 more"));
+        s.push_line(r#"{"type":"item.completed","item":{"id":"m1","type":"mcp_tool_call","server":"fs","tool":"read"}}"#);
+        assert_eq!(s.last_action(), Some("mcp_tool_call: fs.read"));
+        s.push_line(r#"{"type":"item.completed","item":{"id":"w1","type":"web_search","query":"rust clap"}}"#);
+        assert_eq!(s.last_action(), Some("web_search: rust clap"));
+        assert!(!s.tool_running());
+        // Codex keeps `todo_list` open for the whole turn, so it must not count as a running tool.
+        s.push_line(r#"{"type":"item.started","item":{"id":"t1","type":"todo_list"}}"#);
+        assert!(!s.tool_running());
+        assert_eq!(s.last_action(), Some("web_search: rust clap"));
+        s.push_line(r#"{"type":"item.completed","item":{"id":"t1","type":"todo_list"}}"#);
+        assert!(!s.tool_running());
+        assert_eq!(s.last_action(), Some("web_search: rust clap"));
+        s.push_line(r#"{"type":"item.completed","item":{"id":"u1","type":"future_item"}}"#);
+        assert_eq!(s.last_action(), Some("future_item"));
+        assert_eq!(s.tool_calls(), 4);
+        s.push_line(r#"{"type":"item.completed","item":{"id":"e1","type":"error","message":"ignored notice"}}"#);
+        assert_eq!(s.tool_calls(), 4);
+        s.push_line(r#"{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"/bin/zsh -lc 'echo '\\''hi'\\'''"}}"#);
+        assert_eq!(s.last_action(), Some("shell: echo 'hi'"));
+        s.push_line(r#"{"type":"item.started","item":{"id":"c2","type":"command_execution","command":"/bin/bash -lc 'a' 'b'"}}"#);
+        assert_eq!(s.last_action(), Some("shell: /bin/bash -lc 'a' 'b'"));
+        // `c1` and `c2` are still open when `turn.completed` arrives.
+        assert!(s.tool_running());
+        s.push_line(recorded[10]);
+        assert!(!s.tool_running());
+        assert_eq!(s.finished(), Some(true));
+
+        // Failure lines recorded from codex-cli 0.138.0.
+        let err_401 = r#"{"type":"error","message":"Reconnecting... 2/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses, cf-ray: a6f2-YUL, request id: req_b6)"}"#;
+        let err_limit = r#"{"type":"error","message":"You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Dec 25th, 2026 12:53 AM."}"#;
+        let fail_limit = r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Dec 25th, 2026 12:53 AM."}}"#;
+        let fail_429 = r#"{"type":"turn.failed","error":{"message":"exceeded retry limit, last status: 429 Too Many Requests"}}"#;
+        let fail_json = r#"{"type":"turn.failed","error":{"message":"{\"error\": {\"type\": \"invalid_request_error\", \"code\": \"model_not_found\", \"message\": \"The 'nope' model is not supported when using Codex with a ChatGPT account.\"}}"}}"#;
+
+        assert!(matches!(
+            parse_line(err_401).as_slice(),
+            [AgentEvent::Retry(m)] if m.contains("401 Unauthorized")
+        ));
+        assert!(matches!(
+            parse_line(err_limit).as_slice(),
+            [AgentEvent::Retry(m)] if m.contains("usage limit")
+        ));
+
+        let mut f = StreamState::default();
+        f.push_line(fail_limit);
+        assert_eq!(f.finished(), Some(false));
+        assert!(usage_limit_line(f.error_result_text().unwrap()).is_some());
+
+        let mut f429 = StreamState::default();
+        f429.push_line(fail_429);
+        assert_eq!(f429.finished(), Some(false));
+        assert_eq!(
+            f429.error_result_text(),
+            Some("exceeded retry limit, last status: 429 Too Many Requests")
+        );
+
+        let mut fj = StreamState::default();
+        fj.push_line(fail_json);
+        assert_eq!(fj.finished(), Some(false));
+        assert_eq!(
+            fj.final_text(),
+            "The 'nope' model is not supported when using Codex with a ChatGPT account."
+        );
+        assert_eq!(
+            fj.error_result_text(),
+            Some("The 'nope' model is not supported when using Codex with a ChatGPT account.")
+        );
     }
 }

@@ -527,7 +527,7 @@ enum Command {
         #[command(subcommand)]
         action: SkillAction,
     },
-    /// List the other coding-agent command lines installed here (claude, agy, cursor-agent, ...)
+    /// List the other coding-agent command lines installed here (claude, codex, agy, cursor-agent, ...)
     Agents {
         /// Also run `<tool> --version` on each (some tools update themselves when started)
         #[arg(long)]
@@ -1112,7 +1112,7 @@ async fn real_main(cli: Cli) -> i32 {
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map_or(0, |d| d.as_secs() as i64);
                             if let Err(e) =
-                                relay_defaults::pick_chain(&path, Some(&root), &cwd, now_secs)
+                                relay_defaults::ensure_any_agent(&path, Some(&root), &cwd, now_secs)
                             {
                                 eprintln!("relay: {e}");
                                 return EXIT_USAGE;
@@ -1149,24 +1149,38 @@ async fn real_main(cli: Cli) -> i32 {
                     println!("{}", relay_detach::FOREGROUND_NOTE);
                 }
             }
-            let (picked_chain, chain_from, picked_note) = if resume.is_none() && chain.is_none() {
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64);
-                match relay_defaults::pick_chain(&path, log_root.as_deref(), &cwd, now_secs) {
-                    Ok(picked) => {
-                        let specs = picked.iter().map(|p| p.spec.clone()).collect();
-                        let note = relay_defaults::format_picked(&picked);
-                        (Some(specs), Some("picked".to_string()), Some(note))
+            let (picked_chain, chain_from, picked_note, codex_note, agy_note) =
+                if resume.is_none() && chain.is_none() {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    match relay_defaults::pick_chain_with_note(
+                        &path,
+                        log_root.as_deref(),
+                        &cwd,
+                        now_secs,
+                    ) {
+                        Ok(picked) => {
+                            let specs = picked.agents.iter().map(|p| p.spec.clone()).collect();
+                            let note = relay_defaults::format_picked(&picked.agents);
+                            let codex_note = picked.codex_note().map(str::to_string);
+                            let agy_note = picked.agy_note().map(str::to_string);
+                            (
+                                Some(specs),
+                                Some("picked".to_string()),
+                                Some(note),
+                                codex_note,
+                                agy_note,
+                            )
+                        }
+                        Err(e) => {
+                            eprintln!("relay: {e}");
+                            std::process::exit(EXIT_USAGE);
+                        }
                     }
-                    Err(e) => {
-                        eprintln!("relay: {e}");
-                        std::process::exit(EXIT_USAGE);
-                    }
-                }
-            } else {
-                (chain.clone(), Some("typed".to_string()), None)
-            };
+                } else {
+                    (chain.clone(), Some("typed".to_string()), None, None, None)
+                };
             let stop = std::sync::Arc::new(relay::StopFlag::new());
             spawn_relay_signal_handler(stop.clone());
             let code = if let Some(run_ref) = resume {
@@ -1209,6 +1223,8 @@ async fn real_main(cli: Cli) -> i32 {
                     unchecked,
                     chain_from,
                     picked_note,
+                    codex_note,
+                    agy_note,
                     accept_host,
                     accept_timeout: std::time::Duration::from_secs(
                         accept_timeout.unwrap_or(relay::DEFAULT_ACCEPT_TIMEOUT_SECS),

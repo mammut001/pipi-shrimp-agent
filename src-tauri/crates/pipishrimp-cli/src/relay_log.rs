@@ -196,6 +196,9 @@ impl RunLog {
                 obj.insert(k.clone(), v.clone());
             }
         }
+        if entry["ended_at"].as_i64().is_none() {
+            entry["ended_at"] = json!(now());
+        }
         if let Some(list) = self.run["stages"].as_array_mut() {
             list.push(entry);
         }
@@ -1529,6 +1532,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut log = RunLog::create(root.path(), "relay/1-2-0", meta("fix it")).unwrap();
         assert!(log.dir().ends_with("relay-1-2-0"));
+        let before = now();
         log.stage(
             1,
             "all done",
@@ -1536,6 +1540,8 @@ mod tests {
             "grep failed",
             json!({"agent":"agy","how":"exit 1","secs":3,"files":0,"accepted":false}),
         );
+        let after = now();
+        log.stage(2, "", "", "", json!({"agent":"codex","ended_at":12345}));
         // a run that is still going is already on disk
         assert_eq!(runs(root.path()).len(), 1);
         log.finish(false);
@@ -1553,6 +1559,9 @@ mod tests {
         assert_eq!(r["finished"], true);
         assert_eq!(r["accepted"], false);
         assert_eq!(r["stages"][0]["agent"], "agy");
+        let ended_at = r["stages"][0]["ended_at"].as_u64().unwrap();
+        assert!((before..=after).contains(&ended_at));
+        assert_eq!(r["stages"][1]["ended_at"], 12345);
         assert_eq!(r["task"], "fix it");
     }
 
