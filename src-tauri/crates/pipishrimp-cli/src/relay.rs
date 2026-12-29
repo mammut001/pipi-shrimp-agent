@@ -17830,7 +17830,13 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             merge: None,
             names: vec!["A.txt".into(), "B.txt".into()],
         };
-        let cautions = build_conflict_cautions(r.path(), &rev, &[c.clone()], &[c], None);
+        let cautions = build_conflict_cautions(
+            r.path(),
+            &rev,
+            std::slice::from_ref(&c),
+            std::slice::from_ref(&c),
+            None,
+        );
         assert_eq!(
             cautions,
             vec!["f.txt (A.txt here, B.txt on main) is not on the relay branch any more"]

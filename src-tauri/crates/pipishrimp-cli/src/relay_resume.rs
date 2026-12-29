@@ -3420,7 +3420,7 @@ mod tests {
         let after_merge = git(&["rev-parse", "HEAD"]);
 
         assert!(new_file_missing(repo, &after_merge, unplaced));
-        let kept = keep_open_conflicts(repo, &after_merge, &[unplaced.clone()]);
+        let kept = keep_open_conflicts(repo, &after_merge, std::slice::from_ref(unplaced));
         assert_eq!(kept.len(), 1);
         assert!(kept[0].missing);
         let json = open_conflicts_json(&kept);
@@ -3495,7 +3495,7 @@ mod tests {
         assert!(conflict_still_open(repo, &both_gone, c));
         assert!(both_renamed_missing(repo, &both_gone, c));
         assert_eq!(
-            filter_open_conflicts(repo, &both_gone, &[c.clone()]).len(),
+            filter_open_conflicts(repo, &both_gone, std::slice::from_ref(c)).len(),
             1
         );
 
@@ -3504,7 +3504,7 @@ mod tests {
         git(&["mv", "A.txt", "A2.txt"]);
         git(&["commit", "-qm", "rename A again"]);
         let renamed_again = git(&["rev-parse", "HEAD"]);
-        let updated = filter_open_conflicts(repo, &renamed_again, &[c.clone()]);
+        let updated = filter_open_conflicts(repo, &renamed_again, std::slice::from_ref(c));
         assert_eq!(updated.len(), 1);
         assert_eq!(
             updated[0].names,
