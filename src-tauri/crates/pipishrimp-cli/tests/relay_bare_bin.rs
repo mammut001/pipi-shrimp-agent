@@ -1805,8 +1805,8 @@ fn followup_markers_left_warns_and_plain_resume_keeps_them_without_merging() {
     git_out(e.repo.path(), &["commit", "-q", "-m", "user edit"]);
     let user_tip1 = git_out(e.repo.path(), &["rev-parse", "HEAD"]);
 
-    // Agent edits an unrelated file and leaves conflict markers in state.txt while check still
-    // passes -> accepted with caution.
+    // Agent edits an unrelated file and leaves conflict markers in state.txt: the round fails
+    // although the check itself passes.
     e.stand_in("agy", "echo touched > note.txt");
     let (code2, out2, err2) = e.run(&[
         "relay",
@@ -1817,8 +1817,8 @@ fn followup_markers_left_warns_and_plain_resume_keeps_them_without_merging() {
         "--accept",
         "grep -q relay state.txt",
     ]);
-    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
-    assert!(out2.contains("Accepted, but check these first:"), "{out2}");
+    assert_eq!(code2, 1, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(!out2.contains("Accepted"), "{out2}");
     assert!(
         out2.contains("conflict markers are still in state.txt"),
         "{out2}"
@@ -1826,17 +1826,10 @@ fn followup_markers_left_warns_and_plain_resume_keeps_them_without_merging() {
     let id2 = find_id(&out2).to_string();
 
     // Advance user branch again, then do a plain --resume (no text):
-    // must bring nothing in, keep telling the agent about markers, and keep the caution.
+    // must bring nothing in, keep telling the agent about markers, and fail again.
     std::fs::write(e.repo.path().join("extra.txt"), "later\n").unwrap();
     git_out(e.repo.path(), &["add", "extra.txt"]);
     git_out(e.repo.path(), &["commit", "-q", "-m", "later commit"]);
-
-    // Mark id2 as not accepted so plain --resume is allowed (simulating a stopped run with markers left).
-    let run2_path = e.data.path().join("relay-runs").join(&id2).join("run.json");
-    let mut run2: Value =
-        serde_json::from_str(&std::fs::read_to_string(&run2_path).unwrap()).unwrap();
-    run2["accepted"] = Value::Bool(false);
-    std::fs::write(&run2_path, run2.to_string()).unwrap();
 
     e.stand_in(
         "agy",
@@ -1852,9 +1845,9 @@ fn followup_markers_left_warns_and_plain_resume_keeps_them_without_merging() {
         "--accept",
         "grep -q relay state.txt",
     ]);
-    assert_eq!(code3, 0, "stdout:\n{out3}\nstderr:\n{err3}");
+    assert_eq!(code3, 1, "stdout:\n{out3}\nstderr:\n{err3}");
     assert!(!out3.contains("brought in"), "{out3}");
-    assert!(out3.contains("Accepted, but check these first:"), "{out3}");
+    assert!(!out3.contains("Accepted"), "{out3}");
     assert!(
         out3.contains("conflict markers are still in state.txt"),
         "{out3}"

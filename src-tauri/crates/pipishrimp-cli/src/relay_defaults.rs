@@ -559,9 +559,9 @@ mod tests {
         let logs = tempfile::tempdir().unwrap();
         write_run(
             logs.path(),
-            "relay-1-0-0",
+            "relay-3-0-0",
             json!({
-                "id": "relay-1-0-0", "started": 100, "finished": true, "accepted": true,
+                "id": "relay-3-0-0", "started": 300, "finished": true, "accepted": true,
                 "repo": repo_b.path().display().to_string(),
                 "chain": ["grok:grok-4.7"],
                 "stages": [],
