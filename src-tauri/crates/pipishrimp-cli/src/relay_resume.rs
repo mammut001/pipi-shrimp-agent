@@ -1608,6 +1608,16 @@ fn oid_marker_count(repo: &Path, oid: &str) -> usize {
     count_conflict_markers(out.as_bytes())
 }
 
+/// Marker lines the file `rel` had on the side `rev` before the merge. `oid` is what git recorded
+/// for that side: usually that file, under this or its old name. When both sides renamed a file,
+/// it is the merged text with the markers git has just written, which is not in `rev`.
+fn own_marker_count(repo: &Path, rev: &str, rel: &str, oid: &str) -> usize {
+    if tree_has_oid(repo, rev, oid) == Some(false) {
+        return ref_marker_count(repo, rev, rel);
+    }
+    oid_marker_count(repo, oid)
+}
+
 fn tree_has_oid(repo: &Path, rev: &str, oid: &str) -> Option<bool> {
     let out = git_ok_no_optional_locks(
         repo,
@@ -2046,12 +2056,14 @@ pub(crate) fn bring_in_branch(
             .iter()
             .filter_map(|p| {
                 let sides = stages.get(p).cloned().unwrap_or_default();
-                let own_markers = [sides.ours.as_deref(), sides.theirs.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .map(|oid| oid_marker_count(wt_path, oid))
-                    .max()
-                    .unwrap_or(0);
+                let own_markers = [
+                    (start_commit, sides.ours.as_deref()),
+                    (target.as_str(), sides.theirs.as_deref()),
+                ]
+                .into_iter()
+                .filter_map(|(side, oid)| Some(own_marker_count(wt_path, side, p, oid?)))
+                .max()
+                .unwrap_or(0);
                 let kind = classify_conflict(wt_path, p, &sides, own_markers)?;
                 let from_theirs = kind == ConflictKind::Unplaced
                     && sides.theirs.is_some()
@@ -2223,5 +2235,50 @@ mod tests {
         git(&["merge", "-q", "--no-edit", "relay/x"]);
         assert!(settled(ConflictKind::DeletedHere));
         assert!(!settled(ConflictKind::Markers));
+    }
+
+    #[test]
+    fn markers_git_wrote_into_a_file_both_sides_renamed_are_not_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").current_dir(repo).args(args).output();
+            let out = out.unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        let text = |word: &str| {
+            let lines: Vec<String> = (1..=40)
+                .map(|n| {
+                    if n == 15 {
+                        word.to_string()
+                    } else {
+                        n.to_string()
+                    }
+                })
+                .collect();
+            lines.join("\n") + "\n"
+        };
+        std::fs::write(repo.join("f.txt"), text("base")).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        for (branch, name, word) in [("main", "c.txt", "user"), ("relay/x", "b.txt", "relay")] {
+            if branch != "main" {
+                git(&["checkout", "-qb", branch, "main~1"]);
+            }
+            git(&["mv", "f.txt", name]);
+            std::fs::write(repo.join(name), text(word)).unwrap();
+            git(&["commit", "-qam", branch]);
+        }
+        let start = git(&["rev-parse", "HEAD"]);
+        let BringInResult::Done(b) = bring_in_branch(repo, &start, "main") else {
+            panic!("the branch was not brought in");
+        };
+        let marked = b.open_conflicts.iter().find(|c| c.path == "b.txt").unwrap();
+        assert_eq!(marked.kind, ConflictKind::Markers);
+        assert_eq!(marked.own_markers, 0);
     }
 }
