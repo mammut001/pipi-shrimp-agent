@@ -55,6 +55,8 @@ pub(crate) struct ResumePlan {
     pub from_unchecked: bool,
     /// Branch of the user's checkout when the original run started.
     pub started_on: Option<String>,
+    /// Base commit of the first run in the chain.
+    pub origin_base: Option<String>,
     /// True when this run is a follow-up (either new text was supplied now, or inherited from an
     /// unfinished follow-up run).
     pub is_followup: bool,
@@ -527,6 +529,48 @@ fn effective_origin(root: &Path, old: &Value, old_id: &str) -> (Value, bool, Opt
         cur = parent;
     }
     (cur, carried_between, followup_between)
+}
+
+/// First run's base commit in the `resumed_from` chain: `origin_base` when recorded, else the
+/// `base` of the oldest readable run in the chain.
+fn find_origin_base(root: &Path, old: &Value, old_id: &str) -> Option<String> {
+    let mut cur = old.clone();
+    let mut oldest_base: Option<String> = None;
+    let mut seen = HashSet::new();
+    seen.insert(old_id.to_string());
+    loop {
+        if let Some(ob) = cur["origin_base"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| is_hex_sha(s))
+        {
+            return Some(ob.to_string());
+        }
+        if let Some(b) = cur["base"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| is_hex_sha(s))
+        {
+            oldest_base = Some(b.to_string());
+        }
+        let Some(parent_id) = cur["resumed_from"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..")
+        else {
+            break;
+        };
+        if !seen.insert(parent_id.to_string()) {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(parent_id).join("run.json")) else {
+            break;
+        };
+        let Ok(parent) = serde_json::from_str::<Value>(&text) else {
+            break;
+        };
+        cur = parent;
+    }
+    oldest_base
 }
 
 fn is_empty_blocked_stage(stage: &Value) -> bool {
@@ -1028,6 +1072,7 @@ pub(crate) fn prepare(
         && !carried_between
         && can_accept_without_agent_base(&old, &effective_old, &opts.accept);
     let adopted = adopted_candidates(&old, &effective_old);
+    let origin_base = find_origin_base(root, &old, &old_id);
     let plan = ResumePlan {
         old_id,
         repo_dir,
@@ -1056,6 +1101,7 @@ pub(crate) fn prepare(
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        origin_base,
         prior_open_conflicts: read_open_conflicts(&old),
     };
     Ok((opts, plan))
@@ -1647,6 +1693,9 @@ pub(crate) struct BroughtIn {
     pub open_conflicts: Vec<OpenConflict>,
     /// New `wt.start` (`T` for a fast-forward, or the merge commit SHA).
     pub start_commit: String,
+    /// Files relay changed since `origin_base` that `branch` reverted to `origin_base` on a
+    /// fast-forward bring-in.
+    pub undone: Vec<String>,
 }
 
 pub(crate) enum BringInResult {
@@ -1730,7 +1779,7 @@ fn tree_has_oid(repo: &Path, rev: &str, oid: &str) -> Option<bool> {
 
 /// Look up the object id of `rel` in `rev`.
 /// Returns `Some(Some(oid))` if present, `Some(None)` if absent, or `None` if git failed.
-fn path_oid_state(repo: &Path, rev: &str, rel: &str) -> Option<Option<String>> {
+pub(crate) fn path_oid_state(repo: &Path, rev: &str, rel: &str) -> Option<Option<String>> {
     let out = git_ok_no_optional_locks(
         repo,
         &[
@@ -2191,15 +2240,211 @@ fn abort_and_restore(wt_path: &Path, start_commit: &str) {
     }
 }
 
+/// True when `refs/heads/<branch>` exists in `repo`.
+pub(crate) fn branch_exists(repo: &Path, branch: &str) -> bool {
+    let branch_ref = format!("refs/heads/{branch}");
+    git_ok_no_optional_locks(repo, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_some()
+}
+
+fn is_builtin_merge_attr(val: &str) -> bool {
+    val.is_empty()
+        || matches!(
+            val,
+            "unspecified" | "set" | "unset" | "text" | "binary" | "union"
+        )
+}
+
+/// Detect clean-merge cases where the user's branch change did not land in `merge_sha`:
+/// (a) a path with a custom `merge=<driver>` attribute where relay's blob won over the user's,
+/// (b) a path deleted by a commit in `<mb>..<target>` that is absent on `target` but present in
+///     `merge_sha` with relay's blob.
+fn clean_merge_open_conflicts(
+    wt_path: &Path,
+    start_commit: &str,
+    target: &str,
+    merge_sha: &str,
+    label: &str,
+) -> Vec<OpenConflict> {
+    let Some(mb) = git_ok_no_optional_locks(wt_path, &["merge-base", start_commit, target])
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_hex_sha(s))
+    else {
+        return Vec::new();
+    };
+    let mut found: Vec<OpenConflict> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(out) = git_ok_no_optional_locks(
+        wt_path,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &mb,
+            target,
+        ],
+    ) {
+        let changed: Vec<&str> = out.split('\0').filter(|p| !p.is_empty()).collect();
+        for chunk in changed.chunks(100) {
+            let mut args = vec!["check-attr", "-z", "merge", "--"];
+            args.extend_from_slice(chunk);
+            let Some(attr_out) = git_ok_no_optional_locks(wt_path, &args) else {
+                continue;
+            };
+            let mut parts = attr_out.split('\0');
+            while let (Some(path), Some(_attr), Some(val)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                if path.is_empty() || is_builtin_merge_attr(val) {
+                    continue;
+                }
+                let relay_oid = path_oid_state(wt_path, start_commit, path);
+                let user_oid = path_oid_state(wt_path, target, path);
+                let merged_oid = path_oid_state(wt_path, merge_sha, path);
+                if let (Some(Some(r)), Some(Some(u)), Some(Some(m))) =
+                    (relay_oid, user_oid, merged_oid)
+                {
+                    if m == r && r != u && seen.insert(path.to_string()) {
+                        found.push(OpenConflict {
+                            path: path.to_string(),
+                            kind: ConflictKind::BothChanged,
+                            branch: label.to_string(),
+                            left: Some(m),
+                            own_markers: 0,
+                            from_theirs: false,
+                            merge: Some(merge_sha.to_string()),
+                            names: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let range = format!("{mb}..{target}");
+    if let Some(out) = git_ok_no_optional_locks(
+        wt_path,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "log",
+            "--diff-filter=D",
+            "--name-only",
+            "--format=",
+            "-z",
+            &range,
+        ],
+    ) {
+        let deleted: BTreeSet<&str> = out.split('\0').filter(|p| !p.is_empty()).collect();
+        for path in deleted {
+            if seen.contains(path) || path_oid_state(wt_path, target, path) != Some(None) {
+                continue;
+            }
+            let relay_oid = path_oid_state(wt_path, start_commit, path);
+            let merged_oid = path_oid_state(wt_path, merge_sha, path);
+            if let (Some(Some(r)), Some(Some(m))) = (relay_oid, merged_oid) {
+                if m == r && seen.insert(path.to_string()) {
+                    found.push(OpenConflict {
+                        path: path.to_string(),
+                        kind: ConflictKind::DeletedThere,
+                        branch: label.to_string(),
+                        left: Some(m),
+                        own_markers: 0,
+                        from_theirs: false,
+                        merge: Some(merge_sha.to_string()),
+                        names: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    found
+}
+
+/// Files relay changed between `origin_base` and `start_commit` that `target` holds at the
+/// `origin_base` state (or absent, if absent there) while `start_commit` differs.
+fn undone_files(
+    wt_path: &Path,
+    origin_base: &str,
+    start_commit: &str,
+    target: &str,
+) -> Vec<String> {
+    let Some(out) = git_ok_no_optional_locks(
+        wt_path,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            origin_base,
+            start_commit,
+        ],
+    ) else {
+        return Vec::new();
+    };
+    let mut undone = Vec::new();
+    for path in out.split('\0').filter(|p| !p.is_empty()) {
+        let origin_state = path_oid_state(wt_path, origin_base, path);
+        let relay_state = path_oid_state(wt_path, start_commit, path);
+        let target_state = path_oid_state(wt_path, target, path);
+        if let (Some(o), Some(r), Some(t)) = (origin_state, relay_state, target_state) {
+            if t == o && r != o {
+                undone.push(path.to_string());
+            }
+        }
+    }
+    undone.sort();
+    undone
+}
+
 /// Bring commits that `refs/heads/<started_on>` has and `start_commit` lacks into the fresh
 /// relay worktree only, leaving the user's checkout, index and branches untouched.
+#[cfg(test)]
 pub(crate) fn bring_in_branch(
     wt_path: &Path,
     start_commit: &str,
     started_on: &str,
 ) -> BringInResult {
+    bring_in_branch_from(wt_path, start_commit, started_on, None)
+}
+
+/// Like [`bring_in_branch`], also checking `origin_base` for reverted relay work on a
+/// fast-forward bring-in.
+pub(crate) fn bring_in_branch_from(
+    wt_path: &Path,
+    start_commit: &str,
+    started_on: &str,
+    origin_base: Option<&str>,
+) -> BringInResult {
     let branch_ref = format!("refs/heads/{started_on}");
-    let Some(target) = git_ok(wt_path, &["rev-parse", "--verify", "--quiet", &branch_ref])
+    bring_in_target(wt_path, start_commit, &branch_ref, started_on, origin_base)
+}
+
+/// Bring commits from a detached commit SHA into the fresh relay worktree.
+pub(crate) fn bring_in_commit(
+    wt_path: &Path,
+    start_commit: &str,
+    commit: &str,
+    label: &str,
+    origin_base: Option<&str>,
+) -> BringInResult {
+    bring_in_target(wt_path, start_commit, commit, label, origin_base)
+}
+
+fn bring_in_target(
+    wt_path: &Path,
+    start_commit: &str,
+    target_ref: &str,
+    label: &str,
+    origin_base: Option<&str>,
+) -> BringInResult {
+    let Some(target) = git_ok(wt_path, &["rev-parse", "--verify", "--quiet", target_ref])
         .map(|s| s.trim().to_string())
         .filter(|s| is_hex_sha(s))
     else {
@@ -2233,7 +2478,7 @@ pub(crate) fn bring_in_branch(
             Err(e) => {
                 abort_and_restore(wt_path, start_commit);
                 return BringInResult::Failed {
-                    branch: started_on.to_string(),
+                    branch: label.to_string(),
                     reason: format!("could not update worktree: {e}"),
                 };
             }
@@ -2242,17 +2487,21 @@ pub(crate) fn bring_in_branch(
             let reason = failure_reason(&o, 60);
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
-                branch: started_on.to_string(),
+                branch: label.to_string(),
                 reason,
             };
         }
+        let undone = origin_base
+            .map(|ob| undone_files(wt_path, ob, start_commit, &target))
+            .unwrap_or_default();
         return BringInResult::Done(BroughtIn {
-            branch: started_on.to_string(),
+            branch: label.to_string(),
             commit: target.clone(),
             commits,
             conflicts: Vec::new(),
             open_conflicts: Vec::new(),
             start_commit: target,
+            undone,
         });
     }
     let mut merge = git_merge_cmd(wt_path);
@@ -2262,7 +2511,7 @@ pub(crate) fn bring_in_branch(
         Err(e) => {
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
-                branch: started_on.to_string(),
+                branch: label.to_string(),
                 reason: format!("could not run git merge: {e}"),
             };
         }
@@ -2271,7 +2520,7 @@ pub(crate) fn bring_in_branch(
         let reason = failure_reason(&o, 120);
         abort_and_restore(wt_path, start_commit);
         return BringInResult::Failed {
-            branch: started_on.to_string(),
+            branch: label.to_string(),
             reason,
         };
     }
@@ -2285,7 +2534,7 @@ pub(crate) fn bring_in_branch(
             let reason = failure_reason(&o, 120);
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
-                branch: started_on.to_string(),
+                branch: label.to_string(),
                 reason,
             };
         }
@@ -2294,7 +2543,7 @@ pub(crate) fn bring_in_branch(
             let reason = failure_reason(&o, 120);
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
-                branch: started_on.to_string(),
+                branch: label.to_string(),
                 reason,
             };
         }
@@ -2302,7 +2551,7 @@ pub(crate) fn bring_in_branch(
         if has_gitlink {
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
-                branch: started_on.to_string(),
+                branch: label.to_string(),
                 reason: "submodule conflict".to_string(),
             };
         }
@@ -2340,25 +2589,23 @@ pub(crate) fn bring_in_branch(
         if let Err(reason) = stage_merge_paths(wt_path, &conflicts) {
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
-                branch: started_on.to_string(),
+                branch: label.to_string(),
                 reason,
             };
         }
         if unmerged_paths(wt_path).is_some_and(|v| !v.is_empty()) {
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
-                branch: started_on.to_string(),
+                branch: label.to_string(),
                 reason: "unmerged entries remained after staging".to_string(),
             };
         }
         (conflicts, classified)
     };
     let msg = if conflicts.is_empty() {
-        format!("relay: bring in {commits} new commit(s) of {started_on}")
+        format!("relay: bring in {commits} new commit(s) of {label}")
     } else {
-        format!(
-            "relay: bring in {commits} new commit(s) of {started_on} (conflicts left for agent)"
-        )
+        format!("relay: bring in {commits} new commit(s) of {label} (conflicts left for agent)")
     };
     let mut commit = git_merge_cmd(wt_path);
     commit.args(["commit", "--no-edit", "--no-verify", "-m", &msg]);
@@ -2367,7 +2614,7 @@ pub(crate) fn bring_in_branch(
         Err(e) => {
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
-                branch: started_on.to_string(),
+                branch: label.to_string(),
                 reason: format!("could not commit merge: {e}"),
             };
         }
@@ -2376,7 +2623,7 @@ pub(crate) fn bring_in_branch(
         let reason = failure_reason(&co, 60);
         abort_and_restore(wt_path, start_commit);
         return BringInResult::Failed {
-            branch: started_on.to_string(),
+            branch: label.to_string(),
             reason,
         };
     }
@@ -2386,11 +2633,11 @@ pub(crate) fn bring_in_branch(
     else {
         abort_and_restore(wt_path, start_commit);
         return BringInResult::Failed {
-            branch: started_on.to_string(),
+            branch: label.to_string(),
             reason: "could not read merge commit hash".to_string(),
         };
     };
-    let open_conflicts = classified
+    let mut open_conflicts: Vec<OpenConflict> = classified
         .into_iter()
         .map(|(path, kind, own_markers, from_theirs, names)| {
             let left = path_oid_state(wt_path, &merge_sha, &path).flatten();
@@ -2402,7 +2649,7 @@ pub(crate) fn bring_in_branch(
             OpenConflict {
                 path,
                 kind,
-                branch: started_on.to_string(),
+                branch: label.to_string(),
                 left,
                 own_markers,
                 from_theirs,
@@ -2411,13 +2658,23 @@ pub(crate) fn bring_in_branch(
             }
         })
         .collect();
+    if conflicts.is_empty() {
+        open_conflicts.extend(clean_merge_open_conflicts(
+            wt_path,
+            start_commit,
+            &target,
+            &merge_sha,
+            label,
+        ));
+    }
     BringInResult::Done(BroughtIn {
-        branch: started_on.to_string(),
+        branch: label.to_string(),
         commit: target,
         commits,
         conflicts,
         open_conflicts,
         start_commit: merge_sha,
+        undone: Vec::new(),
     })
 }
 
@@ -2659,5 +2916,172 @@ mod tests {
         git(&["commit", "-qm", "keep A"]);
         let after = git(&["rev-parse", "HEAD"]);
         assert!(!conflict_still_open(repo, &after, c));
+    }
+
+    #[test]
+    fn clean_merge_records_custom_driver_and_deleted_there_but_not_squash_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+
+        // 6a: custom merge=ours driver keeps relay's blob on a clean merge -> BothChanged.
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "merge.ours.driver", "true"]);
+        std::fs::write(repo.join(".gitattributes"), "attr.txt merge=ours\n").unwrap();
+        std::fs::write(repo.join("attr.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+
+        git(&["checkout", "-qb", "relay/x"]);
+        std::fs::write(repo.join("attr.txt"), "relay\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), "relay-file\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "relay"]);
+        let start = git(&["rev-parse", "HEAD"]);
+
+        git(&["checkout", "-q", "main"]);
+        std::fs::write(repo.join("attr.txt"), "user\n").unwrap();
+        git(&["add", "attr.txt"]);
+        git(&["commit", "-qm", "user edit attr"]);
+
+        git(&["checkout", "-q", "relay/x"]);
+        let BringInResult::Done(b) = bring_in_branch(repo, &start, "main") else {
+            panic!("the branch was not brought in");
+        };
+        assert!(b.conflicts.is_empty(), "{:?}", b.conflicts);
+        assert_eq!(b.open_conflicts.len(), 1, "{:?}", b.open_conflicts);
+        assert_eq!(b.open_conflicts[0].path, "attr.txt");
+        assert_eq!(b.open_conflicts[0].kind, ConflictKind::BothChanged);
+
+        // Squash merge of relay's work + unrelated commit -> no warning.
+        let dir2 = tempfile::tempdir().unwrap();
+        let repo2 = dir2.path();
+        let git2 = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo2)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git2(&["init", "-q", "-b", "main"]);
+        git2(&["config", "merge.ours.driver", "true"]);
+        std::fs::write(repo2.join(".gitattributes"), "attr.txt merge=ours\n").unwrap();
+        std::fs::write(repo2.join("attr.txt"), "base\n").unwrap();
+        git2(&["add", "."]);
+        git2(&["commit", "-qm", "base"]);
+
+        git2(&["checkout", "-qb", "relay/y"]);
+        std::fs::write(repo2.join("attr.txt"), "relay\n").unwrap();
+        std::fs::write(repo2.join("keep.txt"), "relay-file\n").unwrap();
+        git2(&["add", "."]);
+        git2(&["commit", "-qm", "relay"]);
+        let start2 = git2(&["rev-parse", "HEAD"]);
+
+        git2(&["checkout", "-q", "main"]);
+        git2(&["merge", "-q", "--squash", "relay/y"]);
+        git2(&["commit", "-qm", "squash relay"]);
+        std::fs::write(repo2.join("other.txt"), "more\n").unwrap();
+        git2(&["add", "other.txt"]);
+        git2(&["commit", "-qm", "go on"]);
+
+        git2(&["checkout", "-q", "relay/y"]);
+        let BringInResult::Done(sq) = bring_in_branch(repo2, &start2, "main") else {
+            panic!("the branch was not brought in");
+        };
+        assert!(sq.open_conflicts.is_empty(), "{:?}", sq.open_conflicts);
+
+        // 6b: user later deletes relay's file on main -> DeletedThere.
+        git2(&["reset", "-q", "--hard", &start2]);
+        git2(&["checkout", "-q", "main"]);
+        git2(&["rm", "-q", "keep.txt"]);
+        git2(&["commit", "-qm", "drop keep"]);
+
+        git2(&["checkout", "-q", "relay/y"]);
+        let BringInResult::Done(del) = bring_in_branch(repo2, &start2, "main") else {
+            panic!("the branch was not brought in");
+        };
+        assert!(del.conflicts.is_empty(), "{:?}", del.conflicts);
+        assert_eq!(del.open_conflicts.len(), 1, "{:?}", del.open_conflicts);
+        assert_eq!(del.open_conflicts[0].path, "keep.txt");
+        assert_eq!(del.open_conflicts[0].kind, ConflictKind::DeletedThere);
+    }
+
+    #[test]
+    fn fast_forward_bring_in_reports_files_reverted_on_user_branch_and_finds_origin_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("mod.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let origin_base = git(&["rev-parse", "HEAD"]);
+
+        git(&["checkout", "-qb", "relay/r"]);
+        std::fs::write(repo.join("mod.txt"), "relay\n").unwrap();
+        std::fs::write(repo.join("add.txt"), "new\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "relay"]);
+        let start = git(&["rev-parse", "HEAD"]);
+
+        git(&["checkout", "-q", "main"]);
+        git(&["merge", "-q", "--no-ff", "--no-edit", "relay/r"]);
+        git(&["revert", "-q", "--no-edit", "HEAD"]);
+
+        git(&["checkout", "-q", "relay/r"]);
+        let BringInResult::Done(b) =
+            bring_in_branch_from(repo, &start, "main", Some(origin_base.as_str()))
+        else {
+            panic!("the branch was not brought in");
+        };
+        assert_eq!(b.undone, vec!["add.txt".to_string(), "mod.txt".to_string()]);
+
+        // find_origin_base walks to oldest readable run's base when origin_base is missing.
+        let logs = tempfile::tempdir().unwrap();
+        let write_run = |id: &str, v: Value| {
+            let p = logs.path().join(id);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("run.json"), v.to_string()).unwrap();
+        };
+        let r1_base = "1111111111111111111111111111111111111111";
+        let r2_base = "2222222222222222222222222222222222222222";
+        write_run("r1", serde_json::json!({ "id": "r1", "base": r1_base }));
+        let r2 = serde_json::json!({ "id": "r2", "base": r2_base, "resumed_from": "r1" });
+        write_run("r2", r2.clone());
+        assert_eq!(
+            find_origin_base(logs.path(), &r2, "r2").as_deref(),
+            Some(r1_base)
+        );
+        let r2_with_ob = serde_json::json!({
+            "id": "r2",
+            "base": r2_base,
+            "origin_base": "3333333333333333333333333333333333333333",
+            "resumed_from": "r1"
+        });
+        assert_eq!(
+            find_origin_base(logs.path(), &r2_with_ob, "r2").as_deref(),
+            Some("3333333333333333333333333333333333333333")
+        );
     }
 }

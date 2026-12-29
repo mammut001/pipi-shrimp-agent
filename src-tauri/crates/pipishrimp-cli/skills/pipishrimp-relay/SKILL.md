@@ -27,7 +27,7 @@ work goes on. The agents see only the last commit and your text, not this conver
    - `Accepted` (exit 0): your check passed. Still read the diff.
    - `Accepted, but check these first`: look into every line listed.
    - Not right yet, or more to change before the merge: `pipishrimp relay --resume <id> "what is still wrong"`.
-   - The merge conflicts because main has moved: git merge --abort, then --resume <id> "keep both changes". relay brings main in, the agent resolves it.
+   - Your merge printed `CONFLICT` because main has moved: git merge --abort, then --resume <id> "keep both changes". relay brings main in, the agent resolves it.
    - Anything else: read the reason, fix it, then run the `Continue:` or `Ask again` line.
 4. **Merge** only when the work is right and the user wants it: run the printed `git merge` line, then
    `pipishrimp relay-clean <id> --yes`. What it keeps would be lost with `git worktree remove --force`: look at it.

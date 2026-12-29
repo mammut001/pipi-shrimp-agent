@@ -1385,10 +1385,11 @@ fn merge_target_notes_user_commit_uncommitted_and_switch() {
     );
     assert!(
         out2.contains(&format!(
-            "note: your checkout is on moved now; the relay started from {branch2}"
+            "note: your checkout is on moved now; the relay started from {branch2}. Switch back before you merge: git switch {branch2}"
         )),
         "{out2}"
     );
+    assert!(!out2.contains("keep both changes"), "{out2}");
     let id2 = find_id(&out2).to_string();
 
     e2.stand_in("agy", "echo fixed-again > state.txt");
@@ -1400,9 +1401,416 @@ fn merge_target_notes_user_commit_uncommitted_and_switch() {
     );
     assert!(
         out3.contains(&format!(
-            "note: your checkout is on moved now; the relay started from {branch2}"
+            "note: your checkout is on moved now; the relay started from {branch2}. Switch back before you merge: git switch {branch2}"
         )),
         "{out3}"
+    );
+    assert!(!out3.contains("keep both changes"), "{out3}");
+}
+
+#[test]
+fn unfinished_user_operation_replaces_abort_advice_except_for_relay_merge() {
+    let cases = [
+        ("MERGE_HEAD", "a merge", "git merge --abort"),
+        ("rebase-merge", "a rebase", "git rebase --abort"),
+        ("rebase-apply", "a rebase", "git rebase --abort"),
+        (
+            "CHERRY_PICK_HEAD",
+            "a cherry-pick",
+            "git cherry-pick --abort",
+        ),
+        ("REVERT_HEAD", "a revert", "git revert --abort"),
+    ];
+    for (marker, noun, abort_cmd) in cases {
+        let e = Env::new();
+        let repo = e.repo.path().display().to_string();
+        let git_dir = e
+            .repo
+            .path()
+            .join(git_out(e.repo.path(), &["rev-parse", "--git-dir"]));
+        let head = git_out(e.repo.path(), &["rev-parse", "HEAD"]);
+        let create = if marker == "rebase-merge" || marker == "rebase-apply" {
+            format!("mkdir -p '{}/{}'", git_dir.display(), marker)
+        } else {
+            format!("echo '{head}' > '{}/{}'", git_dir.display(), marker)
+        };
+        e.stand_in(
+            "agy",
+            &format!(
+                "echo fixed > state.txt; \
+                 echo user > '{repo}/state.txt'; \
+                 git -C '{repo}' add state.txt; \
+                 git -C '{repo}' commit -q -m 'user edit'; \
+                 {create}"
+            ),
+        );
+        let (code, out, err) = e.run(&[
+            "relay",
+            "fix state.txt",
+            "--chain",
+            "agy",
+            "--accept",
+            "grep -q fixed state.txt",
+        ]);
+        assert_eq!(code, 0, "marker={marker}\nstdout:\n{out}\nstderr:\n{err}");
+        let expected = format!(
+            "note: {noun} of your own is not finished in your checkout; finish it before you merge relay's work ({abort_cmd} would throw it away)"
+        );
+        assert!(out.contains(&expected), "marker={marker}\n{out}");
+        assert!(
+            !out.contains("If the merge conflicts:"),
+            "marker={marker}\n{out}"
+        );
+        assert!(
+            !out.contains(". If it does: git merge --abort"),
+            "marker={marker}\n{out}"
+        );
+    }
+
+    // MERGE_HEAD pointing at a relay/* branch tip is relay's own merge: keep today's text.
+    let e = Env::new();
+    let git_dir = e
+        .repo
+        .path()
+        .join(git_out(e.repo.path(), &["rev-parse", "--git-dir"]));
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let relay_branch = e.latest_run_json()["branch"].as_str().unwrap().to_string();
+    let relay_tip = git_out(e.repo.path(), &["rev-parse", &relay_branch]);
+    e.stand_in(
+        "agy",
+        &format!(
+            "echo fixed > state.txt; echo '{relay_tip}' > '{}/MERGE_HEAD'",
+            git_dir.display()
+        ),
+    );
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "fix state.txt again",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(out2.contains("If the merge conflicts:"), "{out2}");
+    assert!(!out2.contains("a merge of your own"), "{out2}");
+}
+
+#[test]
+fn amended_start_commit_warns_and_prints_compare_line() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    std::fs::write(e.repo.path().join("secret.txt"), "top-secret\n").unwrap();
+    git_out(e.repo.path(), &["add", "secret.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "add secret"]);
+
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let run1 = e.latest_run_json();
+    let id1 = find_id(&out1).to_string();
+    let origin_base = run1["base"].as_str().unwrap().to_string();
+    assert_eq!(run1["origin_base"].as_str(), Some(origin_base.as_str()));
+
+    git_out(e.repo.path(), &["rm", "-q", "secret.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "--amend", "--no-edit"]);
+
+    e.stand_in("agy", "echo done > note.txt");
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "add note",
+        "--foreground",
+        "--accept",
+        "grep -q done note.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    let run2 = e.latest_run_json();
+    let relay_branch = run2["branch"].as_str().unwrap().to_string();
+    assert_eq!(run2["origin_base"].as_str(), Some(origin_base.as_str()));
+    let short7 = &origin_base[..7];
+    let caution = format!(
+        "{branch} no longer contains {short7}, the commit relay started from (amended, rebased or reset); merging brings it back: secret.txt"
+    );
+    assert!(out2.contains(&caution), "{out2}");
+    let compare = format!("Compare with {branch}:  git diff {branch}..{relay_branch}");
+    let review_pos = out2.find("Review:  git diff ").expect(&out2);
+    let compare_pos = out2.find(&compare).expect(&out2);
+    assert!(compare_pos > review_pos, "{out2}");
+}
+
+#[test]
+fn missing_started_on_falls_back_to_checked_out_branch_or_reports_missing() {
+    // Renamed branch checked out now: bring it in and record it as the new started_on.
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+
+    git_out(e.repo.path(), &["branch", "-m", &branch, "trunk"]);
+    std::fs::write(e.repo.path().join("extra.txt"), "on trunk\n").unwrap();
+    git_out(e.repo.path(), &["add", "extra.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "trunk commit"]);
+
+    e.stand_in("agy", "echo done > note.txt");
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "keep both changes",
+        "--foreground",
+        "--accept",
+        "grep -q done note.txt && test -f extra.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(
+        out2.contains("note: brought in 1 new commit(s) of trunk"),
+        "{out2}"
+    );
+    assert_eq!(e.latest_run_json()["started_on"].as_str(), Some("trunk"));
+
+    // Deleted branch with an unrelated branch checked out: report missing and drop advice.
+    let e2 = Env::new();
+    let branch2 = current_branch(e2.repo.path());
+    e2.stand_in("agy", "echo fixed > state.txt");
+    let (code3, out3, err3) = e2.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code3, 0, "stdout:\n{out3}\nstderr:\n{err3}");
+    let id3 = find_id(&out3).to_string();
+
+    git_out(e2.repo.path(), &["checkout", "-q", "--orphan", "other"]);
+    std::fs::write(e2.repo.path().join("unrelated.txt"), "x\n").unwrap();
+    git_out(e2.repo.path(), &["add", "unrelated.txt"]);
+    git_out(e2.repo.path(), &["commit", "-q", "-m", "other root"]);
+    git_out(e2.repo.path(), &["branch", "-D", &branch2]);
+
+    e2.stand_in("agy", "echo done > note.txt");
+    let (code4, out4, err4) = e2.run(&[
+        "relay",
+        "--resume",
+        &id3,
+        "keep both changes",
+        "--foreground",
+        "--accept",
+        "grep -q done note.txt",
+    ]);
+    assert_eq!(code4, 0, "stdout:\n{out4}\nstderr:\n{err4}");
+    assert!(
+        out4.contains(&format!(
+            "note: {branch2} no longer exists, so no new commits were brought in"
+        )),
+        "{out4}"
+    );
+    assert!(!out4.contains("If the merge conflicts:"), "{out4}");
+}
+
+#[test]
+fn switched_checkout_suggests_switch_and_counts_missing_commits() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    let repo = e.repo.path().display().to_string();
+    e.stand_in(
+        "agy",
+        &format!(
+            "echo fixed > state.txt; \
+             git -C '{repo}' branch feat; \
+             echo user > '{repo}/state.txt'; \
+             git -C '{repo}' add state.txt; \
+             git -C '{repo}' commit -q -m 'main ahead'; \
+             git -C '{repo}' checkout -q feat"
+        ),
+    );
+    let (code, out, err) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    let expected = format!(
+        "note: your checkout is on feat now; the relay started from {branch}. Switch back before you merge: git switch {branch} (merging into feat would also bring in 1 commit(s) of {branch})"
+    );
+    assert!(out.contains(&expected), "{out}");
+    assert!(!out.contains("keep both changes"), "{out}");
+}
+
+#[test]
+fn failed_bring_in_prints_merge_by_hand_without_conflict_advice() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    let sub = tempfile::tempdir().unwrap();
+    git_out(sub.path(), &["init", "-q"]);
+    std::fs::write(sub.path().join("f.txt"), "1\n").unwrap();
+    git_out(sub.path(), &["add", "."]);
+    git_out(sub.path(), &["commit", "-q", "-m", "c1"]);
+    let c1 = git_out(sub.path(), &["rev-parse", "HEAD"]);
+    std::fs::write(sub.path().join("f.txt"), "2\n").unwrap();
+    git_out(sub.path(), &["add", "."]);
+    git_out(sub.path(), &["commit", "-q", "-m", "c2"]);
+    let c2 = git_out(sub.path(), &["rev-parse", "HEAD"]);
+    std::fs::write(sub.path().join("f.txt"), "3\n").unwrap();
+    git_out(sub.path(), &["add", "."]);
+    git_out(sub.path(), &["commit", "-q", "-m", "c3"]);
+    let c3 = git_out(sub.path(), &["rev-parse", "HEAD"]);
+
+    git_out(
+        e.repo.path(),
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{c1},sub"),
+        ],
+    );
+    git_out(e.repo.path(), &["commit", "-q", "-m", "add sub"]);
+
+    e.stand_in(
+        "agy",
+        &format!("echo fixed > state.txt; git update-index --cacheinfo 160000,{c2},sub"),
+    );
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "bump sub",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+
+    git_out(
+        e.repo.path(),
+        &["update-index", "--cacheinfo", &format!("160000,{c3},sub")],
+    );
+    std::fs::write(e.repo.path().join("state.txt"), "user\n").unwrap();
+    git_out(e.repo.path(), &["add", "state.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "user bump sub"]);
+
+    e.stand_in("agy", "echo done > note.txt");
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "keep both changes",
+        "--foreground",
+        "--accept",
+        "grep -q done note.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(
+        out2.contains(&format!(
+            "note: could not bring in the new commits of {branch}: submodule conflict"
+        )),
+        "{out2}"
+    );
+    assert!(
+        out2.contains(&format!(
+            "note: {branch} has 1 new commit(s) that relay could not bring in; merge by hand"
+        )),
+        "{out2}"
+    );
+    assert!(!out2.contains("If the merge conflicts:"), "{out2}");
+    assert!(
+        !out2.contains("the merge may conflict. If it does:"),
+        "{out2}"
+    );
+}
+
+#[test]
+fn reverted_relay_work_warns_in_note_prompt_and_caution() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    let rec = tempfile::tempdir().unwrap();
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+    let relay_branch = e.latest_run_json()["branch"].as_str().unwrap().to_string();
+
+    git_out(
+        e.repo.path(),
+        &["merge", "-q", "--no-ff", "--no-edit", &relay_branch],
+    );
+    git_out(e.repo.path(), &["revert", "-q", "--no-edit", "HEAD"]);
+
+    e.stand_in(
+        "agy",
+        &format!(
+            "printf '%s' \"$2\" > '{0}/prompt.txt'; echo done > note.txt",
+            rec.path().display()
+        ),
+    );
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "add note",
+        "--foreground",
+        "--accept",
+        "grep -q done note.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(
+        out2.contains(&format!(
+            "note: {branch} contains the earlier work but has undone it in: state.txt"
+        )),
+        "{out2}"
+    );
+    let prompt = std::fs::read_to_string(rec.path().join("prompt.txt")).unwrap();
+    assert!(
+        prompt.contains(&format!(
+            "{branch} has undone the earlier work in: state.txt. This round starts without it; put back what is still wanted."
+        )),
+        "{prompt}"
+    );
+    assert!(out2.contains("Accepted, but check these first:"), "{out2}");
+    assert!(
+        out2.contains(&format!(
+            "{branch} has undone the earlier work in: state.txt; this round started without it"
+        )),
+        "{out2}"
     );
 }
 
