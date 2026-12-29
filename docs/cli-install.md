@@ -419,7 +419,7 @@ less than 24 hours ago, it prints `no relay is running here now; this is the new
 output and exit code as `relay-wait <id>`. Older runs, runs whose state is unknown, or several running relays exit 2.
 Ending `relay-wait`
 never affects the run. `pipishrimp relay-stop [RUN]` sends `SIGTERM` to a verified live relay process and waits up to
-15 s for it to exit, keeping its work on the branch. For an orphaned agent, it prints what `relay-status` prints and
+15 s for it to exit, keeping its work, and says whether that is on the branch or still uncommitted in the worktree. For an orphaned agent, it prints what `relay-status` prints and
 signals nothing itself.
 
 The worktree has only tracked files: `node_modules`, `.venv` and other untracked files are not there. Add
@@ -472,7 +472,8 @@ acceptance command it says "checking the result". On 30 real runs, 29 chains nam
 commands already passed before any work: put a second agent in `--chain` when one is installed, and make
 `--accept` require something only the finished task makes true (a new name with `grep`, a new test) beside the
 build. The median task took 16 minutes, so `--stage-timeout` defaults to 2400 s.
-`--accept-timeout <seconds>` (default 600) limits each run of `--accept`; raise it for a long test suite.
+`--accept-timeout <seconds>` (default 600) limits each run of `--accept`; raise it for a long test suite. When the
+last check was stopped at the limit, the printed `Continue:` line doubles it.
 `--accept` gets no input (stdin is `/dev/null`), and its stderr is merged into stdout in the order printed.
 It runs with `sh` (dash on Debian and Ubuntu), also on `--accept-host`: use `bash -c '...'` for `pipefail`, `source`
 or `[[ ]]`.
@@ -607,7 +608,8 @@ be written (a full disk), relay says so.
   worktree with uncommitted changes, or whose state cannot be read, or a detached HEAD with commits that are
   not on any branch, is kept together with its branch, and relay-clean prints the path and the reason. So is one
   with a repository made inside it, or a submodule with commits on no remote, and the run of a killed relay whose
-  agent or check is still running (`relay-status`). Ignored
+  agent or check is still running (`relay-status`). Run inside a worktree that it would remove, relay-clean
+  removes nothing of that run (exit 1 with `--yes`) and prints the `cd` to your checkout. Ignored
   files do not count as changes, nor do uncommitted changes that a `--resume` of that run committed unchanged. It also lists, without removing them (at most 20 for each place), worktree directories that no run record names
   (path, age, and the `git worktree remove` command), also in the temp directory, where versions before 0.1.15
   made them. A run whose process cannot be checked is left alone. After `--yes` removes a
@@ -649,9 +651,23 @@ this repository).
   are there; one has to go) and a new file of yours that git could not place because relay moved its folder. Each
   one that the agent did not settle becomes a caution at the end and stays on record for the next round
   (`open_conflicts` in `run.json`). If bringing them in fails, the merge is aborted and
-  the run goes on from the old tip. Endings that leave work on a branch print `Change it:`. Every
+  the run goes on from the old tip; the ending then says that the merge has to be done by hand. Endings that leave
+  work on a branch print `Change it:`. Every
   other option keeps the old run's value unless you give it again. After merging, start a new relay for more changes.
   The run works in the same repository and subdirectory, wherever you start it.
+- What else may have happened to your branch in the meantime, and what relay does about it:
+  - **Renamed or deleted, or the relay started on a detached HEAD:** the branch (or commit) checked out now is
+    brought in instead, when it contains the commit the relay started from. Otherwise a note says that nothing was.
+  - **Another branch is checked out now:** relay still brings in the one it started from and prints the
+    `git switch` that leads back to it, with the number of commits a merge here would bring along.
+  - **The start commit was amended, rebased or reset away:** a caution names the files that merging would bring
+    back, and `Compare with <branch>:` shows them.
+  - **relay's work was merged and reverted:** a follow-up starts from the reverted state; you and the agent are told
+    in which files the work is gone.
+  - **A merge, rebase, cherry-pick or revert of your own is unfinished:** relay says so and does not advise
+    `git merge --abort`, which would throw it away.
+  - **You committed on the relay branch from your own checkout:** the follow-up starts from that commit. Uncommitted
+    changes in the old worktree are then named and stay there.
 - It refuses (exit 2) a run that is unknown, ambiguous, still running, already accepted without a follow-up text
   (it prints the `git merge` and `--resume <id> "<what to change>"` commands), or whose branch (merged or removed;
   start a new relay with the whole task) or repository is gone. It also refuses while the agent or check of a killed
