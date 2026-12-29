@@ -42,5 +42,6 @@ commits before the check, so compare with `$RELAY_BASE`, not with HEAD.
 - The user names an agent or model: `--chain agy` or `--chain agy:<model>,cursor-agent`. With both `--chain` and
   `--accept`, also add `--detach`.
 - The check needs installed packages: `--link node_modules` (this links the user's real folder).
+- To stop one: `pipishrimp relay-stop <id>`, then `pipishrimp relay-clean <id> --yes`.
 - Your sandbox ends background processes: `--foreground`.
 - Everything else: `pipishrimp relay --help`. If `relay-wait` is unknown, pipishrimp is too old: update it.
