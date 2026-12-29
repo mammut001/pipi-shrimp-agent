@@ -1557,12 +1557,43 @@ fn is_tool_cache_path(entry: &str) -> bool {
 }
 
 /// Last non-blank line of a check's output, safe to print, at most 160 characters.
-fn last_check_line(text: &str) -> Option<String> {
-    printable(text)
-        .lines()
-        .rev()
+/// What `npm error ...` (`npm ERR! ...` before npm 10) says after its prefix.
+fn npm_error_text(line: &str) -> Option<&str> {
+    line.strip_prefix("npm error")
+        .or_else(|| line.strip_prefix("npm ERR!"))
         .map(str::trim)
-        .find(|l| !l.is_empty())
+}
+
+/// A line npm adds that says nothing about the failure: an update notice, or where its log is.
+fn is_npm_chatter(line: &str) -> bool {
+    line.starts_with("npm notice")
+        || npm_error_text(line).is_some_and(|t| t.starts_with("A complete log of this run"))
+}
+
+/// The line of a check's output that says best why it failed: the last one, or, when npm itself
+/// gave up, the first line of its closing block that names the reason.
+fn last_check_line(text: &str) -> Option<String> {
+    let text = printable(text);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let telling: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !is_npm_chatter(l))
+        .collect();
+    let reason = telling
+        .iter()
+        .rev()
+        .map_while(|l| npm_error_text(l).map(|t| (*l, t)))
+        .filter(|(_, t)| !t.is_empty() && !t.starts_with("code "))
+        .last()
+        .map(|(l, _)| l);
+    reason
+        .or_else(|| telling.last().copied())
+        .or_else(|| lines.last().copied())
         .map(|l| l.chars().take(160).collect())
 }
 
@@ -1723,14 +1754,16 @@ fn same_check_key(text: &str) -> Option<String> {
     if shown.trim().is_empty() {
         return None;
     }
+    // npm shows its update notice only now and then.
     let mut lines: Vec<String> = shown
         .lines()
+        .filter(|l| !l.trim_start().starts_with("npm notice"))
         .map(|l| strip_volatile_tokens(l).trim_end().to_string())
         .collect();
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
-    Some(lines.join("\n"))
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// What every worktree of a repository shares with the user's own checkout.
@@ -15130,6 +15163,47 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
                 "note: uncommitted changes in your checkout are not part of the relay (it starts from the last commit): a.rs, b.rs, c.rs, d.rs, e.rs and 2 more. If the task needs them, stop this run, commit, and start again"
             ),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn last_check_line_names_npms_reason_not_its_log_file() {
+        let log =
+            "npm error A complete log of this run can be found in: /h/.npm/_logs/x-debug-0.log";
+        let missing = format!(
+            "npm error code E404\nnpm error 404 Not Found - GET https://r.example/jset - Not found\n\
+             npm error 404\nnpm error 404 tarball, folder, http url, or git url.\nnpm notice\n\
+             npm notice New major version of npm available!\nnpm notice\n{log}\n"
+        );
+        assert_eq!(
+            last_check_line(&missing).as_deref(),
+            Some("npm error 404 Not Found - GET https://r.example/jset - Not found")
+        );
+        assert_eq!(
+            last_check_line(&format!(
+                "npm ERR! Missing script: \"test\"\nnpm ERR! \nnpm ERR! To see a list of scripts, run:\n{}",
+                log.replace("npm error", "npm ERR!")
+            ))
+            .as_deref(),
+            Some("npm ERR! Missing script: \"test\"")
+        );
+        // Output without npm's closing block keeps its last line; a lone log line is still shown.
+        assert_eq!(
+            last_check_line("npm error early\n1 failing\n\n").as_deref(),
+            Some("1 failing")
+        );
+        assert_eq!(last_check_line(log).as_deref(), Some(log));
+        assert_eq!(last_check_line(" \n"), None);
+        // The update notice comes and goes; it does not make two outputs different.
+        assert_eq!(
+            same_check_key(&missing),
+            same_check_key(
+                &missing.replace("npm notice New major version of npm available!\n", "")
+            )
+        );
+        assert_ne!(
+            same_check_key(&missing),
+            same_check_key("npm error code E404")
         );
     }
 
