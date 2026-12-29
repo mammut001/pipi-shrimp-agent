@@ -800,8 +800,9 @@ pub fn plan(root: &Path, older_than_days: u64) -> Vec<Plan> {
     classify_runs(root, &runs(root), None, older_than_days).0
 }
 
-/// Checked again here: the tree can change after [`plan`].
-fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool) {
+/// Checked again here: the tree can change after [`plan`]. Returns `false` when the worktree was
+/// kept and nothing further for this run was carried out.
+fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool) -> bool {
     let repo_path = Path::new(repo);
     if let Some(wt) = &plan.remove_worktree {
         if !yes {
@@ -811,7 +812,7 @@ fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool
             .or_else(|| worktree_is_locked(repo_path, Path::new(wt)).then_some("locked"))
         {
             let _ = writeln!(w, "  kept      {wt} ({why})");
-            return;
+            return false;
         } else {
             match remove_worktree_dir(repo_path, wt) {
                 Ok(()) => {
@@ -819,7 +820,7 @@ fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool
                 }
                 Err(why) => {
                     let _ = writeln!(w, "  kept      {wt} ({why})");
-                    return;
+                    return false;
                 }
             }
         }
@@ -830,7 +831,7 @@ fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool
         } else {
             let Some(now_why) = branch_delete_reason(repo_path, base, b) else {
                 let _ = writeln!(w, "  kept      {b} (branch changed or cannot be checked)");
-                return;
+                return true;
             };
             if git_code(repo_path, &["branch", "-D", b]) == Some(0) {
                 let _ = writeln!(w, "  branch    {b} ({now_why})  deleted");
@@ -839,6 +840,7 @@ fn carry_out<W: Write>(w: &mut W, repo: &str, base: &str, plan: &Plan, yes: bool
             }
         }
     }
+    true
 }
 
 /// A worktree directory no run record names: a chat's worker, or a run whose record is gone.
@@ -1074,7 +1076,20 @@ fn report<W: Write>(
             let _ = writeln!(w, "  kept      {} ({STILL_RUNNING})", p.id);
             continue;
         }
-        carry_out(w, &repo.to_string_lossy(), base, p, yes);
+        let carried = carry_out(w, &repo.to_string_lossy(), base, p, yes);
+        if carried && p.remove_worktree.is_some() && p.delete_branch.is_none() {
+            if let Some(branch) = r["branch"].as_str().filter(|b| !b.is_empty()) {
+                let full = format!("refs/heads/{branch}");
+                let exists = git_ok(&repo, &["rev-parse", "--verify", "-q", &full])
+                    .is_some_and(|rev| !rev.trim().is_empty());
+                if exists && branch_delete_reason(&repo, base, branch).is_none() {
+                    let _ = writeln!(
+                        w,
+                        "  branch    {branch} kept: it has work that is not merged (to throw it away: git branch -D {branch})"
+                    );
+                }
+            }
+        }
         drop_excluded(w, root, &repo, all, r, &gone, yes);
         if !yes && p.remove_worktree.is_some() {
             gone.push(&p.id);
@@ -2521,5 +2536,50 @@ mod tests {
         assert_eq!(got.len(), MAX_LINEAGE);
         assert_eq!(got[0], "r24");
         assert_eq!(got[MAX_LINEAGE - 1], "r5");
+    }
+
+    #[test]
+    fn unmerged_branch_is_named_as_kept_in_preview_and_yes() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wb = tmp.path().join("wb");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/2-2-0",
+                wb.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(wb.join("b"), "work").unwrap();
+        g(&wb, &["add", "-A"]);
+        g(&wb, &["commit", "-q", "-m", "agent work"]);
+        record(
+            root.path(),
+            r.path(),
+            "relay/2-2-0",
+            wb.to_str().unwrap(),
+            10,
+        );
+        let expected =
+            "  branch    relay/2-2-0 kept: it has work that is not merged (to throw it away: git branch -D relay/2-2-0)";
+
+        let mut preview = Vec::new();
+        assert_eq!(run(&mut preview, root.path(), 3, false), 0);
+        let preview_text = String::from_utf8(preview).unwrap();
+        assert!(preview_text.contains(expected), "{preview_text}");
+        assert!(wb.exists());
+
+        let mut cleaned = Vec::new();
+        assert_eq!(run(&mut cleaned, root.path(), 3, true), 0);
+        let cleaned_text = String::from_utf8(cleaned).unwrap();
+        assert!(cleaned_text.contains(expected), "{cleaned_text}");
+        assert!(!wb.exists());
+        assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/2-2-0"));
     }
 }

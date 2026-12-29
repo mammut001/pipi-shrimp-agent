@@ -1577,12 +1577,48 @@ fn match_iso_date(b: &[u8], i: usize) -> Option<usize> {
     let s = b.get(i..i + 10)?;
     let is_digits = |r: std::ops::Range<usize>| s[r].iter().all(u8::is_ascii_digit);
     if is_digits(0..4) && s[4] == b'-' && is_digits(5..7) && s[7] == b'-' && is_digits(8..10) {
-        if b.get(i + 10).is_some_and(u8::is_ascii_digit) {
+        let mut end = i + 10;
+        if b.get(end).is_some_and(u8::is_ascii_digit) {
             return None;
         }
-        return Some(i + 10);
+        if matches!(b.get(end), Some(b'T' | b'_' | b'-')) {
+            let mut p = end + 1;
+            let mut saw_digit = false;
+            while let Some(&c) = b.get(p) {
+                if c.is_ascii_digit() {
+                    saw_digit = true;
+                    p += 1;
+                } else if matches!(c, b'_' | b':' | b'.' | b'-') {
+                    p += 1;
+                } else {
+                    break;
+                }
+            }
+            if saw_digit
+                && b.get(p) == Some(&b'Z')
+                && !b.get(p + 1).is_some_and(u8::is_ascii_alphanumeric)
+            {
+                end = p + 1;
+            }
+        }
+        return Some(end);
     }
     None
+}
+
+fn match_temp_dir(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && is_word_byte(b[i - 1]) {
+        return None;
+    }
+    let prefix = b.get(i..i + 4)?;
+    if prefix != b"tmp." && prefix != b".tmp" {
+        return None;
+    }
+    let mut end = i + 4;
+    while b.get(end).is_some_and(u8::is_ascii_alphanumeric) {
+        end += 1;
+    }
+    (end > i + 4).then_some(end)
 }
 
 fn match_clock_time(b: &[u8], i: usize) -> Option<usize> {
@@ -1666,6 +1702,9 @@ fn strip_volatile_tokens(line: &str) -> String {
             .or_else(|| match_hex_addr(b, i))
             .or_else(|| match_duration(b, i))
         {
+            i = end;
+        } else if let Some(end) = match_temp_dir(b, i) {
+            out.extend_from_slice(&b[i..i + 4]);
             i = end;
         } else {
             out.push(b[i]);
@@ -2027,6 +2066,51 @@ fn note_continue<W: Write>(w: &mut W, log: &Option<RunLog>) {
     }
 }
 
+fn next_limit_reset(exhausted: &HashMap<String, ExhaustedAgent>) -> Option<(i64, String, usize)> {
+    exhausted
+        .iter()
+        .filter_map(|(key, ex)| {
+            let chain_index = ex.chain_index?;
+            let t = ex.resets_at?;
+            // A model's reset is no use while the whole plan stays out for longer.
+            let plan = key
+                .split_once(':')
+                .and_then(|(binary, _)| exhausted.get(binary));
+            if plan.is_some_and(|p| p.resets_at.is_none() || p.resets_at > Some(t)) {
+                return None;
+            }
+            Some((t, key.clone(), chain_index))
+        })
+        .min_by_key(|(t, _, _)| *t)
+}
+
+fn note_continue_or_wait<W: Write>(
+    w: &mut W,
+    log: &Option<RunLog>,
+    opts: &RelayOptions,
+    exhausted: &HashMap<String, ExhaustedAgent>,
+    clock: &WaitClock<'_>,
+) {
+    if opts.wait_for_limit.is_none() {
+        if let (Some(id), Some((resets_at, _, _))) = (
+            log.as_ref().and_then(RunLog::id),
+            next_limit_reset(exhausted),
+        ) {
+            let now = (clock.now_secs)();
+            let target = resets_at.saturating_add(clock.margin.as_secs() as i64);
+            let wait_secs = target.saturating_sub(now).max(0) as u64;
+            let hours = wait_secs.div_ceil(3600) + 1;
+            let when = format_hhmm(target, now);
+            let _ = writeln!(
+                w,
+                "Continue:  pipishrimp relay --resume {id} --detach --wait-for-limit {hours}h   (waits until {when}, then goes on by itself)"
+            );
+            return;
+        }
+    }
+    note_continue(w, log);
+}
+
 /// Right after the merge command of an accepted run.
 fn note_after_merge<W: Write>(w: &mut W, log: &Option<RunLog>) {
     if let Some(id) = log.as_ref().and_then(|log| log.id()) {
@@ -2338,7 +2422,10 @@ fn build_brought_in_note(
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-fn build_conflict_cautions(remaining: &[relay_resume::OpenConflict]) -> Vec<String> {
+fn build_conflict_cautions(
+    remaining: &[relay_resume::OpenConflict],
+    resume_cmd_id: Option<&str>,
+) -> Vec<String> {
     let mut marked: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for c in remaining {
@@ -2358,10 +2445,14 @@ fn build_conflict_cautions(remaining: &[relay_resume::OpenConflict]) -> Vec<Stri
         }
     }
     if !marked.is_empty() {
-        out.insert(
-            0,
-            format!("conflict markers are still in {}", some_of(&marked)),
-        );
+        let files = some_of(&marked);
+        let msg = match resume_cmd_id {
+            Some(id) => format!(
+                "conflict markers are still in {files}: pipishrimp relay --resume {id} \"resolve the conflict markers in {files}\""
+            ),
+            None => format!("conflict markers are still in {files}"),
+        };
+        out.insert(0, msg);
     }
     out
 }
@@ -3442,6 +3533,10 @@ fn run_inner_with_resume<W: Write>(
     }
     if let Some(note) = &opts.picked_note {
         let _ = writeln!(w, "{note}");
+        let _ = writeln!(
+            w,
+            "where:  a separate copy of your last commit; your own files stay as they are until you merge"
+        );
     }
     if opts.unchecked {
         let _ = writeln!(
@@ -3514,9 +3609,14 @@ fn run_inner_with_resume<W: Write>(
     let mut same_check_noted = false;
     // Last non-blank line when the most recent stage's check matched `untouched_check`.
     let mut last_check_same: Option<String> = None;
+    // Normalized output and last line when the check exited 127 before any agent ran.
+    let mut pre_exit_127: Option<(Option<String>, String)> = None;
+    // Set when a stage's check exited 127 with the same output as before any agent ran.
+    let mut check_cannot_run: Option<String> = None;
     // The agent (and how it ended) of a last stage whose pass shows nothing: the check passed
     // before any agent ran, and this one did not finish.
     let mut unproven: Option<(&str, String)> = None;
+    let mut unproven_no_followup_change = false;
     // The acceptance command on the untouched checkout (or carried-over work on resume): if it
     // already passes it cannot tell whether the task was done, and if it cannot even run (exit
     // 126/127) no agent can satisfy it.
@@ -3657,14 +3757,28 @@ fn run_inner_with_resume<W: Write>(
             if let Ok(o) = &pre_outcome {
                 let out = o.output();
                 let last = last_check_line(&out);
-                let _ = writeln!(
-                    w,
-                    "check:  fails before any agent runs, as it should: {}",
-                    last.as_deref().unwrap_or("(it printed nothing)")
-                );
+                match last.as_deref() {
+                    Some(line) => {
+                        let _ = writeln!(
+                            w,
+                            "check:  fails now, as expected before the work; it says: {line}"
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(w, "check:  fails now, as expected before the work");
+                    }
+                }
                 if let (Some(key), Some(line)) = (same_check_key(&out), last) {
                     untouched_check = Some((key, line));
                 }
+            }
+        }
+        if let Ok(o) = &pre_outcome {
+            if !o.cancelled && !o.timed_out && o.exit == Some(127) {
+                let out = o.output();
+                let line =
+                    last_check_line(&out).unwrap_or_else(|| "(it printed nothing)".to_string());
+                pre_exit_127 = Some((same_check_key(&out), line));
             }
         }
         // A check that was stopped or could not run gave no answer.
@@ -3857,8 +3971,9 @@ fn run_inner_with_resume<W: Write>(
             }
         }
     }
-    // Agents whose stages changed nothing and did not finish normally, with the reason for each.
-    let mut could_not_work: Vec<(&str, String)> = Vec::new();
+    // Agents whose stages changed nothing and did not finish normally: (agent, why, out of usage
+    // or not signed in).
+    let mut could_not_work: Vec<(&str, String, bool)> = Vec::new();
     let mut index = 0usize;
     let mut stage = 0usize;
     let mut retried = false;
@@ -3938,21 +4053,7 @@ fn run_inner_with_resume<W: Write>(
                 );
                 break;
             }
-            let next_reset = exhausted
-                .iter()
-                .filter_map(|(key, ex)| {
-                    let chain_index = ex.chain_index?;
-                    let t = ex.resets_at?;
-                    // A model's reset is no use while the whole plan stays out for longer.
-                    let plan = key
-                        .split_once(':')
-                        .and_then(|(binary, _)| exhausted.get(binary));
-                    if plan.is_some_and(|p| p.resets_at.is_none() || p.resets_at > Some(t)) {
-                        return None;
-                    }
-                    Some((t, key.clone(), chain_index))
-                })
-                .min_by_key(|(t, _, _)| *t);
+            let next_reset = next_limit_reset(&exhausted);
             let Some((resets_at, wait_agent, resume_index)) = next_reset else {
                 let _ = writeln!(
                     w,
@@ -4452,7 +4553,30 @@ fn run_inner_with_resume<W: Write>(
         };
         let files = paths.len();
         let changed_paths = stage_paths(&paths);
-        let check_work_dir = if !stop.is_requested() {
+        let left_markers: Vec<String> = if taken
+            && !opts.unchecked
+            && !worktree_gone
+            && !stop.is_requested()
+            && !open_conflicts.is_empty()
+        {
+            open_conflicts
+                .iter()
+                .filter(|c| {
+                    c.kind == relay_resume::ConflictKind::Markers
+                        && relay_resume::conflict_still_open(&wt.repo, &wt.branch, c)
+                })
+                .map(|c| printable(&c.path))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let marker_failure = (!left_markers.is_empty()).then(|| {
+            format!(
+                "conflict markers are still in {}; resolve every block between <<<<<<< and >>>>>>>",
+                some_of(&left_markers)
+            )
+        });
+        let check_work_dir = if !stop.is_requested() && marker_failure.is_none() {
             work_dir_choice.choose(w)
         } else {
             wt.path.clone()
@@ -4466,7 +4590,7 @@ fn run_inner_with_resume<W: Write>(
         let (accept_interrupted, accept_outcome, accept_unavailable, check_secs) =
             if stop.is_requested() {
                 (true, None, None, None)
-            } else if opts.unchecked {
+            } else if opts.unchecked || marker_failure.is_some() {
                 (false, None, None, None)
             } else if let Some(host) = &accept_host {
                 let ref_name = ref_cleanup
@@ -4908,7 +5032,7 @@ fn run_inner_with_resume<W: Write>(
         accept_timed_out =
             !opts.unchecked && !stage_accepted && matches!(&accept_outcome, Some(o) if o.timed_out);
         let accept_exit = accept_outcome.as_ref().and_then(|o| o.exit);
-        accept_ended = if opts.unchecked {
+        accept_ended = if opts.unchecked || marker_failure.is_some() {
             None
         } else {
             match (&accept_outcome, &accept_start_error) {
@@ -4919,6 +5043,8 @@ fn run_inner_with_resume<W: Write>(
         };
         acceptance_output = if opts.unchecked {
             String::new()
+        } else if let Some(msg) = &marker_failure {
+            msg.clone()
         } else {
             match (accept_outcome, &accept_start_error) {
                 (Some(o), _) => o.output(),
@@ -4981,6 +5107,7 @@ fn run_inner_with_resume<W: Write>(
             && (((base_passes || carried_passes || followup_already_passes) && !clean_finish)
                 || no_followup_change);
         unproven = pass_shows_nothing.then(|| (f.agent.binary, how.clone()));
+        unproven_no_followup_change = pass_shows_nothing && no_followup_change;
         let stage_not_checked = opts.unchecked
             && last_taken
             && clean_finish
@@ -5049,15 +5176,24 @@ fn run_inner_with_resume<W: Write>(
             };
             last_check_same = is_same;
             // An agent that changed nothing cannot change what the check prints.
-            if let Some(line) = &last_check_same {
-                if files > 0 && !same_check_noted {
-                    same_check_noted = true;
-                    let _ = writeln!(
-                        w,
-                        "note: the check printed the same as before any agent ran; if that is not the failure you expect, the command itself is wrong: {line}"
-                    );
-                }
+            if last_check_same.is_some() && files > 0 {
+                same_check_noted = true;
             }
+            check_cannot_run = if taken
+                && !stage_accepted
+                && !accept_timed_out
+                && accept_start_error.is_none()
+                && accept_exit == Some(127)
+            {
+                match &pre_exit_127 {
+                    Some((pre_key, pre_line)) if same_check_key(&acceptance_output) == *pre_key => {
+                        Some(pre_line.clone())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
         }
         // Tool calls up to a limit, silence or a missing answer: it did work, on something.
         let cut_off_at_work = tool_calls > 0
@@ -5068,8 +5204,8 @@ fn run_inner_with_resume<W: Write>(
                 Some(message) => format!("out of usage: {message}"),
                 None => reason.clone().unwrap_or_else(|| how.clone()),
             };
-            could_not_work.retain(|(agent, _)| *agent != name);
-            could_not_work.push((name, why));
+            could_not_work.retain(|(agent, _, _)| *agent != name);
+            could_not_work.push((name, why, out_of_usage.is_some() || signed_out));
         } else {
             some_stage_worked = true;
         }
@@ -5277,7 +5413,8 @@ fn run_inner_with_resume<W: Write>(
             && clean_finish
             && files > 0
             && out_of_usage.is_none()
-            && limit.is_none();
+            && limit.is_none()
+            && check_cannot_run.is_none();
         if do_repair {
             repairs_done += 1;
             current_repair = Some((repairs_done, opts.repair));
@@ -5312,6 +5449,7 @@ fn run_inner_with_resume<W: Write>(
             && !pass_shows_nothing
             && taken
             && limit.is_none()
+            && check_cannot_run.is_none()
             && !retried;
         if retry {
             let why = if ended_early {
@@ -5348,7 +5486,7 @@ fn run_inner_with_resume<W: Write>(
             });
             continue;
         }
-        if accepted || stage_not_checked || !taken {
+        if accepted || stage_not_checked || !taken || check_cannot_run.is_some() {
             // nothing usable to hand to the next agent: it would start from a worktree the relay
             // branch does not describe
             break;
@@ -5393,7 +5531,12 @@ fn run_inner_with_resume<W: Write>(
         let target_ref = went_back.unwrap_or(&wt.branch);
         relay_resume::filter_open_conflicts(&wt.repo, target_ref, &open_conflicts)
     };
-    let conflict_cautions = build_conflict_cautions(&remaining_open);
+    let marker_resume_id = if opts.unchecked {
+        log.as_ref().and_then(RunLog::id)
+    } else {
+        None
+    };
+    let conflict_cautions = build_conflict_cautions(&remaining_open, marker_resume_id);
     // Every agent of a picked chain was not signed in: name one that was not tried.
     let all_signed_out = !accepted
         && opts.chain_from.as_deref() == Some("picked")
@@ -5624,30 +5767,44 @@ fn run_inner_with_resume<W: Write>(
             return 1;
         }
         if !has_diff {
-            if last_nested.is_empty() {
-                let _ = writeln!(
-                    w,
-                    "\nNo agent changed a file, so there is nothing to review."
-                );
-            } else {
+            let all_out_or_signed_out = !some_stage_worked
+                && !could_not_work.is_empty()
+                && could_not_work.iter().all(|(_, _, blocked)| *blocked);
+            if !last_nested.is_empty() {
                 let _ = writeln!(
                     w,
                     "\nNothing is on {branch}: the edits are inside {} (a submodule or nested repository) in the worktree {work}",
                     some_of(&last_nested)
                 );
+            } else if all_out_or_signed_out {
+                let _ = writeln!(w, "\nNo agent could work:");
+                for (agent, why, _) in &could_not_work {
+                    let _ = writeln!(w, "  {agent}: {}", printable(why));
+                }
+            } else {
+                let _ = writeln!(
+                    w,
+                    "\nNo agent changed a file, so there is nothing to review."
+                );
             }
-            if let Some((agent, _, final_answer)) = &last_stage_summary {
-                let shown = tail(printable(final_answer).trim(), 600);
-                if !shown.is_empty() {
-                    let _ = writeln!(w, "{agent} said (its own claim):");
-                    for line in shown.lines() {
-                        let _ = writeln!(w, "  | {line}");
+            if !all_out_or_signed_out {
+                if let Some((agent, _, final_answer)) = &last_stage_summary {
+                    let shown = tail(printable(final_answer).trim(), 600);
+                    if !shown.is_empty() {
+                        let _ = writeln!(w, "{agent} said (its own claim):");
+                        for line in shown.lines() {
+                            let _ = writeln!(w, "  | {line}");
+                        }
                     }
                 }
             }
             note_log(w, &log);
             note_untried(w, &untried);
-            note_continue(w, &log);
+            if all_out_or_signed_out {
+                note_continue_or_wait(w, &log, opts, &exhausted, clock);
+            } else {
+                note_continue(w, &log);
+            }
             return 1;
         }
         if let Some((agent, message, _)) = &ended_out_of_usage {
@@ -5664,7 +5821,7 @@ fn run_inner_with_resume<W: Write>(
             }
             note_log(w, &log);
             note_untried(w, &untried);
-            note_continue(w, &log);
+            note_continue_or_wait(w, &log, opts, &exhausted, clock);
             return 1;
         }
         let (agent, how) = match &last_stage_summary {
@@ -5762,7 +5919,7 @@ fn run_inner_with_resume<W: Write>(
         }
         note_log(w, &log);
         note_untried(w, &untried);
-        note_continue(w, &log);
+        note_continue_or_wait(w, &log, opts, &exhausted, clock);
         1
     } else if let Some((why, commit_failed)) = &passed_not_taken {
         let _ = writeln!(
@@ -5780,14 +5937,24 @@ fn run_inner_with_resume<W: Write>(
         note_continue(w, &log);
         1
     } else if let Some((agent, how)) = &unproven {
-        let _ = writeln!(
-            w,
-            "\nNot finished: {agent} {}. The acceptance command passes, but it also passed {when}.\n\
-             Review:  git diff {base}..{branch}\n\
-             {keep} git merge {branch}   (worktree: {work})",
-            printable(how),
-            when = passed_before(base_passes)
-        );
+        let no_change_followup = unproven_no_followup_change && how == "finished";
+        if no_change_followup {
+            let _ = writeln!(
+                w,
+                "\nNot finished: {agent} changed no file, so what you asked for was not done (the check passes, but it passed before that too).\n\
+                 Review:  git diff {base}..{branch}\n\
+                 {keep} git merge {branch}   (worktree: {work})"
+            );
+        } else {
+            let _ = writeln!(
+                w,
+                "\nNot finished: {agent} {}. The acceptance command passes, but it also passed {when}.\n\
+                 Review:  git diff {base}..{branch}\n\
+                 {keep} git merge {branch}   (worktree: {work})",
+                printable(how),
+                when = passed_before(base_passes)
+            );
+        }
         note_unsigned(w, &wt);
         if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
             for caution in &conflict_cautions {
@@ -5796,19 +5963,58 @@ fn run_inner_with_resume<W: Write>(
         }
         note_log(w, &log);
         note_untried(w, &untried);
-        note_continue(w, &log);
+        if no_change_followup {
+            if let Some(id) = log.as_ref().and_then(RunLog::id) {
+                let _ = writeln!(
+                    w,
+                    "Ask again, more exactly:  pipishrimp relay --resume {id} \"<what to change, and in which file>\""
+                );
+            }
+        } else {
+            note_continue(w, &log);
+        }
         1
-    } else {
+    } else if let Some(line) = &check_cannot_run {
+        let has_diff = !branch_unchanged(&wt, normalized.as_deref(), went_back);
         let _ = writeln!(
             w,
-            "\nNo stage passed `{}`. The work so far is on {branch} ({work}) for you to inspect.",
-            opts.accept
+            "\nThe check cannot run here (exit 127): {line}. The work has not been checked."
         );
+        if has_diff {
+            let _ = writeln!(w, "Review:  git diff {base}..{branch}");
+            for caution in &conflict_cautions {
+                let _ = writeln!(w, "note: {caution}");
+            }
+        }
+        note_log(w, &log);
+        note_untried(w, &untried);
+        if let Some(id) = log.as_ref().and_then(RunLog::id) {
+            let _ = writeln!(
+                w,
+                "Continue:  pipishrimp relay --resume {id} --detach --accept '<a command that works>'"
+            );
+        }
+        1
+    } else {
+        let has_diff = !branch_unchanged(&wt, normalized.as_deref(), went_back);
+        let no_agent_worked = !some_stage_worked && !could_not_work.is_empty();
+        if no_agent_worked && !has_diff {
+            let _ = writeln!(w, "\nNo stage passed `{}`.", opts.accept);
+        } else {
+            let _ = writeln!(
+                w,
+                "\nNo stage passed `{}`. The work so far is on {branch} ({work}) for you to inspect.",
+                opts.accept
+            );
+        }
+        if has_diff {
+            let _ = writeln!(w, "Review:  git diff {base}..{branch}");
+        }
         let last = tail(printable(&acceptance_output).trim(), 600);
-        if !some_stage_worked && !could_not_work.is_empty() {
+        if no_agent_worked {
             // The check's output says nothing new when no agent got to work.
             let _ = writeln!(w, "No agent could work:");
-            for (agent, why) in &could_not_work {
+            for (agent, why, _) in &could_not_work {
                 let _ = writeln!(w, "  {agent}: {}", printable(why));
             }
             let _ = writeln!(w, "The acceptance command still fails.");
@@ -5821,18 +6027,24 @@ fn run_inner_with_resume<W: Write>(
         if let Some(line) = last_check_same.as_ref().filter(|_| same_check_noted) {
             let _ = writeln!(
                 w,
-                "note: the check printed the same as before any agent ran; if that is not the failure you expect, the command itself is wrong: {line}"
+                "note: the check says the same as before any agent worked. Read the change to see which it is: the work misses something, or the check is wrong: {line}"
             );
         }
-        if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+        if has_diff {
             for caution in &conflict_cautions {
                 let _ = writeln!(w, "note: {caution}");
             }
         }
-        note_change_it(w, &log);
+        if !(no_agent_worked && !has_diff) {
+            note_change_it(w, &log);
+        }
         note_log(w, &log);
         note_untried(w, &untried);
-        note_continue(w, &log);
+        if no_agent_worked || ended_out_of_usage.is_some() {
+            note_continue_or_wait(w, &log, opts, &exhausted, clock);
+        } else {
+            note_continue(w, &log);
+        }
         1
     }
 }
@@ -11948,6 +12160,8 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         // The header quotes the command itself; only the block of its output must be gone.
         assert!(!out.contains("  | MISSING: the-thing"), "{out}");
         assert!(!out.contains("last output:"), "{out}");
+        assert!(!out.contains("The work so far is on"), "{out}");
+        assert!(!out.contains("Change it:"), "{out}");
     }
 
     #[test]
@@ -14757,7 +14971,9 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         assert_eq!(code, 3, "{text}");
         assert!(text.contains("run:    relay-"), "{text}");
         assert!(
-            text.contains("agents: agy (installed)   change: --chain a,b"),
+            text.contains(
+                "agents: agy (installed)   change: --chain a,b\nwhere:  a separate copy of your last commit; your own files stay as they are until you merge\n"
+            ),
             "{text}"
         );
         assert!(
@@ -14933,6 +15149,31 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             same_check_key("2026-12-28T12:34:56.789Z panic at 0x7fff5fbff8c0"),
             same_check_key("2026-01-02T03:04:05Z panic at 0xdeadbeef")
         );
+        // ISO dates with filename-safe times and temp directory names normalize equally.
+        assert_eq!(
+            same_check_key("run-2026-12-29T01_53_29_655Z.log"),
+            same_check_key("run-2026-01-02_03-04-05Z.log")
+        );
+        assert_eq!(
+            same_check_key("2026-12-29-01-53-29-655Z_out"),
+            same_check_key("2026-01-02T09:08:07.123Z_out")
+        );
+        assert_ne!(
+            same_check_key("2026-12-29-1234-foo"),
+            same_check_key("2026-12-29-5678-foo")
+        );
+        assert_eq!(
+            same_check_key("/tmp/tmp.AbC123xyz/2026-12-29T01_53_29_655Z.log"),
+            same_check_key("/tmp/tmp.Zz999qqq/2026-01-02_03-04-05Z.log")
+        );
+        assert_eq!(
+            same_check_key("/tmp/.tmpAbC123/out"),
+            same_check_key("/tmp/.tmpXyZ789/out")
+        );
+        assert_ne!(
+            same_check_key("foo.tmpAbC123"),
+            same_check_key("foo.tmpXyZ789")
+        );
         // Changed counts, line numbers, and words starting with unit letters stay distinct.
         assert_ne!(
             same_check_key("3 tests failed in 0.03s"),
@@ -15103,5 +15344,385 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let (_, plan_nc) = relay_resume::prepare(&req_nc, &fast_clock()).unwrap();
         assert!(!plan_nc.is_followup);
         assert!(plan_nc.followup_from.is_none());
+    }
+
+    #[test]
+    fn followup_left_conflict_markers_fail_stage_without_accept_and_unchecked_warns() {
+        // Checked follow-up: leaving conflict markers fails the stage without running --accept,
+        // triggers repair with the marker message, and ends as a failed check if left again.
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        std::fs::write(r.path().join("a.txt"), "base\n").unwrap();
+        git(r.path(), &["add", "a.txt"]);
+        git(r.path(), &["commit", "-q", "-m", "add a"]);
+
+        script(
+            bin.path(),
+            "agy",
+            "echo fixed > state.txt; echo relay > a.txt",
+        );
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let a_id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        std::fs::write(r.path().join("a.txt"), "main\n").unwrap();
+        git(r.path(), &["add", "a.txt"]);
+        git(r.path(), &["commit", "-q", "-m", "conflict"]);
+
+        let seen = rec.path().join("seen");
+        let prompt2 = rec.path().join("prompt2");
+        let accept_ran = rec.path().join("accept_ran");
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "if [ -f '{seen}' ]; then printf '%s' \"$2\" > '{prompt2}'; echo two > note.txt; else touch '{seen}'; echo one > note.txt; fi",
+                seen = seen.display(),
+                prompt2 = prompt2.display(),
+            ),
+        );
+        let mut req = resume_req(&a_id, r.path(), logs.path());
+        req.followup = Some("keep both changes".into());
+        req.repair = Some(1);
+        req.accept = Some(format!(
+            "grep -q fixed state.txt && touch '{}'",
+            accept_ran.display()
+        ));
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(!accept_ran.exists(), "accept must not run: {text}");
+        assert!(text.contains("acceptance: FAILED"), "{text}");
+        assert!(
+            text.contains(
+                "conflict markers are still in a.txt; resolve every block between <<<<<<< and >>>>>>>"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("stage 2"), "{text}");
+        let p2 = std::fs::read_to_string(&prompt2).unwrap();
+        assert!(
+            p2.contains(
+                "conflict markers are still in a.txt; resolve every block between <<<<<<< and >>>>>>>"
+            ),
+            "{p2}"
+        );
+
+        // Unchecked follow-up: keeps the caution with the --resume command.
+        let r2 = repo();
+        let logs2 = tempfile::tempdir().unwrap();
+        std::fs::write(r2.path().join("a.txt"), "base\n").unwrap();
+        git(r2.path(), &["add", "a.txt"]);
+        git(r2.path(), &["commit", "-q", "-m", "add a"]);
+        script(bin.path(), "agy", "echo relay > a.txt");
+        let mut o2 = opts(r2.path(), &["agy"], Duration::from_secs(60));
+        o2.unchecked = true;
+        o2.accept.clear();
+        o2.log_root = Some(logs2.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o2), 3);
+        let c_id = crate::relay_log::runs(logs2.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        std::fs::write(r2.path().join("a.txt"), "main\n").unwrap();
+        git(r2.path(), &["add", "a.txt"]);
+        git(r2.path(), &["commit", "-q", "-m", "conflict"]);
+        script(bin.path(), "agy", "echo note > note.txt");
+        let mut req2 = resume_req(&c_id, r2.path(), logs2.path());
+        req2.followup = Some("keep both changes".into());
+        let mut out = Vec::new();
+        let code2 = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req2,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text2 = String::from_utf8(out).unwrap();
+        assert_eq!(code2, 3, "{text2}");
+        let d_id = crate::relay_log::runs(logs2.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == c_id.as_str())
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            text2.contains(&format!(
+                "conflict markers are still in a.txt: pipishrimp relay --resume {d_id} \"resolve the conflict markers in a.txt\""
+            )),
+            "{text2}"
+        );
+    }
+
+    #[test]
+    fn same_check_note_only_in_ending_with_review_line() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo attempt > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.accept = "echo 'still broken'; exit 1".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let text = String::from_utf8(out).unwrap();
+        let ending = text.find("\nNo stage passed ").expect(&text);
+        assert!(
+            !text[..ending].contains("the check says the same"),
+            "{text}"
+        );
+        assert!(!text.contains("the command itself is wrong"), "{text}");
+        let review_pos = text[ending..].find("Review:  git diff ").expect(&text);
+        let out_pos = text[ending..]
+            .find("The acceptance command's last output:")
+            .expect(&text);
+        assert!(review_pos < out_pos, "{text}");
+        assert!(
+            text[ending..].contains(
+                "note: the check says the same as before any agent worked. Read the change to see which it is: the work misses something, or the check is wrong: still broken"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn preflight_fail_line_omits_empty_output_and_says_what_it_said() {
+        let bin = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let r = repo();
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.accept = "test -f done.txt".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let silent = String::from_utf8(out).unwrap();
+        assert!(
+            silent.contains("check:  fails now, as expected before the work\n"),
+            "{silent}"
+        );
+        assert!(!silent.contains("it says:"), "{silent}");
+        assert!(!silent.contains("as it should"), "{silent}");
+
+        o.accept = "echo boom; exit 1".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 1);
+        let loud = String::from_utf8(out).unwrap();
+        assert!(
+            loud.contains("check:  fails now, as expected before the work; it says: boom\n"),
+            "{loud}"
+        );
+    }
+
+    #[test]
+    fn followup_with_no_file_change_uses_exact_ending_and_ask_again() {
+        let bin = tempfile::tempdir().unwrap();
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let a_id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        script(bin.path(), "agy", "echo 'nothing changed'");
+        let mut req = resume_req(&a_id, r.path(), logs.path());
+        req.followup = Some("also add foo".into());
+        let mut out = Vec::new();
+        let code = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let b_id = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == a_id.as_str())
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains(
+                "Not finished: agy changed no file, so what you asked for was not done (the check passes, but it passed before that too)."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Ask again, more exactly:  pipishrimp relay --resume {b_id} \"<what to change, and in which file>\""
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("Continue:"), "{text}");
+    }
+
+    #[test]
+    fn no_agent_could_work_usage_limit_suggests_wait_and_unchecked_lists_agents() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        let reset_at = default_now_secs() + 1800;
+        let rl = format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{reset_at},"rateLimitType":"five_hour"}}}}"#
+        );
+        script(bin.path(), "claude", &format!("{}\nexit 1", echo_json(&rl)));
+        let mut o = opts(r.path(), &["claude"], Duration::from_secs(60));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!text.contains("The work so far is on"), "{text}");
+        assert!(!text.contains("Change it:"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "Continue:  pipishrimp relay --resume {id} --detach --wait-for-limit 2h   (waits until "
+            )) && text.contains(", then goes on by itself)"),
+            "{text}"
+        );
+
+        // When --wait-for-limit is already given, keep the plain Continue line.
+        let logs_wait = tempfile::tempdir().unwrap();
+        o.log_root = Some(logs_wait.path().to_path_buf());
+        o.wait_for_limit = Some(Duration::from_secs(60));
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(!text.contains("--wait-for-limit 2h"), "{text}");
+        assert!(
+            text.contains("Continue:  pipishrimp relay --resume "),
+            "{text}"
+        );
+
+        // Without --accept: signed-out and out-of-usage agents are listed under
+        // No agent could work.
+        script(bin.path(), "grok", &fails_with(NOT_SIGNED_IN));
+        let logs_u = tempfile::tempdir().unwrap();
+        let mut ou = opts(r.path(), &["grok", "claude"], Duration::from_secs(60));
+        ou.unchecked = true;
+        ou.accept.clear();
+        ou.log_root = Some(logs_u.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &ou,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let u_id = crate::relay_log::runs(logs_u.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains("No agent could work:\n  grok: Error: Not signed in.")
+                && text.contains("\n  claude: out of usage:"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("No agent changed a file, so there is nothing to review."),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Continue:  pipishrimp relay --resume {u_id} --detach --wait-for-limit 2h   (waits until "
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn check_exit_127_same_output_stops_without_repair_or_next_agent() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let ran_second = rec.path().join("ran_second");
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!("touch '{}'", ran_second.display()),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(60));
+        o.accept = "definitely-missing-cmd-xyz-127".into();
+        o.repair = 2;
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!ran_second.exists(), "next agent must not run: {text}");
+        assert!(!text.contains("stage 2"), "repair must not run: {text}");
+        assert!(
+            text.contains("The check cannot run here (exit 127): ")
+                && text.contains(". The work has not been checked."),
+            "{text}"
+        );
+        assert!(text.contains("Review:  git diff "), "{text}");
+        assert!(
+            text.contains(&format!(
+                "Continue:  pipishrimp relay --resume {id} --detach --accept '<a command that works>'"
+            )),
+            "{text}"
+        );
+
+        // When exit 127 output changes after a stage, the next agent still runs.
+        let rec2 = tempfile::tempdir().unwrap();
+        let ran_second2 = rec2.path().join("ran_second2");
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!("touch '{}'", ran_second2.display()),
+        );
+        let mut o2 = opts(r.path(), &["agy", "cursor-agent"], Duration::from_secs(60));
+        o2.accept = "if [ -f state.txt ] && grep -q fixed state.txt; then echo 'second-missing' >&2; else echo 'first-missing' >&2; fi; exit 127".into();
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o2), 1);
+        assert!(ran_second2.exists());
     }
 }

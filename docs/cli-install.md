@@ -640,8 +640,9 @@ this repository).
   When the branch the first run started on has moved, a follow-up merges those new commits into the new worktree
   only (leaving your checkout untouched), updates `base` to that branch's tip so `git diff <base>..<branch>` shows
   only relay's work and `git merge <branch>` fast-forwards, and records `brought_in` in `run.json`. Conflicts are
-  committed with their markers so the agent starts clean and is told to resolve them; remaining markers become a
-  caution at the end and are remembered by a plain `--resume`. If bringing them in fails, the merge is aborted and
+  committed with their markers so the agent starts clean and is told to resolve them; remaining markers fail the
+  stage (skipping `--accept`) on checked runs, become a caution with a `--resume` command on unchecked runs, and are
+  remembered by a plain `--resume`. If bringing them in fails, the merge is aborted and
   the run goes on from the old tip. Endings that leave work on a branch print `Change it:`. Every
   other option keeps the old run's value unless you give it again. After merging, start a new relay for more changes.
   The run works in the same repository and subdirectory, wherever you start it.
