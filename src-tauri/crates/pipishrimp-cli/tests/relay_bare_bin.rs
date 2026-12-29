@@ -1310,19 +1310,26 @@ fn merge_target_notes_user_commit_uncommitted_and_switch() {
         "grep -q fixed state.txt",
     ]);
     assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    let id = find_id(&out);
     assert_eq!(
         e.latest_run_json()["started_on"].as_str(),
         Some(start_branch.as_str())
     );
     assert!(
         out.contains(&format!(
-            "note: {start_branch} has 1 new commit(s) since the relay started; it also changed state.txt, so the merge may conflict"
+            "note: {start_branch} has 1 new commit(s) since the relay started; it also changed state.txt, so the merge may conflict. If it does: git merge --abort, then: pipishrimp relay --resume {id} \"keep both changes\""
         )),
         "{out}"
     );
     assert!(
         out.contains(
-            "note: your checkout has uncommitted changes in added.txt, state.txt; git merge will refuse until they are committed or stashed"
+            "note: your checkout has uncommitted changes in state.txt; git merge will refuse until they are committed or stashed"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "note: untracked files in your checkout are in the way: added.txt; git merge will refuse until they are moved"
         ),
         "{out}"
     );
@@ -1541,4 +1548,298 @@ fn unchecked_followup_without_changes_warns_and_plain_resume_keeps_followup() {
     assert!(!cout.contains("Accepted."), "{cout}");
     let crec = e2.latest_run_json();
     assert_eq!(crec["followup_from"].as_str(), Some(followup_from.as_str()));
+}
+
+fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn followup_brings_in_conflict_agent_resolves_and_fast_forwards() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    let rec = tempfile::tempdir().unwrap();
+
+    e.stand_in("agy", "echo relay > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "change state.txt to relay",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+
+    // Advance the user's branch with a conflicting commit, plus dirty tracked and untracked files.
+    std::fs::write(e.repo.path().join("state.txt"), "user\n").unwrap();
+    git_out(e.repo.path(), &["add", "state.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "user change"]);
+    let user_tip = git_out(e.repo.path(), &["rev-parse", "HEAD"]);
+    std::fs::write(e.repo.path().join("state.txt"), "user-dirty\n").unwrap();
+    std::fs::write(e.repo.path().join("staged.txt"), "staged\n").unwrap();
+    git_out(e.repo.path(), &["add", "staged.txt"]);
+    std::fs::write(e.repo.path().join("untracked.txt"), "keep me\n").unwrap();
+    let status_before = git_out(e.repo.path(), &["status", "--porcelain"]);
+
+    // Follow-up agent records prompt & RELAY_BASE, then resolves conflict keeping both changes.
+    e.stand_in(
+        "agy",
+        &format!(
+            "printf '%s' \"$2\" > '{0}/prompt.txt'; \
+             printf '%s' \"$RELAY_BASE\" > '{0}/base.txt'; \
+             cat state.txt > '{0}/before.txt'; \
+             printf 'user\\nrelay\\n' > state.txt",
+            rec.path().display()
+        ),
+    );
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "keep both changes",
+        "--foreground",
+        "--accept",
+        "grep -q user state.txt && grep -q relay state.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(
+        out2.contains(&format!(
+            "note: brought in 1 new commit(s) of {branch}; conflicts in state.txt are left for the agent to resolve"
+        )),
+        "{out2}"
+    );
+    assert!(!out2.contains("conflict markers are still in"), "{out2}");
+
+    let prompt = std::fs::read_to_string(rec.path().join("prompt.txt")).unwrap();
+    assert!(
+        prompt.contains(&format!(
+            "The relay merged 1 new commit(s) of {branch} into this branch before you started."
+        )),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains(
+            "They conflict in: state.txt. Resolve every conflict block (<<<<<<<, =======, >>>>>>>) in these files so that both changes stay, and remove the markers."
+        ),
+        "{prompt}"
+    );
+    let before = std::fs::read_to_string(rec.path().join("before.txt")).unwrap();
+    assert!(
+        before.contains("<<<<<<<") && before.contains(">>>>>>>"),
+        "{before}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rec.path().join("base.txt"))
+            .unwrap()
+            .trim(),
+        user_tip
+    );
+
+    let run2 = e.latest_run_json();
+    let new_branch = run2["branch"].as_str().unwrap().to_string();
+    assert_eq!(run2["base"].as_str(), Some(user_tip.as_str()));
+    assert!(run2["base_passes"].is_null(), "{run2}");
+    assert_eq!(run2["brought_in"]["branch"].as_str(), Some(branch.as_str()));
+    assert_eq!(run2["brought_in"]["commit"].as_str(), Some(user_tip.as_str()));
+    assert_eq!(run2["brought_in"]["commits"].as_u64(), Some(1));
+    assert_eq!(run2["brought_in"]["conflicts"], serde_json::json!(["state.txt"]));
+
+    // User's checkout, index, and working tree were completely untouched.
+    assert_eq!(git_out(e.repo.path(), &["rev-parse", "HEAD"]), user_tip);
+    assert_eq!(
+        git_out(e.repo.path(), &["status", "--porcelain"]),
+        status_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(e.repo.path().join("state.txt")).unwrap(),
+        "user-dirty\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(e.repo.path().join("untracked.txt")).unwrap(),
+        "keep me\n"
+    );
+
+    // Base diff shows only relay's change on top of user's commit.
+    let diff = git_out(
+        e.repo.path(),
+        &["diff", &format!("{user_tip}..{new_branch}")],
+    );
+    assert!(diff.contains("state.txt"), "{diff}");
+    assert!(diff.contains("+relay"), "{diff}");
+    assert!(!diff.contains("-user"), "{diff}");
+
+    // Once user's checkout is clean, git merge is a fast-forward.
+    git_out(e.repo.path(), &["reset", "--hard", "-q"]);
+    git_out(e.repo.path(), &["clean", "-fd", "-q"]);
+    let ff = Command::new("git")
+        .current_dir(e.repo.path())
+        .args(["merge", "--ff-only", "-q", &new_branch])
+        .status()
+        .unwrap();
+    assert!(ff.success(), "expected fast-forward merge to succeed");
+}
+
+#[test]
+fn followup_brings_in_no_conflict_and_nothing_new() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    let base_sha = git_out(e.repo.path(), &["rev-parse", "HEAD"]);
+
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+
+    // Nothing new on main: follow-up prints no brought-in note and keeps original base.
+    e.stand_in("agy", "echo extra > extra.txt");
+    let (code2, out2, err2) = e.run(&["relay", "--resume", &id1, "add extra", "--foreground"]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(!out2.contains("brought in"), "{out2}");
+    let run2 = e.latest_run_json();
+    let id2 = run2["id"].as_str().unwrap().to_string();
+    assert_eq!(run2["base"].as_str(), Some(base_sha.as_str()));
+    assert!(run2["brought_in"].is_null(), "{run2}");
+
+    // Non-conflicting commit on main: follow-up brings it in; agent makes no change -> accepted with caution.
+    std::fs::write(e.repo.path().join("other.txt"), "hello\n").unwrap();
+    git_out(e.repo.path(), &["add", "other.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "add other"]);
+    let user_tip = git_out(e.repo.path(), &["rev-parse", "HEAD"]);
+
+    e.stand_in("agy", "exit 0");
+    let (code3, out3, err3) = e.run(&[
+        "relay",
+        "--resume",
+        &id2,
+        "bring in main",
+        "--foreground",
+    ]);
+    assert_eq!(code3, 0, "stdout:\n{out3}\nstderr:\n{err3}");
+    assert!(
+        out3.contains(&format!("note: brought in 1 new commit(s) of {branch}")),
+        "{out3}"
+    );
+    assert!(out3.contains("Accepted, but check these first:"), "{out3}");
+    assert!(
+        out3.contains(&format!(
+            "no file changed since you asked for more; only the new commits of {branch} came in"
+        )),
+        "{out3}"
+    );
+    let run3 = e.latest_run_json();
+    assert_eq!(run3["base"].as_str(), Some(user_tip.as_str()));
+    assert_eq!(run3["brought_in"]["conflicts"], serde_json::json!([]));
+}
+
+#[test]
+fn followup_markers_left_warns_and_plain_resume_keeps_them_without_merging() {
+    let e = Env::new();
+    let branch = current_branch(e.repo.path());
+    let rec = tempfile::tempdir().unwrap();
+
+    e.stand_in("agy", "echo relay > state.txt");
+    let (code1, out1, err1) = e.run(&[
+        "relay",
+        "change state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
+    assert_eq!(code1, 0, "stdout:\n{out1}\nstderr:\n{err1}");
+    let id1 = find_id(&out1).to_string();
+
+    std::fs::write(e.repo.path().join("state.txt"), "user\n").unwrap();
+    git_out(e.repo.path(), &["add", "state.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "user edit"]);
+    let user_tip1 = git_out(e.repo.path(), &["rev-parse", "HEAD"]);
+
+    // Agent edits an unrelated file and leaves conflict markers in state.txt while check still
+    // passes -> accepted with caution.
+    e.stand_in("agy", "echo touched > note.txt");
+    let (code2, out2, err2) = e.run(&[
+        "relay",
+        "--resume",
+        &id1,
+        "keep both",
+        "--foreground",
+        "--accept",
+        "grep -q relay state.txt",
+    ]);
+    assert_eq!(code2, 0, "stdout:\n{out2}\nstderr:\n{err2}");
+    assert!(out2.contains("Accepted, but check these first:"), "{out2}");
+    assert!(
+        out2.contains("conflict markers are still in state.txt"),
+        "{out2}"
+    );
+    let id2 = find_id(&out2).to_string();
+
+    // Advance user branch again, then do a plain --resume (no text):
+    // must bring nothing in, keep telling the agent about markers, and keep the caution.
+    std::fs::write(e.repo.path().join("extra.txt"), "later\n").unwrap();
+    git_out(e.repo.path(), &["add", "extra.txt"]);
+    git_out(e.repo.path(), &["commit", "-q", "-m", "later commit"]);
+
+    // Mark id2 as not accepted so plain --resume is allowed (simulating a stopped run with markers left).
+    let run2_path = e
+        .data
+        .path()
+        .join("relay-runs")
+        .join(&id2)
+        .join("run.json");
+    let mut run2: Value =
+        serde_json::from_str(&std::fs::read_to_string(&run2_path).unwrap()).unwrap();
+    run2["accepted"] = Value::Bool(false);
+    std::fs::write(&run2_path, run2.to_string()).unwrap();
+
+    e.stand_in(
+        "agy",
+        &format!(
+            "printf '%s' \"$2\" > '{0}/resume_prompt.txt'; exit 0",
+            rec.path().display()
+        ),
+    );
+    let (code3, out3, err3) = e.run(&["relay", "--resume", &id2, "--accept", "grep -q relay state.txt"]);
+    assert_eq!(code3, 0, "stdout:\n{out3}\nstderr:\n{err3}");
+    assert!(!out3.contains("brought in"), "{out3}");
+    assert!(out3.contains("Accepted, but check these first:"), "{out3}");
+    assert!(
+        out3.contains("conflict markers are still in state.txt"),
+        "{out3}"
+    );
+    let run3 = e.latest_run_json();
+    assert_eq!(run3["base"].as_str(), Some(user_tip1.as_str()));
+    assert!(run3["brought_in"].is_null(), "{run3}");
+    let resume_prompt = std::fs::read_to_string(rec.path().join("resume_prompt.txt")).unwrap();
+    assert!(
+        resume_prompt.contains("state.txt")
+            && resume_prompt.contains("<<<<<<<")
+            && resume_prompt.contains(">>>>>>>"),
+        "{resume_prompt}"
+    );
+    assert!(
+        !resume_prompt.contains(&format!(
+            "The relay merged 1 new commit(s) of {branch} into this branch before you started."
+        )),
+        "{resume_prompt}"
+    );
 }

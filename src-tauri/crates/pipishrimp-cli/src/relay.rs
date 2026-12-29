@@ -467,6 +467,8 @@ struct PacketFacts<'a> {
     how: Option<&'a str>,
     /// True when the run has no `--accept` command.
     unchecked: bool,
+    /// Note about commits brought in from the user's branch and/or unresolved conflict files.
+    brought_in_note: Option<&'a str>,
 }
 
 /// The longest `--accept` text, stage line and report shown in a packet, in characters.
@@ -980,16 +982,20 @@ fn handoff_packet_with_facts(
     } else {
         CLOSING_FAILING
     };
+    let merge_section = facts
+        .brought_in_note
+        .map(|n| format!("\n\n{n}"))
+        .unwrap_or_default();
     if facts.unchecked {
         format!(
             "{task}\n\n---\n{intro}\n\
-             All changes so far in this relay, by every stage (checked from git):\n{changed}{work}\n\n\
+             All changes so far in this relay, by every stage (checked from git):\n{changed}{work}{merge_section}\n\n\
              {claim}{closing}"
         )
     } else {
         format!(
             "{task}\n\n---\n{intro}\n\
-             All changes so far in this relay, by every stage (checked from git):\n{changed}{work}\n\n\
+             All changes so far in this relay, by every stage (checked from git):\n{changed}{work}{merge_section}\n\n\
              {accept_section}\n\n\
              {claim}{closing}"
         )
@@ -2096,7 +2102,7 @@ fn overlapping_uncommitted(
     repo: &std::path::Path,
     relay_changed: &BTreeSet<String>,
     relay_added: &BTreeSet<String>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let Some(out) = git_checked(
         repo,
         &[
@@ -2109,9 +2115,10 @@ fn overlapping_uncommitted(
             "--untracked-files=all",
         ],
     ) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut hits = BTreeSet::new();
+    let mut tracked = BTreeSet::new();
+    let mut untracked = BTreeSet::new();
     let mut iter = out.split('\0');
     while let Some(entry) = iter.next() {
         let bytes = entry.as_bytes();
@@ -2122,22 +2129,25 @@ fn overlapping_uncommitted(
         let path = &entry[3..];
         if xy == "??" {
             if relay_added.contains(path) {
-                hits.insert(path.to_string());
+                untracked.insert(path.to_string());
             }
             continue;
         }
         if relay_changed.contains(path) {
-            hits.insert(path.to_string());
+            tracked.insert(path.to_string());
         }
         if matches!(bytes[0], b'R' | b'C') || matches!(bytes[1], b'R' | b'C') {
             if let Some(orig) = iter.next() {
                 if relay_changed.contains(orig) {
-                    hits.insert(orig.to_string());
+                    tracked.insert(orig.to_string());
                 }
             }
         }
     }
-    hits.into_iter().map(|p| printable(&p)).collect()
+    (
+        tracked.into_iter().map(|p| printable(&p)).collect(),
+        untracked.into_iter().map(|p| printable(&p)).collect(),
+    )
 }
 
 /// Read-only notes after the merge lines about what is in the user's checkout right now.
@@ -2147,6 +2157,7 @@ fn note_merge_target<W: Write>(
     started_on: Option<&str>,
     normalized: Option<&str>,
     went_back: Option<&str>,
+    run_id: Option<&str>,
 ) {
     if wt.bare {
         return;
@@ -2167,58 +2178,160 @@ fn note_merge_target<W: Write>(
         .filter(|_| wt.start == wt.base)
         .unwrap_or(&wt.base);
     let target = went_back.unwrap_or(&wt.branch);
-    let Some(relay_changed) = git_name_set(&wt.repo, &["diff", "--name-only", from, target]) else {
-        return;
-    };
     if let Some(started) = started_on {
         let branch_ref = format!("refs/heads/{started}");
-        let range = format!("{}..{branch_ref}", wt.base);
+        let range = format!("{target}..{branch_ref}");
         if let Some(count_out) = git_checked(
             &wt.repo,
             &["--no-optional-locks", "rev-list", "--count", &range],
         ) {
             if let Ok(n) = count_out.trim().parse::<u64>() {
                 if n > 0 {
-                    if let Some(started_changed) =
-                        git_name_set(&wt.repo, &["diff", "--name-only", &wt.base, &branch_ref])
-                    {
-                        let both: Vec<String> = started_changed
-                            .intersection(&relay_changed)
-                            .map(|p| printable(p))
-                            .collect();
-                        if both.is_empty() {
-                            let _ = writeln!(
-                                w,
-                                "note: {} has {n} new commit(s) since the relay started",
-                                printable(started)
-                            );
-                        } else {
-                            let _ = writeln!(
-                                w,
-                                "note: {} has {n} new commit(s) since the relay started; it also changed {}, so the merge may conflict",
-                                printable(started),
-                                some_of(&both)
-                            );
+                    let mb = git_checked(
+                        &wt.repo,
+                        &["--no-optional-locks", "merge-base", target, &branch_ref],
+                    )
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                    if let Some(mb) = mb {
+                        if let (Some(relay_side), Some(started_side)) = (
+                            git_name_set(
+                                &wt.repo,
+                                &["diff", "--no-renames", "--name-only", &mb, target],
+                            ),
+                            git_name_set(
+                                &wt.repo,
+                                &["diff", "--no-renames", "--name-only", &mb, &branch_ref],
+                            ),
+                        ) {
+                            let both: Vec<String> = started_side
+                                .intersection(&relay_side)
+                                .map(|p| printable(p))
+                                .collect();
+                            if both.is_empty() {
+                                let _ = writeln!(
+                                    w,
+                                    "note: {} has {n} new commit(s) since the relay started",
+                                    printable(started)
+                                );
+                            } else {
+                                let advice = match run_id {
+                                    Some(id) => format!(
+                                        ". If it does: git merge --abort, then: pipishrimp relay --resume {id} \"keep both changes\""
+                                    ),
+                                    None => String::new(),
+                                };
+                                let _ = writeln!(
+                                    w,
+                                    "note: {} has {n} new commit(s) since the relay started; it also changed {}, so the merge may conflict{advice}",
+                                    printable(started),
+                                    some_of(&both)
+                                );
+                            }
                         }
+                    } else {
+                        let _ = writeln!(
+                            w,
+                            "note: {} has {n} new commit(s) since the relay started",
+                            printable(started)
+                        );
                     }
                 }
             }
         }
     }
-    let Some(relay_added) = git_name_set(
+    let Some(relay_changed) = git_name_set(
         &wt.repo,
-        &["diff", "--name-only", "--diff-filter=A", from, target],
+        &["diff", "--no-renames", "--name-only", from, target],
     ) else {
         return;
     };
-    let blocking = overlapping_uncommitted(&wt.repo, &relay_changed, &relay_added);
-    if !blocking.is_empty() {
+    let Some(relay_added) = git_name_set(
+        &wt.repo,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "--diff-filter=A",
+            from,
+            target,
+        ],
+    ) else {
+        return;
+    };
+    let (tracked, untracked) = overlapping_uncommitted(&wt.repo, &relay_changed, &relay_added);
+    if !tracked.is_empty() {
         let _ = writeln!(
             w,
             "note: your checkout has uncommitted changes in {}; git merge will refuse until they are committed or stashed",
-            some_of(&blocking)
+            some_of(&tracked)
         );
     }
+    if !untracked.is_empty() {
+        let _ = writeln!(
+            w,
+            "note: untracked files in your checkout are in the way: {}; git merge will refuse until they are moved",
+            some_of(&untracked)
+        );
+    }
+}
+
+fn only_new_commits_caution(branch: &str) -> String {
+    format!(
+        "no file changed since you asked for more; only the new commits of {} came in",
+        printable(branch)
+    )
+}
+
+fn build_brought_in_note(
+    wt: &Worktree,
+    brought_in: Option<&relay_resume::BroughtIn>,
+    prior_conflicts: &[String],
+) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut marked_now: Vec<String> = Vec::new();
+    let mut check_too: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+
+    if let Some(b) = brought_in {
+        lines.push(format!(
+            "The relay merged {} new commit(s) of {} into this branch before you started.",
+            b.commits,
+            printable(&b.branch)
+        ));
+        let unmarked: BTreeSet<&str> = b.conflicts_unmarked.iter().map(String::as_str).collect();
+        for p in &b.conflicts {
+            seen.insert(p.as_str());
+            if relay_resume::has_conflict_markers(&wt.path, p) {
+                marked_now.push(printable(p));
+            } else if unmarked.contains(p.as_str()) {
+                check_too.push(printable(p));
+            }
+        }
+    }
+    for p in prior_conflicts {
+        if !seen.contains(p.as_str()) && relay_resume::has_conflict_markers(&wt.path, p) {
+            marked_now.push(printable(p));
+        }
+    }
+    if !marked_now.is_empty() {
+        let lead = if brought_in.is_some() {
+            "They conflict in"
+        } else {
+            "Conflict markers are still in"
+        };
+        lines.push(format!(
+            "{lead}: {}. Resolve every conflict block (<<<<<<<, =======, >>>>>>>) in these files so that both changes stay, and remove the markers.",
+            marked_now.join(", ")
+        ));
+    }
+    if !check_too.is_empty() {
+        lines.push(format!(
+            "Check these too, git could not merge them: {}.",
+            check_too.join(", ")
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn signal_name(code: i32) -> &'static str {
@@ -2909,7 +3022,7 @@ fn run_inner_with_resume<W: Write>(
         ),
         _ => Worktree::create_with_cancel(&opts.repo, Some(stop.as_cancel())),
     };
-    let wt = match wt_result {
+    let mut wt = match wt_result {
         Ok(wt) => wt,
         Err(e) => {
             if let Some(code) = stop.exit_code() {
@@ -2920,6 +3033,57 @@ fn run_inner_with_resume<W: Write>(
             return 2;
         }
     };
+    if let Some(code) = stop.exit_code() {
+        remove_fresh_worktree(&wt);
+        let _ = writeln!(w, "\nInterrupted.");
+        return code;
+    }
+    let started_on: Option<String> = match &resume {
+        Some(plan) => plan.started_on.clone(),
+        None if !wt.bare => checkout_branch(&wt.repo),
+        None => None,
+    };
+    let prior_conflicts: Vec<String> = resume
+        .as_ref()
+        .map(|p| p.prior_conflicts.clone())
+        .unwrap_or_default();
+    let mut bring_in_note: Option<String> = None;
+    let mut brought_in: Option<relay_resume::BroughtIn> = None;
+    if let (Some(plan), Some(c), Some(branch)) = (&resume, &carry, started_on.as_deref()) {
+        // Only for a text given now: a plain resume of an open follow-up goes on where it was.
+        if plan.is_followup && plan.followup_from.is_none() && !wt.bare {
+            match relay_resume::bring_in_branch(&wt.path, &c.start_commit, branch) {
+                relay_resume::BringInResult::Nothing => {}
+                relay_resume::BringInResult::Done(b) => {
+                    wt.base = b.commit.clone();
+                    wt.start = b.start_commit.clone();
+                    let line = format!(
+                        "note: brought in {} new commit(s) of {}",
+                        b.commits,
+                        printable(&b.branch)
+                    );
+                    bring_in_note = Some(if b.conflicts.is_empty() {
+                        line
+                    } else {
+                        let shown: Vec<String> =
+                            b.conflicts.iter().map(|p| printable(p)).collect();
+                        format!(
+                            "{line}; conflicts in {} are left for the agent to resolve",
+                            some_of(&shown)
+                        )
+                    });
+                    brought_in = Some(b);
+                }
+                relay_resume::BringInResult::Failed { branch, reason } => {
+                    bring_in_note = Some(format!(
+                        "note: could not bring in the new commits of {}: {}",
+                        printable(&branch),
+                        printable(&reason)
+                    ));
+                }
+            }
+        }
+    }
     if let Some(code) = stop.exit_code() {
         remove_fresh_worktree(&wt);
         let _ = writeln!(w, "\nInterrupted.");
@@ -2998,6 +3162,9 @@ fn run_inner_with_resume<W: Write>(
     let _ = writeln!(w, "relay on branch {} in {}", wt.branch, wt.path.display());
     if let (Some(plan), Some(c)) = (&resume, &carry) {
         let _ = writeln!(w, "resuming {}", plan.old_id);
+        if let Some(note) = &bring_in_note {
+            let _ = writeln!(w, "{note}");
+        }
         if let Some(next) = &plan.continued_as {
             let _ = writeln!(
                 w,
@@ -3106,16 +3273,9 @@ fn run_inner_with_resume<W: Write>(
             old_stashes.push((sha, String::new()));
         }
     }
-    let initial_adopted = match (&resume, &carry) {
-        (Some(plan), Some(c)) => {
-            relay_resume::filter_adopted(&wt.repo, &c.start_commit, &plan.adopted_candidates)
-        }
-        _ => Vec::new(),
-    };
-    let started_on: Option<String> = match &resume {
-        Some(plan) => plan.started_on.clone(),
-        None if !wt.bare => checkout_branch(&wt.repo),
-        None => None,
+    let initial_adopted = match &resume {
+        Some(plan) => relay_resume::filter_adopted(&wt.repo, &wt.start, &plan.adopted_candidates),
+        None => Vec::new(),
     };
     let mut unrecorded = "no data directory available (set PIPI_SHRIMP_DATA_DIR)".to_string();
     let mut log = opts.log_root.as_deref().and_then(|root| {
@@ -3185,8 +3345,21 @@ fn run_inner_with_resume<W: Write>(
                 if !plan.exhausted.is_empty() {
                     obj.insert("exhausted".to_string(), exhausted_json(&plan.exhausted));
                 }
-                if let Some(passes) = plan.base_passes {
-                    obj.insert("base_passes".to_string(), json!(passes));
+                if brought_in.is_none() {
+                    if let Some(passes) = plan.base_passes {
+                        obj.insert("base_passes".to_string(), json!(passes));
+                    }
+                }
+                if let Some(b) = &brought_in {
+                    obj.insert(
+                        "brought_in".to_string(),
+                        json!({
+                            "branch": b.branch,
+                            "commit": b.commit,
+                            "commits": b.commits,
+                            "conflicts": b.conflicts,
+                        }),
+                    );
                 }
                 if !initial_adopted.is_empty() {
                     obj.insert("adopted".to_string(), json!(initial_adopted));
@@ -3254,7 +3427,8 @@ fn run_inner_with_resume<W: Write>(
     let mut accept_timed_out = false;
     let mut accept_ended: Option<String> = None;
     // The check passed on the untouched checkout, before any agent of this or an earlier run.
-    let mut base_passes = resume.as_ref().and_then(|p| p.base_passes) == Some(true);
+    let mut base_passes =
+        brought_in.is_none() && resume.as_ref().and_then(|p| p.base_passes) == Some(true);
     // Set when the stage we accepted was killed while it was still working.
     let mut accepted_stop: Option<&'static str> = None;
     // Set when the stage we accepted exited 0 without a final answer.
@@ -3300,7 +3474,9 @@ fn run_inner_with_resume<W: Write>(
             .zip(carry.as_ref())
             .is_some_and(|(p, c)| p.can_accept_without_agent_base && !c.carried_over);
     // A resume that does not know the answer on the base gets it here if nothing was carried over.
-    let unknown_resume = resume.as_ref().is_some_and(|p| p.base_passes.is_none());
+    let unknown_resume = resume
+        .as_ref()
+        .is_some_and(|p| p.base_passes.is_none() || brought_in.is_some());
     let on_base = resume.is_none() || (unknown_resume && wt.changed_files().is_empty());
     // The check passed on carried-over work, and nobody knows whether it passes on the base.
     let mut carried_passes = false;
@@ -3821,8 +3997,12 @@ fn run_inner_with_resume<W: Write>(
             let _ = writeln!(w, "note: {key} usage limit has reset; trying it again");
         }
         stage += 1;
+        let merge_note = build_brought_in_note(&wt, brought_in.as_ref(), &prior_conflicts);
         let prompt = match &previous {
-            None => opts.task.clone(),
+            None => match &merge_note {
+                Some(note) => format!("{}\n\n{note}", opts.task),
+                None => opts.task.clone(),
+            },
             Some(prev) => {
                 // An empty report is still a finish. Ending without a final answer, with an
                 // error result, or out of usage is not.
@@ -3849,6 +4029,7 @@ fn run_inner_with_resume<W: Write>(
                         accept_ended: accept_ended.as_deref(),
                         how: prev.how.as_deref(),
                         unchecked: opts.unchecked,
+                        brought_in_note: merge_note.as_deref(),
                     },
                 );
                 let packet = if !opts.unchecked && accept_timed_out {
@@ -4733,9 +4914,11 @@ fn run_inner_with_resume<W: Write>(
         // out (it then proves nothing). On a follow-up whose check already passed on the
         // carried-over work, a pass with no file change since the follow-up proves nothing either.
         // A stage cut off by a usage limit never settles.
+        let only_brought_in = brought_in.as_ref().is_some_and(|b| b.conflicts.is_empty());
         let no_followup_change = followup_already_passes
             && stage_accepted
-            && branch_diff_from_start_empty(&wt, followup_diff_base);
+            && branch_diff_from_start_empty(&wt, followup_diff_base)
+            && !(only_brought_in && clean_finish);
         let pass_shows_nothing = !opts.unchecked
             && stage_accepted
             && out_of_usage.is_none()
@@ -5148,6 +5331,26 @@ fn run_inner_with_resume<W: Write>(
     }
     // Printed once, on the verdict. The stage line stays "acceptance: PASSED".
     let mut cautions: Vec<String> = Vec::new();
+    let all_conflicts: BTreeSet<&str> = brought_in
+        .as_ref()
+        .map(|b| b.conflicts.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .chain(prior_conflicts.iter())
+        .map(String::as_str)
+        .collect();
+    let marker_caution = if all_conflicts.is_empty() {
+        None
+    } else {
+        let target_ref = went_back.unwrap_or(&wt.branch);
+        let remaining: Vec<String> = all_conflicts
+            .into_iter()
+            .filter(|p| relay_resume::ref_has_conflict_markers(&wt.repo, target_ref, p))
+            .map(printable)
+            .collect();
+        (!remaining.is_empty())
+            .then(|| format!("conflict markers are still in {}", some_of(&remaining)))
+    };
     // Every agent of a picked chain was not signed in: name one that was not tried.
     let all_signed_out = !accepted
         && opts.chain_from.as_deref() == Some("picked")
@@ -5183,7 +5386,13 @@ fn run_inner_with_resume<W: Write>(
                     .to_string(),
             );
         }
-        if followup_already_passes {
+        let no_change_only_brought_in = brought_in
+            .as_ref()
+            .is_some_and(|b| b.conflicts.is_empty())
+            && branch_diff_from_start_empty(&wt, normalized.as_deref());
+        if let (true, Some(b)) = (no_change_only_brought_in, &brought_in) {
+            cautions.push(only_new_commits_caution(&b.branch));
+        } else if followup_already_passes {
             cautions.push(
                 "the acceptance command already passed on the carried-over work, so a pass does not show that the follow-up was done"
                     .to_string(),
@@ -5193,6 +5402,9 @@ fn run_inner_with_resume<W: Write>(
                 "the acceptance command already passed on the carried-over work and was never run without the change, so a pass may not show that the task was done"
                     .to_string(),
             );
+        }
+        if let Some(caution) = &marker_caution {
+            cautions.push(caution.clone());
         }
         if accepted_early {
             cautions.push(
@@ -5231,10 +5443,11 @@ fn run_inner_with_resume<W: Write>(
     } else if opts.unchecked {
         if not_checked_settled {
             if is_followup && branch_diff_from_start_empty(&wt, followup_diff_base) {
-                cautions.push(
-                    "no file changed since you asked for more, so the follow-up is probably not done"
+                cautions.push(match &brought_in {
+                    Some(b) if b.conflicts.is_empty() => only_new_commits_caution(&b.branch),
+                    _ => "no file changed since you asked for more, so the follow-up is probably not done"
                         .to_string(),
-                );
+                });
             }
             if let Some(what) = accepted_left {
                 cautions.push(format!(
@@ -5250,6 +5463,12 @@ fn run_inner_with_resume<W: Write>(
                 "edits inside {} (a submodule or nested repository) are not on the relay branch",
                 some_of(&last_nested)
             ));
+        }
+        let has_diff_unchecked = !branch_unchanged(&wt, normalized.as_deref(), None);
+        if let Some(caution) = &marker_caution {
+            if not_checked_settled || has_diff_unchecked {
+                cautions.push(caution.clone());
+            }
         }
         if let Some(log) = log.as_mut() {
             if not_checked_settled {
@@ -5324,11 +5543,18 @@ fn run_inner_with_resume<W: Write>(
             }
             note_change_it(w, &log);
             note_unsigned(w, &wt);
-            note_merge_target(w, &wt, started_on.as_deref(), normalized.as_deref(), None);
+            note_merge_target(
+                w,
+                &wt,
+                started_on.as_deref(),
+                normalized.as_deref(),
+                None,
+                log.as_ref().and_then(|l| l.id()),
+            );
             note_log(w, &log);
             return 3;
         }
-        let has_diff = !branch_unchanged(&wt, normalized.as_deref(), None);
+        let has_diff = has_diff_unchecked;
         if !last_taken {
             let (agent, how) = match &last_stage_summary {
                 Some((agent, how, _)) => (*agent, printable(how)),
@@ -5390,6 +5616,9 @@ fn run_inner_with_resume<W: Write>(
                 printable(message)
             );
             note_unsigned(w, &wt);
+            if let Some(caution) = &marker_caution {
+                let _ = writeln!(w, "note: {caution}");
+            }
             note_log(w, &log);
             note_untried(w, &untried);
             note_continue(w, &log);
@@ -5403,10 +5632,20 @@ fn run_inner_with_resume<W: Write>(
             w,
             "\nNot finished: {agent} {how}. Its work is on {branch}, not checked."
         );
+        if let Some(caution) = &marker_caution {
+            let _ = writeln!(w, "note: {caution}");
+        }
         note_log(w, &log);
         note_untried(w, &untried);
         note_continue(w, &log);
         return 1;
+    }
+    if !accepted {
+        if let Some(caution) = &marker_caution {
+            if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+                cautions.push(caution.clone());
+            }
+        }
     }
     if let Some(log) = log.as_mut() {
         if let Some((agent, message, resets_at)) = &ended_out_of_usage {
@@ -5458,6 +5697,7 @@ fn run_inner_with_resume<W: Write>(
             started_on.as_deref(),
             normalized.as_deref(),
             went_back,
+            log.as_ref().and_then(|l| l.id()),
         );
         note_log(w, &log);
         0
@@ -5470,6 +5710,11 @@ fn run_inner_with_resume<W: Write>(
             printable(message)
         );
         note_unsigned(w, &wt);
+        if let Some(caution) = &marker_caution {
+            if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+                let _ = writeln!(w, "note: {caution}");
+            }
+        }
         note_log(w, &log);
         note_untried(w, &untried);
         note_continue(w, &log);
@@ -5499,6 +5744,11 @@ fn run_inner_with_resume<W: Write>(
             when = passed_before(base_passes)
         );
         note_unsigned(w, &wt);
+        if let Some(caution) = &marker_caution {
+            if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+                let _ = writeln!(w, "note: {caution}");
+            }
+        }
         note_log(w, &log);
         note_untried(w, &untried);
         note_continue(w, &log);
@@ -5528,6 +5778,11 @@ fn run_inner_with_resume<W: Write>(
                 w,
                 "note: the check printed the same as before any agent ran; if that is not the failure you expect, the command itself is wrong: {line}"
             );
+        }
+        if let Some(caution) = &marker_caution {
+            if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
+                let _ = writeln!(w, "note: {caution}");
+            }
         }
         note_change_it(w, &log);
         note_log(w, &log);

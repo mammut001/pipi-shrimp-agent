@@ -60,6 +60,8 @@ pub(crate) struct ResumePlan {
     /// Commit an open follow-up started from when inherited by a plain resume. `None` for a fresh
     /// follow-up (which records its own start commit) and for non-follow-ups.
     pub followup_from: Option<String>,
+    /// Conflicted paths recorded in the old run's `brought_in.conflicts`.
+    pub prior_conflicts: Vec<String>,
 }
 
 const FOLLOWUP_HEADING: &str = "## Asked for after looking at the work so far";
@@ -900,6 +902,16 @@ pub(crate) fn prepare(
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        prior_conflicts: old["brought_in"]["conflicts"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     Ok((opts, plan))
 }
@@ -1316,5 +1328,354 @@ pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> 
         start_commit: commit_sha,
         carried_over: true,
         notes,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BroughtIn {
+    pub branch: String,
+    pub commit: String,
+    pub commits: u64,
+    pub conflicts: Vec<String>,
+    /// Conflicted paths that had no conflict markers in their text right after the merge
+    /// (deleted on one side, binary, etc.).
+    pub conflicts_unmarked: Vec<String>,
+    /// New `wt.start` (`T` for a fast-forward, or the merge commit SHA).
+    pub start_commit: String,
+}
+
+pub(crate) enum BringInResult {
+    /// Nothing to do (branch missing or its tip is already contained in `start_commit`).
+    Nothing,
+    /// Commits were brought in (fast-forward or merge, with or without conflicts).
+    Done(BroughtIn),
+    /// Could not bring in the commits; the worktree was restored to `start_commit`.
+    Failed { branch: String, reason: String },
+}
+
+fn bytes_have_conflict_markers(bytes: &[u8]) -> bool {
+    if bytes.contains(&0) {
+        return false;
+    }
+    bytes
+        .split(|&b| b == b'\n')
+        .any(|line| line.starts_with(b"<<<<<<< ") || line.starts_with(b">>>>>>> "))
+}
+
+pub(crate) fn has_conflict_markers(dir: &Path, rel: &str) -> bool {
+    let path = dir.join(rel);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    bytes_have_conflict_markers(&bytes)
+}
+
+pub(crate) fn ref_has_conflict_markers(repo: &Path, rev: &str, rel: &str) -> bool {
+    let spec = format!("{rev}:{rel}");
+    let Some(out) = git_ok_no_optional_locks(repo, &["cat-file", "blob", &spec]) else {
+        return false;
+    };
+    bytes_have_conflict_markers(out.as_bytes())
+}
+
+fn git_merge_cmd(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.current_dir(dir)
+        .stdin(Stdio::null())
+        .env("GIT_EDITOR", "true")
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .args([
+            "-c",
+            "user.name=pipishrimp-relay",
+            "-c",
+            "user.email=relay@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.editor=true",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "merge.autoStash=false",
+            "-c",
+            "merge.verifySignatures=false",
+        ]);
+    c
+}
+
+fn failure_reason(o: &Outcome, secs: u64) -> String {
+    if o.timed_out || o.stalled {
+        return format!("timed out after {secs}s");
+    }
+    let out = o.output();
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        format!("git exited with {:?}", o.exit)
+    } else {
+        tail(trimmed, 300).replace('\n', "; ")
+    }
+}
+
+fn unmerged_paths(wt_path: &Path) -> Option<Vec<String>> {
+    let out = git_ok_no_optional_locks(
+        wt_path,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-only",
+            "--diff-filter=U",
+            "-z",
+        ],
+    )?;
+    let set: BTreeSet<String> = out
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    Some(set.into_iter().collect())
+}
+
+fn unmerged_has_gitlink(wt_path: &Path) -> bool {
+    git_ok_no_optional_locks(wt_path, &["ls-files", "--unmerged", "-z"])
+        .is_some_and(|out| out.split('\0').any(|e| e.starts_with("160000 ")))
+}
+
+fn abort_and_restore(wt_path: &Path, start_commit: &str) {
+    let mut abort = git_merge_cmd(wt_path);
+    abort.args(["merge", "--abort"]);
+    let _ = run_limited(abort, Duration::from_secs(60), None);
+
+    let merge_head = git_ok_no_optional_locks(
+        wt_path,
+        &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+    )
+    .is_some();
+    let head = git_ok_no_optional_locks(wt_path, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string());
+    let clean = git_ok_no_optional_locks(
+        wt_path,
+        &[
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    )
+    .is_some_and(|s| s.is_empty());
+
+    if merge_head || head.as_deref() != Some(start_commit) || !clean {
+        let mut reset = git_merge_cmd(wt_path);
+        reset.args(["reset", "--hard", start_commit]);
+        let _ = run_limited(reset, Duration::from_secs(60), None);
+        let mut clean_cmd = git_merge_cmd(wt_path);
+        clean_cmd.args(["clean", "-fd"]);
+        let _ = run_limited(clean_cmd, Duration::from_secs(60), None);
+    }
+}
+
+/// Bring commits that `refs/heads/<started_on>` has and `start_commit` lacks into the fresh
+/// relay worktree only, leaving the user's checkout, index and branches untouched.
+pub(crate) fn bring_in_branch(
+    wt_path: &Path,
+    start_commit: &str,
+    started_on: &str,
+) -> BringInResult {
+    let branch_ref = format!("refs/heads/{started_on}");
+    let Some(target) = git_ok(wt_path, &["rev-parse", "--verify", "--quiet", &branch_ref])
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_hex_sha(s))
+    else {
+        return BringInResult::Nothing;
+    };
+    if git_ok(
+        wt_path,
+        &["merge-base", "--is-ancestor", &target, start_commit],
+    )
+    .is_some()
+    {
+        return BringInResult::Nothing;
+    }
+    let commits = git_ok(
+        wt_path,
+        &["rev-list", "--count", &format!("{start_commit}..{target}")],
+    )
+    .and_then(|s| s.trim().parse::<u64>().ok())
+    .unwrap_or(0);
+    // When start_commit is contained in T, simply start from T.
+    if git_ok(
+        wt_path,
+        &["merge-base", "--is-ancestor", start_commit, &target],
+    )
+    .is_some()
+    {
+        let mut reset = git_merge_cmd(wt_path);
+        reset.args(["reset", "--hard", &target]);
+        let o = match run_limited(reset, Duration::from_secs(60), None) {
+            Ok(o) => o,
+            Err(e) => {
+                abort_and_restore(wt_path, start_commit);
+                return BringInResult::Failed {
+                    branch: started_on.to_string(),
+                    reason: format!("could not update worktree: {e}"),
+                };
+            }
+        };
+        if o.exit != Some(0) || o.timed_out || o.stalled {
+            let reason = failure_reason(&o, 60);
+            abort_and_restore(wt_path, start_commit);
+            return BringInResult::Failed {
+                branch: started_on.to_string(),
+                reason,
+            };
+        }
+        return BringInResult::Done(BroughtIn {
+            branch: started_on.to_string(),
+            commit: target.clone(),
+            commits,
+            conflicts: Vec::new(),
+            conflicts_unmarked: Vec::new(),
+            start_commit: target,
+        });
+    }
+    let mut merge = git_merge_cmd(wt_path);
+    merge.args(["merge", "--no-commit", "--no-ff", "--no-edit", &target]);
+    let o = match run_limited(merge, Duration::from_secs(120), None) {
+        Ok(o) => o,
+        Err(e) => {
+            abort_and_restore(wt_path, start_commit);
+            return BringInResult::Failed {
+                branch: started_on.to_string(),
+                reason: format!("could not run git merge: {e}"),
+            };
+        }
+    };
+    if o.timed_out || o.stalled {
+        let reason = failure_reason(&o, 120);
+        abort_and_restore(wt_path, start_commit);
+        return BringInResult::Failed {
+            branch: started_on.to_string(),
+            reason,
+        };
+    }
+    let (conflicts, conflicts_unmarked) = if o.exit == Some(0) {
+        (Vec::new(), Vec::new())
+    } else {
+        let has_merge_head = git_ok_no_optional_locks(
+            wt_path,
+            &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+        )
+        .is_some();
+        if !has_merge_head {
+            let reason = failure_reason(&o, 120);
+            abort_and_restore(wt_path, start_commit);
+            return BringInResult::Failed {
+                branch: started_on.to_string(),
+                reason,
+            };
+        }
+        let conflicts = unmerged_paths(wt_path).unwrap_or_default();
+        if conflicts.is_empty() {
+            let reason = failure_reason(&o, 120);
+            abort_and_restore(wt_path, start_commit);
+            return BringInResult::Failed {
+                branch: started_on.to_string(),
+                reason,
+            };
+        }
+        if unmerged_has_gitlink(wt_path) {
+            abort_and_restore(wt_path, start_commit);
+            return BringInResult::Failed {
+                branch: started_on.to_string(),
+                reason: "submodule conflict".to_string(),
+            };
+        }
+        let unmarked: Vec<String> = conflicts
+            .iter()
+            .filter(|p| !has_conflict_markers(wt_path, p))
+            .cloned()
+            .collect();
+        let mut add = git_merge_cmd(wt_path);
+        add.args(["add", "-A"]).args(sparse_flag(wt_path));
+        let ao = match run_limited(add, Duration::from_secs(300), None) {
+            Ok(ao) => ao,
+            Err(e) => {
+                abort_and_restore(wt_path, start_commit);
+                return BringInResult::Failed {
+                    branch: started_on.to_string(),
+                    reason: format!("could not stage conflicted files: {e}"),
+                };
+            }
+        };
+        if ao.exit != Some(0) || ao.timed_out || ao.stalled {
+            let reason = failure_reason(&ao, 300);
+            abort_and_restore(wt_path, start_commit);
+            return BringInResult::Failed {
+                branch: started_on.to_string(),
+                reason,
+            };
+        }
+        if unmerged_paths(wt_path).is_some_and(|v| !v.is_empty()) {
+            abort_and_restore(wt_path, start_commit);
+            return BringInResult::Failed {
+                branch: started_on.to_string(),
+                reason: "unmerged entries remained after staging".to_string(),
+            };
+        }
+        (conflicts, unmarked)
+    };
+    let msg = if conflicts.is_empty() {
+        format!("relay: bring in {commits} new commit(s) of {started_on}")
+    } else {
+        format!(
+            "relay: bring in {commits} new commit(s) of {started_on} (conflicts left for agent)"
+        )
+    };
+    let mut commit = git_merge_cmd(wt_path);
+    commit.args(["commit", "--no-edit", "--no-verify", "-m", &msg]);
+    let co = match run_limited(commit, Duration::from_secs(60), None) {
+        Ok(co) => co,
+        Err(e) => {
+            abort_and_restore(wt_path, start_commit);
+            return BringInResult::Failed {
+                branch: started_on.to_string(),
+                reason: format!("could not commit merge: {e}"),
+            };
+        }
+    };
+    if co.exit != Some(0) || co.timed_out || co.stalled {
+        let reason = failure_reason(&co, 60);
+        abort_and_restore(wt_path, start_commit);
+        return BringInResult::Failed {
+            branch: started_on.to_string(),
+            reason,
+        };
+    }
+    let Some(merge_sha) = git_ok(wt_path, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_hex_sha(s))
+    else {
+        abort_and_restore(wt_path, start_commit);
+        return BringInResult::Failed {
+            branch: started_on.to_string(),
+            reason: "could not read merge commit hash".to_string(),
+        };
+    };
+    BringInResult::Done(BroughtIn {
+        branch: started_on.to_string(),
+        commit: target,
+        commits,
+        conflicts,
+        conflicts_unmarked,
+        start_commit: merge_sha,
     })
 }

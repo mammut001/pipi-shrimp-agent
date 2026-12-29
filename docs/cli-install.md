@@ -636,7 +636,13 @@ this repository).
   starts a follow-up from the work so far (also on an accepted or NOT CHECKED run): it appends the text under
   `## Asked for after looking at the work so far`, always runs an agent, detaches unless `--foreground`, and checks
   whether `--accept` already passes on the carried-over work (a pass with changes adds a caution; with no file
-  changed since the follow-up it is not accepted). Endings that leave work on a branch print `Change it:`. Every
+  changed since the follow-up it is not accepted, unless commits were brought in without conflicts).
+  When the branch the first run started on has moved, a follow-up merges those new commits into the new worktree
+  only (leaving your checkout untouched), updates `base` to that branch's tip so `git diff <base>..<branch>` shows
+  only relay's work and `git merge <branch>` fast-forwards, and records `brought_in` in `run.json`. Conflicts are
+  committed with their markers so the agent starts clean and is told to resolve them; remaining markers become a
+  caution at the end and are remembered by a plain `--resume`. If bringing them in fails, the merge is aborted and
+  the run goes on from the old tip. Endings that leave work on a branch print `Change it:`. Every
   other option keeps the old run's value unless you give it again. After merging, start a new relay for more changes.
   The run works in the same repository and subdirectory, wherever you start it.
 - It refuses (exit 2) a run that is unknown, ambiguous, still running, already accepted without a follow-up text
