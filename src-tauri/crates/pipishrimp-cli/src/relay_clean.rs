@@ -1004,6 +1004,60 @@ pub fn run<W: Write>(w: &mut W, root: &Path, older_than_days: u64, yes: bool) ->
     run_in(w, root, &places, older_than_days, yes)
 }
 
+/// Whether `cwd` is `wt` or inside it, following symlinks when possible.
+fn is_inside(cwd: &Path, wt: &Path) -> bool {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let wt = wt.canonicalize().unwrap_or_else(|_| wt.to_path_buf());
+    cwd.starts_with(&wt)
+}
+
+/// Whether `branch` still exists and cannot be deleted yet, and if its changes are already in a
+/// user branch. `None` when the branch is gone or can be deleted.
+fn kept_branch_status(repo: &Path, r: &Value, base: &str, branch: &str) -> Option<Option<String>> {
+    if branch.is_empty() {
+        return None;
+    }
+    let full = format!("refs/heads/{branch}");
+    let exists = git_ok(repo, &["rev-parse", "--verify", "-q", &full])
+        .is_some_and(|rev| !rev.trim().is_empty());
+    if !exists || branch_delete_reason(repo, base, branch).is_some() {
+        return None;
+    }
+    Some(
+        user_branch(repo, r, branch)
+            .filter(|target| changes_already_in(repo, base, branch, target)),
+    )
+}
+
+fn inside_worktree_note(
+    repo: &Path,
+    r: &Value,
+    p: &Plan,
+    base: &str,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    let wt = p.remove_worktree.as_deref()?;
+    if !cwd.is_some_and(|dir| is_inside(dir, Path::new(wt))) {
+        return None;
+    }
+    let then = match (p.delete_branch.is_none(), r["branch"].as_str()) {
+        (true, Some(branch)) if matches!(kept_branch_status(repo, r, base, branch), Some(None)) => {
+            format!(", then: git merge --no-edit {branch}")
+        }
+        _ => String::new(),
+    };
+    let checkout = if repo.ends_with(".git") {
+        repo.parent().unwrap_or(repo)
+    } else {
+        repo
+    };
+    Some(format!(
+        "{}: you are inside its worktree. Go to your checkout first: cd {}{then}",
+        p.id,
+        shell_word(checkout)
+    ))
+}
+
 /// `start`'s id followed by the runs it went on from (`resumed_from`), at most `MAX_LINEAGE`
 /// in total, stopping at a missing record or a loop.
 fn lineage(all: &[Value], start: &Value) -> Vec<String> {
@@ -1063,7 +1117,17 @@ pub fn run_one<W: Write>(w: &mut W, root: &Path, which: &str, yes: bool) -> i32 
         return 1;
     }
     let ids = lineage(&all, r);
-    report(w, root, &all, Some(&ids), &[], DEFAULT_DAYS, yes)
+    let cwd = std::env::current_dir().ok();
+    report_in(
+        w,
+        root,
+        &all,
+        Some(&ids),
+        &[],
+        DEFAULT_DAYS,
+        yes,
+        cwd.as_deref(),
+    )
 }
 
 fn run_in<W: Write>(
@@ -1073,6 +1137,18 @@ fn run_in<W: Write>(
     older_than_days: u64,
     yes: bool,
 ) -> i32 {
+    let cwd = std::env::current_dir().ok();
+    run_in_with_cwd(w, root, places, older_than_days, yes, cwd.as_deref())
+}
+
+fn run_in_with_cwd<W: Write>(
+    w: &mut W,
+    root: &Path,
+    places: &[PathBuf],
+    older_than_days: u64,
+    yes: bool,
+    cwd: Option<&Path>,
+) -> i32 {
     let all = match try_runs(root) {
         Ok(all) => all,
         Err(e) => {
@@ -1080,10 +1156,11 @@ fn run_in<W: Write>(
             return 2;
         }
     };
-    report(w, root, &all, None, places, older_than_days, yes)
+    report_in(w, root, &all, None, places, older_than_days, yes, cwd)
 }
 
-fn report<W: Write>(
+#[allow(clippy::too_many_arguments)]
+fn report_in<W: Write>(
     w: &mut W,
     root: &Path,
     all: &[Value],
@@ -1091,6 +1168,7 @@ fn report<W: Write>(
     places: &[PathBuf],
     older_than_days: u64,
     yes: bool,
+    cwd: Option<&Path>,
 ) -> i32 {
     let (plans, holds) = classify_runs(root, all, only, older_than_days);
     let unrecorded: Vec<Vec<Orphan>> = places
@@ -1110,8 +1188,32 @@ fn report<W: Write>(
     for h in &holds {
         let _ = writeln!(w, "{}  kept {} ({})", h.id, h.path, h.reason);
     }
+    // For a single run, check all plans before removing anything in its lineage.
+    if only.is_some() {
+        let mut inside_notes = Vec::new();
+        for p in &plans {
+            let r: &Value = all
+                .iter()
+                .find(|r| r["id"] == p.id.as_str())
+                .unwrap_or(&Value::Null);
+            let Some(repo) = run_repo(r) else {
+                continue;
+            };
+            let base = r["base"].as_str().unwrap_or("");
+            if let Some(note) = inside_worktree_note(&repo, r, p, base, cwd) {
+                inside_notes.push(note);
+            }
+        }
+        if !inside_notes.is_empty() {
+            for note in inside_notes {
+                let _ = writeln!(w, "{note}");
+            }
+            return if yes { 1 } else { 0 };
+        }
+    }
     // Without `yes` nothing is removed, but the plans before this one would have been.
     let mut gone: Vec<&str> = Vec::new();
+    let mut inside_ids: Vec<&str> = Vec::new();
     for p in &plans {
         let r: &Value = all
             .iter()
@@ -1121,6 +1223,11 @@ fn report<W: Write>(
             continue;
         };
         let base = r["base"].as_str().unwrap_or("");
+        if let Some(note) = inside_worktree_note(&repo, r, p, base, cwd) {
+            let _ = writeln!(w, "{note}");
+            inside_ids.push(&p.id);
+            continue;
+        }
         let _ = writeln!(w, "{}", p.id);
         // Checked again: it can have been recorded after the plan was made.
         if yes && left_running(root, r) {
@@ -1129,13 +1236,8 @@ fn report<W: Write>(
         }
         let carried = carry_out(w, &repo.to_string_lossy(), base, p, yes);
         if carried && p.remove_worktree.is_some() && p.delete_branch.is_none() {
-            if let Some(branch) = r["branch"].as_str().filter(|b| !b.is_empty()) {
-                let full = format!("refs/heads/{branch}");
-                let exists = git_ok(&repo, &["rev-parse", "--verify", "-q", &full])
-                    .is_some_and(|rev| !rev.trim().is_empty());
-                if exists && branch_delete_reason(&repo, base, branch).is_none() {
-                    let already_in = user_branch(&repo, r, branch)
-                        .filter(|target| changes_already_in(&repo, base, branch, target));
+            if let Some(branch) = r["branch"].as_str() {
+                if let Some(already_in) = kept_branch_status(&repo, r, base, branch) {
                     match (already_in, yes) {
                         (Some(target), true) => {
                             let _ = writeln!(
@@ -1191,7 +1293,7 @@ fn report<W: Write>(
             }
         }
     }
-    if !yes && !plans.is_empty() {
+    if !yes && plans.iter().any(|p| !inside_ids.contains(&p.id.as_str())) {
         let args = match only {
             Some(ids) => format!(" {}", ids[0]),
             None if older_than_days == DEFAULT_DAYS => String::new(),
@@ -2720,5 +2822,147 @@ mod tests {
             "{cleaned_text}"
         );
         assert!(!wb.exists());
+    }
+
+    #[test]
+    fn clean_refuses_when_inside_worktree_and_days_skips_it() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wa = tmp.path().join("wa");
+        let wb = tmp.path().join("wb");
+        let wc = tmp.path().join("wc");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-1-0",
+                wa.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(wa.join("new.txt"), "unmerged").unwrap();
+        g(&wa, &["add", "-A"]);
+        g(&wa, &["commit", "-q", "-m", "work"]);
+        record(
+            root.path(),
+            r.path(),
+            "relay/1-1-0",
+            wa.to_str().unwrap(),
+            10,
+        );
+        // Empty branch (nothing left to merge).
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/2-2-0",
+                wb.to_str().unwrap(),
+                "main",
+            ],
+        );
+        record(
+            root.path(),
+            r.path(),
+            "relay/2-2-0",
+            wb.to_str().unwrap(),
+            10,
+        );
+        // Another old worktree outside cwd that --days should still clean.
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/3-3-0",
+                wc.to_str().unwrap(),
+                "main",
+            ],
+        );
+        record(
+            root.path(),
+            r.path(),
+            "relay/3-3-0",
+            wc.to_str().unwrap(),
+            10,
+        );
+
+        let all = runs(root.path());
+        let checkout = shell_word(&top_level(r.path().to_path_buf()));
+        let sub = wa.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let expected_unmerged = format!(
+            "relay-1-1-0: you are inside its worktree. Go to your checkout first: cd {checkout}, then: git merge --no-edit relay/1-1-0"
+        );
+
+        let mut preview = Vec::new();
+        let pcode = report_in(
+            &mut preview,
+            root.path(),
+            &all,
+            Some(&["relay-1-1-0".to_string()]),
+            &[],
+            DEFAULT_DAYS,
+            false,
+            Some(&sub),
+        );
+        assert_eq!(pcode, 0);
+        let ptext = String::from_utf8(preview).unwrap();
+        assert!(ptext.contains(&expected_unmerged), "{ptext}");
+        assert!(!ptext.contains("This was a preview"), "{ptext}");
+
+        let mut refused = Vec::new();
+        let rcode = report_in(
+            &mut refused,
+            root.path(),
+            &all,
+            Some(&["relay-1-1-0".to_string()]),
+            &[],
+            DEFAULT_DAYS,
+            true,
+            Some(&sub),
+        );
+        assert_eq!(rcode, 1);
+        let rtext = String::from_utf8(refused).unwrap();
+        assert!(rtext.contains(&expected_unmerged), "{rtext}");
+        assert!(wa.exists());
+
+        // Merged / empty branch omits `, then: git merge --no-edit ...`.
+        let mut empty_refused = Vec::new();
+        let ecode = report_in(
+            &mut empty_refused,
+            root.path(),
+            &all,
+            Some(&["relay-2-2-0".to_string()]),
+            &[],
+            DEFAULT_DAYS,
+            true,
+            Some(&wb),
+        );
+        assert_eq!(ecode, 1);
+        let etext = String::from_utf8(empty_refused).unwrap();
+        let expected_empty = format!(
+            "relay-2-2-0: you are inside its worktree. Go to your checkout first: cd {checkout}"
+        );
+        assert!(etext.contains(&expected_empty), "{etext}");
+        assert!(!etext.contains("git merge"), "{etext}");
+        assert!(wb.exists());
+
+        // `--days` skips the worktree cwd is inside with that line and cleans the other ones.
+        let mut days_out = Vec::new();
+        let dcode = run_in_with_cwd(&mut days_out, root.path(), &[], 3, true, Some(&sub));
+        assert_eq!(dcode, 0);
+        let dtext = String::from_utf8(days_out).unwrap();
+        assert!(dtext.contains(&expected_unmerged), "{dtext}");
+        assert!(wa.exists());
+        assert!(!wb.exists() && !wc.exists());
     }
 }

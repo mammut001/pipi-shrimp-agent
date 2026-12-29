@@ -641,7 +641,7 @@ this repository).
   changed since the follow-up it is not accepted, unless commits were brought in without conflicts).
   When the branch the first run started on has moved, a follow-up merges those new commits into the new worktree
   only (leaving your checkout untouched), updates `base` to that branch's tip so `git diff <base>..<branch>` shows
-  only relay's work and `git merge <branch>` fast-forwards, and records `brought_in` in `run.json`. Conflicts are
+  only relay's work and `git merge --no-edit <branch>` fast-forwards, and records `brought_in` in `run.json`. Conflicts are
   committed with their markers so the agent starts clean and is told to resolve them; remaining markers fail the
   stage (skipping `--accept`) on checked runs, become a caution with a `--resume` command on unchecked runs, and are
   remembered by a plain `--resume`. Conflicts that leave no markers are named to the agent as well, with what git

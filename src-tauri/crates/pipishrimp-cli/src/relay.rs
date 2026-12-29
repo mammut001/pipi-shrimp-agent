@@ -1759,6 +1759,47 @@ fn same_check_key(text: &str) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// True when a shell's exit-127 message names a relative path containing `/` (for example
+/// `./check.sh` or `scripts/test.sh`), which the task itself may create.
+fn missing_relative_program(output: &str) -> bool {
+    let is_rel_path = |tok: &str| {
+        let tok = tok
+            .trim()
+            .trim_matches(|c| matches!(c, '\'' | '"' | '`' | ',' | ';'));
+        let tok = tok
+            .strip_prefix("can't open ")
+            .or_else(|| tok.strip_prefix("cannot open "))
+            .unwrap_or(tok)
+            .trim()
+            .trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+        !tok.is_empty() && !tok.starts_with('/') && tok.contains('/')
+    };
+    output.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        let trimmed = lower.trim_end();
+        if let Some(before) = trimmed
+            .strip_suffix(": not found")
+            .or_else(|| trimmed.strip_suffix(": no such file or directory"))
+            .or_else(|| trimmed.strip_suffix(": no such file"))
+        {
+            let orig_before = &line[..before.len()];
+            if let Some(tok) = orig_before.rsplit(':').next() {
+                if is_rel_path(tok) {
+                    return true;
+                }
+            }
+        }
+        if let Some((_, after)) = trimmed.split_once("no such file or directory:") {
+            let trimmed_line = line.trim_end();
+            let idx = trimmed_line.len() - after.len();
+            if is_rel_path(&trimmed_line[idx..]) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// What every worktree of a repository shares with the user's own checkout.
 struct SharedSettings {
     config: BTreeMap<String, Vec<String>>,
@@ -2176,9 +2217,13 @@ fn note_clean_takes_all<W: Write>(w: &mut W, log: &Option<RunLog>, went_on: bool
 /// After the merge line (or where it would be) on endings that leave work on a branch.
 fn note_change_it<W: Write>(w: &mut W, log: &Option<RunLog>) {
     if let Some(id) = log.as_ref().and_then(|log| log.id()) {
+        let longer_accept = log
+            .as_ref()
+            .and_then(RunLog::accept_timeout_flag)
+            .unwrap_or_default();
         let _ = writeln!(
             w,
-            "Change it:  pipishrimp relay --resume {id} \"<what is still wrong>\""
+            "Change it:  pipishrimp relay --resume {id}{longer_accept} \"<what is still wrong>\""
         );
     }
 }
@@ -2643,12 +2688,19 @@ fn build_brought_in_note(
         }
     }
     for c in open_conflicts {
-        if !relay_resume::conflict_still_open(&wt.path, "HEAD", c) {
+        let updated = if c.kind == relay_resume::ConflictKind::BothRenamed {
+            match relay_resume::refresh_both_renamed(&wt.path, "HEAD", c) {
+                Some(u) => u,
+                None => continue,
+            }
+        } else if !relay_resume::conflict_still_open(&wt.path, "HEAD", c) {
             continue;
-        }
-        let path = printable(&c.path);
-        let branch = printable(&c.branch);
-        match c.kind {
+        } else {
+            c.clone()
+        };
+        let path = printable(&updated.path);
+        let branch = printable(&updated.branch);
+        match updated.kind {
             relay_resume::ConflictKind::Markers => marked_now.push(path),
             relay_resume::ConflictKind::BothChanged => check_too.push(format!(
                 "{path} (relay's version is in place; {branch} also changed it)"
@@ -2662,11 +2714,13 @@ fn build_brought_in_note(
             relay_resume::ConflictKind::Unplaced => check_too.push(format!(
                 "{path} (new on one side; git could not decide where it belongs, keep it and check the place)"
             )),
-            relay_resume::ConflictKind::BothRenamed if c.names.len() == 2 => check_too.push(format!(
-                "{path} (renamed on both sides: {} here, {} on {branch}; keep one of the two and remove the other)",
-                printable(&c.names[0]),
-                printable(&c.names[1]),
-            )),
+            relay_resume::ConflictKind::BothRenamed if updated.names.len() == 2 => {
+                check_too.push(format!(
+                    "{path} (renamed on both sides: {} here, {} on {branch}; keep one of the two and remove the other)",
+                    printable(&updated.names[0]),
+                    printable(&updated.names[1]),
+                ))
+            }
             relay_resume::ConflictKind::BothRenamed => {}
         }
     }
@@ -2700,11 +2754,13 @@ fn build_conflict_cautions(
     let mut marked: Vec<String> = Vec::new();
     let mut out: Vec<String> = Vec::new();
     for c in open_conflicts {
+        let updated = remaining
+            .iter()
+            .find(|r| r.path == c.path && r.kind == c.kind);
+        let still_open = updated.is_some();
+        let c = updated.unwrap_or(c);
         let path = printable(&c.path);
         let branch = printable(&c.branch);
-        let still_open = remaining
-            .iter()
-            .any(|r| r.path == c.path && r.kind == c.kind);
         match c.kind {
             relay_resume::ConflictKind::Markers if still_open => marked.push(path),
             relay_resume::ConflictKind::BothChanged if still_open => out.push(format!(
@@ -2728,11 +2784,19 @@ fn build_conflict_cautions(
                 ));
             }
             relay_resume::ConflictKind::BothRenamed if still_open && c.names.len() == 2 => {
-                out.push(format!(
-                    "{path} has two names now, {} and {}: keep one",
-                    printable(&c.names[0]),
-                    printable(&c.names[1]),
-                ));
+                if relay_resume::both_renamed_missing(repo, rev, c) {
+                    out.push(format!(
+                        "{path} ({} here, {} on {branch}) is not on the relay branch any more",
+                        printable(&c.names[0]),
+                        printable(&c.names[1]),
+                    ));
+                } else {
+                    out.push(format!(
+                        "{path} has two names now, {} and {}: keep one",
+                        printable(&c.names[0]),
+                        printable(&c.names[1]),
+                    ));
+                }
             }
             _ => {}
         }
@@ -2790,6 +2854,18 @@ fn note_after_review(info: &mut serde_json::Value, after_review: Option<usize>) 
     }
 }
 
+fn note_needs_sign_in(info: &mut serde_json::Value, signed_out: bool) {
+    if let (true, Some(obj)) = (signed_out, info.as_object_mut()) {
+        obj.insert("needs_sign_in".to_string(), json!(true));
+    }
+}
+
+fn note_could_not_work(info: &mut serde_json::Value, could_not_work: bool) {
+    if let (true, Some(obj)) = (could_not_work, info.as_object_mut()) {
+        obj.insert("could_not_work".to_string(), json!(true));
+    }
+}
+
 /// Keep `finished: false` and `accepted: null` so relay-log, relay-status and relay-clean
 /// recognize the stopped run as interrupted once this process exits.
 fn finish_interrupted<W: Write>(
@@ -2815,7 +2891,7 @@ fn finish_interrupted<W: Write>(
         let short = short.trim();
         let _ = writeln!(
             w,
-            "The check had already passed on {short}; to take that work: git merge {short}"
+            "The check had already passed on {short}; to take that work: git merge --no-edit {short}"
         );
     }
     note_log(w, log);
@@ -4214,7 +4290,8 @@ fn run_inner_with_resume<W: Write>(
                 &pre_outcome,
                 Ok(o) if !o.cancelled
                     && !o.timed_out
-                    && !matches!(o.exit, None | Some(0 | 126 | 127))
+                    && !matches!(o.exit, None | Some(0 | 126))
+                    && (o.exit != Some(127) || missing_relative_program(&o.output()))
             );
         if pre_failed {
             if let Ok(o) = &pre_outcome {
@@ -4239,9 +4316,11 @@ fn run_inner_with_resume<W: Write>(
         if let Ok(o) = &pre_outcome {
             if !o.cancelled && !o.timed_out && o.exit == Some(127) {
                 let out = o.output();
-                let line =
-                    last_check_line(&out).unwrap_or_else(|| "(it printed nothing)".to_string());
-                pre_exit_127 = Some((same_check_key(&out), line));
+                if !missing_relative_program(&out) {
+                    let line =
+                        last_check_line(&out).unwrap_or_else(|| "(it printed nothing)".to_string());
+                    pre_exit_127 = Some((same_check_key(&out), line));
+                }
             }
         }
         // A check that was stopped or could not run gave no answer.
@@ -4314,7 +4393,10 @@ fn run_inner_with_resume<W: Write>(
                     }
                 }
             }
-            Ok(o) if matches!(o.exit, Some(126) | Some(127)) => {
+            Ok(o)
+                if matches!(o.exit, Some(126) | Some(127))
+                    && !(o.exit == Some(127) && missing_relative_program(&o.output())) =>
+            {
                 let _ = writeln!(
                     w,
                     "note: the acceptance command could not run (exit {}): {}",
@@ -5346,6 +5428,11 @@ fn run_inner_with_resume<W: Write>(
         let signed_out = reason
             .as_deref()
             .is_some_and(|r| needs_sign_in(r, f.agent.binary));
+        // Tool calls up to a limit, silence or a missing answer: it did work, on something.
+        let cut_off_at_work = tool_calls > 0
+            && out_of_usage.is_none()
+            && (outcome.timed_out || outcome.stalled || ended_early);
+        let stage_could_not_work_base = files == 0 && taken && !clean_finish && !cut_off_at_work;
         let third_party = f.agent.binary == "agy"
             && out_of_usage.as_deref().is_some_and(|m| {
                 let m = m.to_ascii_lowercase();
@@ -5414,6 +5501,8 @@ fn run_inner_with_resume<W: Write>(
                     "ignored_new": Vec::<String>::new(),
                     "settings_changed": settings,
                 });
+                note_needs_sign_in(&mut info, signed_out);
+                note_could_not_work(&mut info, stage_could_not_work_base);
                 note_after_review(&mut info, after_review);
                 if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
                     obj.insert("repair".to_string(), json!(round));
@@ -5493,6 +5582,8 @@ fn run_inner_with_resume<W: Write>(
                     "ignored_new": Vec::<String>::new(),
                     "settings_changed": settings,
                 });
+                note_needs_sign_in(&mut info, signed_out);
+                note_could_not_work(&mut info, stage_could_not_work_base);
                 note_after_review(&mut info, after_review);
                 if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
                     obj.insert("repair".to_string(), json!(round));
@@ -5705,11 +5796,8 @@ fn run_inner_with_resume<W: Write>(
                 None
             };
         }
-        // Tool calls up to a limit, silence or a missing answer: it did work, on something.
-        let cut_off_at_work = tool_calls > 0
-            && out_of_usage.is_none()
-            && (outcome.timed_out || outcome.stalled || ended_early);
-        if files == 0 && taken && !clean_finish && !stage_accepted && !cut_off_at_work {
+        let stage_could_not_work = stage_could_not_work_base && !stage_accepted;
+        if stage_could_not_work {
             let why = match &out_of_usage {
                 Some(message) => format!("out of usage: {message}"),
                 None => reason.clone().unwrap_or_else(|| how.clone()),
@@ -5843,9 +5931,8 @@ fn run_inner_with_resume<W: Write>(
                     obj.insert("not_checked".to_string(), json!(true));
                 }
             }
-            if let (true, Some(obj)) = (signed_out, info.as_object_mut()) {
-                obj.insert("needs_sign_in".to_string(), json!(true));
-            }
+            note_needs_sign_in(&mut info, signed_out);
+            note_could_not_work(&mut info, stage_could_not_work);
             note_after_review(&mut info, after_review);
             if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
                 obj.insert("repair".to_string(), json!(round));
@@ -5917,7 +6004,7 @@ fn run_inner_with_resume<W: Write>(
                 )
             });
         }
-        let empty_blocked = files == 0 && (out_of_usage.is_some() || signed_out);
+        let empty_blocked = stage_could_not_work;
         let keep_previous = empty_blocked && previous.as_ref().is_some_and(|p| p.worked);
         // When an agent finished normally and changed files but the check failed, give the same
         // agent up to `--repair` more rounds before moving on.
@@ -6063,7 +6150,7 @@ fn run_inner_with_resume<W: Write>(
         let stage = reviews.after_stage();
         if let Err(why) = relay_review::go_back(&wt, commit, stage) {
             not_put_back = Some(format!(
-                "{why}; take the accepted work with: git merge {commit}"
+                "{why}; take the accepted work with: git merge --no-edit {commit}"
             ));
         }
         reviews.round_failed();
@@ -6081,12 +6168,19 @@ fn run_inner_with_resume<W: Write>(
         let open = relay_resume::filter_open_conflicts(&wt.repo, target_ref, &open_conflicts);
         let kept = open_conflicts
             .iter()
-            .filter(|c| {
-                open.iter().any(|o| o.path == c.path && o.kind == c.kind)
-                    || (relay_resume::new_file_missing(&wt.repo, target_ref, c)
-                        && !relay_resume::settled_with_branch(&wt.repo, target_ref, c))
+            .filter_map(|c| {
+                if let Some(o) = open.iter().find(|o| o.path == c.path && o.kind == c.kind) {
+                    Some(o.clone())
+                } else if relay_resume::new_file_missing(&wt.repo, target_ref, c)
+                    && !relay_resume::settled_with_branch(&wt.repo, target_ref, c)
+                {
+                    let mut c = c.clone();
+                    c.missing = true;
+                    Some(c)
+                } else {
+                    None
+                }
             })
-            .cloned()
             .collect();
         (open, kept)
     };
@@ -6413,7 +6507,10 @@ fn run_inner_with_resume<W: Write>(
             if let Some(cmp) = &compare_line {
                 let _ = writeln!(w, "{cmp}");
             }
-            let _ = writeln!(w, "{keep} git merge {branch}   (worktree: {work})");
+            let _ = writeln!(
+                w,
+                "{keep} git merge --no-edit {branch}   (worktree: {work})"
+            );
             note_unsigned(w, &wt);
             for caution in &conflict_cautions {
                 let _ = writeln!(w, "note: {caution}");
@@ -6494,7 +6591,10 @@ fn run_inner_with_resume<W: Write>(
             if let Some(cmp) = &compare_line {
                 let _ = writeln!(w, "{cmp}");
             }
-            let _ = writeln!(w, "{keep} git merge {branch}   (worktree: {work})");
+            let _ = writeln!(
+                w,
+                "{keep} git merge --no-edit {branch}   (worktree: {work})"
+            );
         } else {
             let _ = writeln!(w, "\nAccepted, but check these first:");
             for caution in &cautions {
@@ -6504,7 +6604,10 @@ fn run_inner_with_resume<W: Write>(
             if let Some(cmp) = &compare_line {
                 let _ = writeln!(w, "{cmp}");
             }
-            let _ = writeln!(w, "{keep} git merge {branch}   (worktree: {work})");
+            let _ = writeln!(
+                w,
+                "{keep} git merge --no-edit {branch}   (worktree: {work})"
+            );
         }
         note_after_merge(w, &log);
         note_clean_takes_all(w, &log, went_on);
@@ -6531,7 +6634,10 @@ fn run_inner_with_resume<W: Write>(
         if let Some(cmp) = &compare_line {
             let _ = writeln!(w, "{cmp}");
         }
-        let _ = writeln!(w, "{keep} git merge {branch}   (worktree: {work})");
+        let _ = writeln!(
+            w,
+            "{keep} git merge --no-edit {branch}   (worktree: {work})"
+        );
         note_unsigned(w, &wt);
         if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
             for caution in &conflict_cautions {
@@ -6581,7 +6687,10 @@ fn run_inner_with_resume<W: Write>(
         if let Some(cmp) = &compare_line {
             let _ = writeln!(w, "{cmp}");
         }
-        let _ = writeln!(w, "{keep} git merge {branch}   (worktree: {work})");
+        let _ = writeln!(
+            w,
+            "{keep} git merge --no-edit {branch}   (worktree: {work})"
+        );
         note_unsigned(w, &wt);
         if !branch_unchanged(&wt, normalized.as_deref(), went_back) {
             for caution in &conflict_cautions {
@@ -6652,15 +6761,30 @@ fn run_inner_with_resume<W: Write>(
                 let label = could_not_work_label(&chain, *i, agent);
                 let _ = writeln!(w, "  {label}: {}", printable(why));
             }
-            if let Some(line) = cannot_run_line {
+            if accept_timed_out {
+                let _ = writeln!(
+                    w,
+                    "The check did not finish within {}s, so nothing is known about the work.",
+                    opts.accept_timeout.as_secs()
+                );
+            } else if let Some(line) = cannot_run_line {
                 let _ = writeln!(w, "The check cannot run here either (exit 127): {line}");
             } else {
                 let _ = writeln!(w, "The acceptance command still fails.");
             }
-        } else if !last.trim().is_empty() {
-            let _ = writeln!(w, "The acceptance command's last output:");
-            for line in last.trim().lines() {
-                let _ = writeln!(w, "  | {line}");
+        } else {
+            if accept_timed_out {
+                let _ = writeln!(
+                    w,
+                    "The check did not finish within {}s, so nothing is known about the work.",
+                    opts.accept_timeout.as_secs()
+                );
+            }
+            if !last.trim().is_empty() {
+                let _ = writeln!(w, "The acceptance command's last output:");
+                for line in last.trim().lines() {
+                    let _ = writeln!(w, "  | {line}");
+                }
             }
         }
         if let Some(line) = last_check_same.as_ref().filter(|_| same_check_noted) {
@@ -7103,7 +7227,7 @@ mod tests {
         assert_eq!(code, 0, "{text}");
         assert!(!text.contains("uncommitted changes"), "{text}");
         assert!(
-            text.contains("Keep it (in the worktree of your branch): git merge relay/"),
+            text.contains("Keep it (in the worktree of your branch): git merge --no-edit relay/"),
             "{text}"
         );
     }
@@ -7567,7 +7691,7 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("git merge relay/"), "{text}");
+        assert!(text.contains("git merge --no-edit relay/"), "{text}");
         assert!(!text.contains("--squash"), "{text}");
     }
 
@@ -10911,7 +11035,7 @@ exit 0\n",
         );
         assert!(text.contains(&expected), "{text}");
         assert!(text.contains("Review:  git diff"), "{text}");
-        assert!(text.contains("Keep it:  git merge"), "{text}");
+        assert!(text.contains("Keep it:  git merge --no-edit"), "{text}");
         assert!(!text.contains("Accepted"), "{text}");
         assert!(
             text.contains("note: skipping claude:sonnet (claude already ran out of usage)"),
@@ -13277,7 +13401,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let text = String::from_utf8(out).unwrap();
         assert_eq!(code, 2, "{text}");
         assert_eq!(text.lines().count(), 2, "{text}");
-        assert!(text.contains("git merge relay/ok"), "{text}");
+        assert!(text.contains("git merge --no-edit relay/ok"), "{text}");
         assert!(
             text.contains(
                 "To change it further: pipishrimp relay --resume relay-ok \"<what to change>\""
@@ -14247,7 +14371,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         assert!(
             text.contains("same-clean")
                 && text.contains("2 commits")
-                && text.contains("git merge same-clean"),
+                && text.contains("git merge --no-edit same-clean"),
             "{text}"
         );
         assert!(!text.contains("uncommitted"), "{text}");
@@ -14266,7 +14390,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         assert!(
             text.contains(&detached_sha)
                 && text.contains("1 commit")
-                && text.contains(&format!("git merge {detached_sha}"))
+                && text.contains(&format!("git merge --no-edit {detached_sha}"))
                 && text.contains("uncommitted"),
             "{text}"
         );
@@ -17513,6 +17637,199 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
                     "Continue:  pipishrimp relay --resume {id2} --accept '<a command that works>'"
                 )),
             "{text2}"
+        );
+    }
+
+    #[test]
+    fn missing_relative_accept_script_is_not_treated_as_cannot_run() {
+        assert!(missing_relative_program(
+            "/bin/sh: 1: ./check.sh: not found"
+        ));
+        assert!(missing_relative_program(
+            "/bin/sh: ./check.sh: No such file or directory"
+        ));
+        assert!(missing_relative_program(
+            "zsh:1: no such file or directory: scripts/check.sh"
+        ));
+        assert!(missing_relative_program(
+            "sh: 0: cannot open ./check.sh: No such file"
+        ));
+        assert!(!missing_relative_program(
+            "/bin/sh: 1: definitely-missing-cmd: not found"
+        ));
+        assert!(!missing_relative_program(
+            "/bin/sh: /abs/path/check.sh: No such file or directory"
+        ));
+
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        script(bin.path(), "grok", &fails_with(NOT_SIGNED_IN));
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(60));
+        o.accept = "./check.sh".into();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &o,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!text.contains("could not run (exit 127)"), "{text}");
+        assert!(!text.contains("The check cannot run here"), "{text}");
+        assert!(
+            !text.contains("--accept '<a command that works>'"),
+            "{text}"
+        );
+        assert!(
+            text.contains("The acceptance command still fails."),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Continue:  pipishrimp relay --resume {id}")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn accept_timeout_verdict_and_flags() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        script(bin.path(), "agy", "echo partial > a.txt");
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(20));
+        o.accept = "echo before-timeout; sleep 5".into();
+        o.accept_timeout = Duration::from_secs(1);
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let verdict = "The check did not finish within 1s, so nothing is known about the work.";
+        let vpos = text.find(verdict).unwrap_or_else(|| panic!("{text}"));
+        let opos = text
+            .find("The acceptance command's last output:")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(vpos < opos, "{text}");
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains(&format!(
+                "Change it:  pipishrimp relay --resume {id} --accept-timeout 2 \"<what is still wrong>\""
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "Continue:  pipishrimp relay --resume {id} --accept-timeout 2"
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn early_stage_record_stopped_during_check_writes_needs_sign_in() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        let ran_agent = rec.path().join("ran_agent");
+        let pid_file = rec.path().join("check.pid");
+        script(
+            bin.path(),
+            "grok",
+            &format!(
+                "touch '{}'\n{}",
+                ran_agent.display(),
+                fails_with(NOT_SIGNED_IN)
+            ),
+        );
+        let mut o = opts(r.path(), &["grok"], Duration::from_secs(20));
+        o.accept = format!(
+            "if [ -f '{}' ]; then echo $$ > '{}'; sleep 30; fi; exit 1",
+            ran_agent.display(),
+            pid_file.display()
+        );
+        o.log_root = Some(logs.path().to_path_buf());
+        let stop = StopFlag::new();
+        let mut out = Vec::new();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                wait_pid(&pid_file, Duration::from_secs(5));
+                stop.request(143);
+            });
+            run_with_stop(&mut out, bin.path().as_os_str(), &o, &stop);
+        });
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run_rec["stages"][0]["needs_sign_in"], true, "{run_rec}");
+        assert_eq!(run_rec["stages"][0]["could_not_work"], true, "{run_rec}");
+    }
+
+    #[test]
+    fn refused_stage_for_unknown_model_keeps_previous_agent_and_marks_could_not_work() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        script(bin.path(), "agy", "echo partial > a.txt; echo agy-marker");
+        script(bin.path(), "claude", &fails_with("Error: unknown model"));
+        script(
+            bin.path(),
+            "cursor-agent",
+            &format!(
+                "printf '%s' \"$2\" > '{}/prompt3.txt'; echo fixed > state.txt",
+                rec.path().display()
+            ),
+        );
+        let mut o = opts(
+            r.path(),
+            &["agy", "claude", "cursor-agent"],
+            Duration::from_secs(20),
+        );
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let prompt = std::fs::read_to_string(rec.path().join("prompt3.txt")).unwrap();
+        assert!(
+            prompt.contains("The previous agent (agy) worked on it first"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("(claude)"), "{prompt}");
+        let run_rec = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(run_rec["stages"][1]["could_not_work"], true, "{run_rec}");
+    }
+
+    #[test]
+    fn both_renamed_caution_names_missing_files_when_both_gone() {
+        let r = repo();
+        git(r.path(), &["commit", "-q", "--allow-empty", "-m", "empty"]);
+        let rev = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let c = relay_resume::OpenConflict {
+            path: "f.txt".into(),
+            kind: relay_resume::ConflictKind::BothRenamed,
+            branch: "main".into(),
+            left: None,
+            own_markers: 0,
+            from_theirs: false,
+            missing: false,
+            merge: None,
+            names: vec!["A.txt".into(), "B.txt".into()],
+        };
+        let cautions = build_conflict_cautions(r.path(), &rev, &[c.clone()], &[c], None);
+        assert_eq!(
+            cautions,
+            vec!["f.txt (A.txt here, B.txt on main) is not on the relay branch any more"]
         );
     }
 

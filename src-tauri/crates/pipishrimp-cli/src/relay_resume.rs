@@ -198,7 +198,7 @@ fn check_resumable(old: &Value, has_followup: bool) -> Result<String, String> {
     if finished && old["accepted"].as_bool() == Some(true) && !has_followup {
         let branch = old["branch"].as_str().unwrap_or("?");
         return Err(format!(
-            "{old_id} was already accepted; merge it with: git merge {branch}\nTo change it further: pipishrimp relay --resume {old_id} \"<what to change>\""
+            "{old_id} was already accepted; merge it with: git merge --no-edit {branch}\nTo change it further: pipishrimp relay --resume {old_id} \"<what to change>\""
         ));
     }
     Ok(old_id)
@@ -574,14 +574,15 @@ fn find_origin_base(root: &Path, old: &Value, old_id: &str) -> Option<String> {
 }
 
 fn is_empty_blocked_stage(stage: &Value) -> bool {
-    stage["files"].as_u64() == Some(0)
-        && (stage["out_of_usage"].as_bool() == Some(true)
-            || stage["needs_sign_in"].as_bool() == Some(true))
+    stage["could_not_work"].as_bool() == Some(true)
+        || (stage["files"].as_u64() == Some(0)
+            && (stage["out_of_usage"].as_bool() == Some(true)
+                || stage["needs_sign_in"].as_bool() == Some(true)))
 }
 
-/// Last stage that is not an empty out-of-usage or needs-sign-in stage, walking back through
-/// `resumed_from` while a run has only such stages (or none). When every stage found is of that
-/// kind, falls back to the last stage of `effective_old`.
+/// Last stage that is not a could-not-work, out-of-usage, or needs-sign-in stage, walking back
+/// through `resumed_from` while a run has only such stages (or none). When every stage found is
+/// of that kind, falls back to the last stage of `effective_old`.
 ///
 /// Returns `(stage, log_dir, carried_between, logs_pruned)`.
 fn find_previous_stage(
@@ -957,7 +958,7 @@ pub(crate) fn prepare(
             "accepted" | "accepted (!)" => {
                 let branch = next["branch"].as_str().unwrap_or("?");
                 return Err(format!(
-                    "{old_id} was already continued as {id} (accepted); merge it with: git merge {branch}\nTo change it further: pipishrimp relay --resume {id} \"<what to change>\""
+                    "{old_id} was already continued as {id} (accepted); merge it with: git merge --no-edit {branch}\nTo change it further: pipishrimp relay --resume {id} \"<what to change>\""
                 ));
             }
             "running" => {
@@ -1288,7 +1289,7 @@ pub(crate) fn carry_over_commit(plan: &ResumePlan) -> Result<CarryOver, String> 
                 format!("branch {target}")
             };
             notes.push(format!(
-                "note: old worktree {} has {what} checked out with {count} {word} not on {}; get them with: git merge {target}",
+                "note: old worktree {} has {what} checked out with {count} {word} not on {}; get them with: git merge --no-edit {target}",
                 old_wt.display(),
                 plan.old_branch
             ));
@@ -1568,6 +1569,8 @@ pub(crate) struct OpenConflict {
     pub own_markers: usize,
     /// For `Unplaced`: true when the file came from the user's branch (stage 3).
     pub from_theirs: bool,
+    /// For `Unplaced`: true once the file was recorded as missing on the relay branch.
+    pub missing: bool,
     /// Merge commit that recorded this conflict, when known.
     pub merge: Option<String>,
     /// For `BothRenamed`: `[ours_name, theirs_name]`.
@@ -1590,6 +1593,9 @@ pub(crate) fn open_conflicts_json(conflicts: &[OpenConflict]) -> Value {
                 }
                 if c.kind == ConflictKind::Unplaced && c.from_theirs {
                     obj["from_theirs"] = serde_json::json!(true);
+                }
+                if c.kind == ConflictKind::Unplaced && c.missing {
+                    obj["missing"] = serde_json::json!(true);
                 }
                 if let Some(merge) = &c.merge {
                     obj["merge"] = serde_json::json!(merge);
@@ -1625,6 +1631,8 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                 };
                 let from_theirs =
                     kind == ConflictKind::Unplaced && v["from_theirs"].as_bool() == Some(true);
+                let missing =
+                    kind == ConflictKind::Unplaced && v["missing"].as_bool() == Some(true);
                 let merge = match v.get("merge") {
                     Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
                     _ => None,
@@ -1650,6 +1658,7 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                     left,
                     own_markers,
                     from_theirs,
+                    missing,
                     merge,
                     names,
                 })
@@ -1675,6 +1684,7 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                     left: None,
                     own_markers: 0,
                     from_theirs: false,
+                    missing: false,
                     merge: None,
                     names: Vec::new(),
                 })
@@ -1807,9 +1817,71 @@ pub(crate) fn path_oid_state(repo: &Path, rev: &str, rel: &str) -> Option<Option
     Some(is_hex_sha(oid).then(|| oid.to_string()))
 }
 
+fn added_by_relay_commit(repo: &Path, merge: &str, rev: &str, path: &str) -> bool {
+    let range = format!("{merge}..{rev}");
+    git_ok_no_optional_locks(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "--literal-pathspecs",
+            "log",
+            "--first-parent",
+            "--no-merges",
+            "--no-renames",
+            "--diff-filter=A",
+            "--format=%H",
+            &range,
+            "--",
+            path,
+        ],
+    )
+    .is_some_and(|out| !out.trim().is_empty())
+}
+
+fn find_renamed_target(repo: &Path, from: &str, to: &str, target: &str) -> Option<String> {
+    let out = git_ok_no_optional_locks(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            "--find-renames=30%",
+            "-z",
+            from,
+            to,
+        ],
+    )?;
+    let mut iter = out.split('\0');
+    while let Some(status) = iter.next() {
+        if status.is_empty() {
+            continue;
+        }
+        if status.starts_with('R') || status.starts_with('C') {
+            let Some(old) = iter.next() else { break };
+            let Some(new) = iter.next() else { break };
+            if status.starts_with('R') && old == target {
+                return Some(new.to_string());
+            }
+            continue;
+        }
+        let _ = iter.next();
+    }
+    None
+}
+
 /// True when `git diff --name-status --find-renames=30% -z <merge> <rev>` lists `target` as
-/// deleted (`D`), rather than renamed (`R`) or changed.
-fn path_deleted_since(repo: &Path, merge: &str, rev: &str, target: &str) -> bool {
+/// deleted (`D`), or paired with a new path (`R`) that was not added by a commit of relay's own
+/// after `merge` (for example, a similar file from the user's branch).
+fn path_deleted_since(
+    repo: &Path,
+    merge: &str,
+    rev: &str,
+    target: &str,
+    branch: &str,
+    left: Option<&str>,
+) -> bool {
     let Some(out) = git_ok_no_optional_locks(
         repo,
         &[
@@ -1825,14 +1897,26 @@ fn path_deleted_since(repo: &Path, merge: &str, rev: &str, target: &str) -> bool
     ) else {
         return false;
     };
+    let branch_ref = format!("refs/heads/{branch}");
     let mut iter = out.split('\0');
     while let Some(status) = iter.next() {
         if status.is_empty() {
             continue;
         }
         if status.starts_with('R') || status.starts_with('C') {
-            let _old = iter.next();
-            let _new = iter.next();
+            let Some(old) = iter.next() else { break };
+            let Some(new) = iter.next() else { break };
+            if status.starts_with('R') && old == target {
+                if !added_by_relay_commit(repo, merge, rev, new) {
+                    return true;
+                }
+                let new_oid = path_oid_state(repo, rev, new).flatten();
+                let same_blob = left.is_some() && new_oid.as_deref() == left;
+                let blob_on_branch = new_oid
+                    .as_deref()
+                    .is_some_and(|oid| tree_has_oid(repo, &branch_ref, oid) == Some(true));
+                return !same_blob && blob_on_branch;
+            }
             continue;
         }
         let Some(path) = iter.next() else {
@@ -1850,14 +1934,85 @@ pub(crate) fn new_file_missing(repo: &Path, rev: &str, conflict: &OpenConflict) 
     if conflict.kind != ConflictKind::Unplaced || !conflict.from_theirs {
         return false;
     }
+    if conflict.missing {
+        let path_back = matches!(path_oid_state(repo, rev, &conflict.path), Some(Some(_)));
+        let blob_back = conflict
+            .left
+            .as_deref()
+            .is_some_and(|oid| tree_has_oid(repo, rev, oid) == Some(true));
+        return !(path_back || blob_back);
+    }
     if let Some(merge) = conflict.merge.as_deref() {
-        return path_deleted_since(repo, merge, rev, &conflict.path);
+        return path_deleted_since(
+            repo,
+            merge,
+            rev,
+            &conflict.path,
+            &conflict.branch,
+            conflict.left.as_deref(),
+        );
     }
     let Some(oid) = conflict.left.as_deref() else {
         return false;
     };
     path_oid_state(repo, rev, &conflict.path) == Some(None)
         && tree_has_oid(repo, rev, oid) == Some(false)
+}
+
+/// True when both names of a `BothRenamed` conflict are gone on `rev`.
+pub(crate) fn both_renamed_missing(repo: &Path, rev: &str, conflict: &OpenConflict) -> bool {
+    conflict.kind == ConflictKind::BothRenamed
+        && conflict.names.len() == 2
+        && conflict
+            .names
+            .iter()
+            .all(|n| matches!(path_oid_state(repo, rev, n), Some(None)))
+}
+
+/// Update `names` for a `BothRenamed` conflict when a missing name was renamed again, and return
+/// `Some(updated)` while both names remain present or both are gone.
+pub(crate) fn refresh_both_renamed(
+    repo: &Path,
+    rev: &str,
+    conflict: &OpenConflict,
+) -> Option<OpenConflict> {
+    if conflict.names.len() != 2 {
+        return None;
+    }
+    let mut names = conflict.names.clone();
+    let branch_ref = format!("refs/heads/{}", conflict.branch);
+    let exists = |n: &str| !matches!(path_oid_state(repo, rev, n), Some(None));
+    let merge = conflict.merge.as_deref();
+    for i in 0..2 {
+        if exists(&names[i]) {
+            continue;
+        }
+        let other = names[1 - i].clone();
+        let old_name = names[i].clone();
+        let valid =
+            |new: &String| new != &other && matches!(path_oid_state(repo, rev, new), Some(Some(_)));
+        let found = merge
+            .and_then(|m| find_renamed_target(repo, m, rev, &old_name))
+            .filter(valid)
+            .or_else(|| {
+                let m = merge?;
+                let p2 = format!("{m}^2");
+                find_renamed_target(repo, &p2, &branch_ref, &old_name)
+                    .or_else(|| find_renamed_target(repo, m, &branch_ref, &old_name))
+                    .filter(valid)
+            });
+        if let Some(new_name) = found {
+            names[i] = new_name;
+        }
+    }
+    let present = [exists(&names[0]), exists(&names[1])];
+    if present == [true, true] || present == [false, false] {
+        let mut updated = conflict.clone();
+        updated.names = names;
+        Some(updated)
+    } else {
+        None
+    }
 }
 
 /// True when the user has settled `conflict` on their branch: it contains `relay_rev` (relay's
@@ -1903,6 +2058,7 @@ pub(crate) fn settled_with_branch(repo: &Path, relay_rev: &str, conflict: &OpenC
 pub(crate) fn conflict_still_open(repo: &Path, rev: &str, conflict: &OpenConflict) -> bool {
     match conflict.kind {
         ConflictKind::Markers => ref_marker_count(repo, rev, &conflict.path) > conflict.own_markers,
+        ConflictKind::Unplaced if conflict.missing => false,
         ConflictKind::BothChanged
         | ConflictKind::DeletedThere
         | ConflictKind::DeletedHere
@@ -1910,13 +2066,7 @@ pub(crate) fn conflict_still_open(repo: &Path, rev: &str, conflict: &OpenConflic
             Some(current) => current == conflict.left,
             None => true,
         },
-        ConflictKind::BothRenamed => {
-            conflict.names.len() == 2
-                && conflict
-                    .names
-                    .iter()
-                    .all(|n| !matches!(path_oid_state(repo, rev, n), Some(None)))
-        }
+        ConflictKind::BothRenamed => refresh_both_renamed(repo, rev, conflict).is_some(),
     }
 }
 
@@ -1927,13 +2077,18 @@ pub(crate) fn filter_open_conflicts(
 ) -> Vec<OpenConflict> {
     conflicts
         .iter()
-        .filter(|c| conflict_still_open(repo, rev, c))
-        .cloned()
+        .filter_map(|c| {
+            if c.kind == ConflictKind::BothRenamed {
+                refresh_both_renamed(repo, rev, c)
+            } else {
+                conflict_still_open(repo, rev, c).then(|| c.clone())
+            }
+        })
         .collect()
 }
 
 /// Like [`filter_open_conflicts`], but also keeps missing `Unplaced` files from the user's
-/// branch so their caution survives resumes until settled.
+/// branch (marking them `missing`) so their caution survives resumes until settled.
 pub(crate) fn keep_open_conflicts(
     repo: &Path,
     rev: &str,
@@ -1941,8 +2096,19 @@ pub(crate) fn keep_open_conflicts(
 ) -> Vec<OpenConflict> {
     conflicts
         .iter()
-        .filter(|c| conflict_still_open(repo, rev, c) || new_file_missing(repo, rev, c))
-        .cloned()
+        .filter_map(|c| {
+            if c.kind == ConflictKind::BothRenamed {
+                refresh_both_renamed(repo, rev, c)
+            } else if conflict_still_open(repo, rev, c) {
+                Some(c.clone())
+            } else if new_file_missing(repo, rev, c) {
+                let mut c = c.clone();
+                c.missing = true;
+                Some(c)
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
@@ -2315,6 +2481,7 @@ fn clean_merge_open_conflicts(
                             left: Some(m),
                             own_markers: 0,
                             from_theirs: false,
+                            missing: false,
                             merge: Some(merge_sha.to_string()),
                             names: Vec::new(),
                         });
@@ -2354,6 +2521,7 @@ fn clean_merge_open_conflicts(
                         left: Some(m),
                         own_markers: 0,
                         from_theirs: false,
+                        missing: false,
                         merge: Some(merge_sha.to_string()),
                         names: Vec::new(),
                     });
@@ -2653,6 +2821,7 @@ fn bring_in_target(
                 left,
                 own_markers,
                 from_theirs,
+                missing: false,
                 merge: Some(merge_sha.clone()),
                 names,
             }
@@ -2749,6 +2918,7 @@ mod tests {
             left: None,
             own_markers: 0,
             from_theirs: false,
+            missing: false,
             merge: None,
             names: Vec::new(),
         };
@@ -2848,6 +3018,7 @@ mod tests {
             left: Some(blob),
             own_markers: 0,
             from_theirs: true,
+            missing: false,
             merge: None,
             names: Vec::new(),
         };
@@ -3083,5 +3254,187 @@ mod tests {
             find_origin_base(logs.path(), &r2_with_ob, "r2").as_deref(),
             Some("3333333333333333333333333333333333333333")
         );
+    }
+
+    #[test]
+    fn missing_unplaced_file_ignores_user_branch_rename_and_persists_until_restored_or_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let content = |tag: &str| {
+            (1..=20)
+                .map(|n| {
+                    if n > 15 {
+                        format!("{tag}-{n}")
+                    } else {
+                        format!("shared-line-{n}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(repo.join("e")).unwrap();
+        std::fs::write(repo.join("e/keep.txt"), "keep\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+
+        git(&["checkout", "-qb", "relay/x"]);
+        std::fs::create_dir_all(repo.join("f")).unwrap();
+        git(&["mv", "e/keep.txt", "f/keep.txt"]);
+        git(&["commit", "-qm", "relay moves e to f"]);
+
+        git(&["checkout", "-q", "main"]);
+        let orig_body = content("orig");
+        std::fs::write(repo.join("e/new.txt"), &orig_body).unwrap();
+        git(&["add", "e/new.txt"]);
+        git(&["commit", "-qm", "main adds e/new"]);
+
+        git(&["checkout", "-q", "relay/x"]);
+        let start = git(&["rev-parse", "HEAD"]);
+        let BringInResult::Done(b) = bring_in_branch(repo, &start, "main") else {
+            panic!("the branch was not brought in");
+        };
+        let unplaced = b
+            .open_conflicts
+            .iter()
+            .find(|c| c.path == "f/new.txt")
+            .unwrap();
+        assert_eq!(unplaced.kind, ConflictKind::Unplaced);
+        assert!(unplaced.from_theirs);
+
+        // Relay removes f/new.txt, then main adds a similar file and relay merges it in.
+        git(&["rm", "-q", "f/new.txt"]);
+        git(&["commit", "-qm", "relay drops f/new"]);
+        git(&["checkout", "-q", "main"]);
+        std::fs::write(repo.join("similar.txt"), content("main")).unwrap();
+        git(&["add", "similar.txt"]);
+        git(&["commit", "-qm", "main adds similar"]);
+        git(&["checkout", "-q", "relay/x"]);
+        git(&["merge", "-q", "--no-edit", "main"]);
+        let after_merge = git(&["rev-parse", "HEAD"]);
+
+        assert!(new_file_missing(repo, &after_merge, unplaced));
+        let kept = keep_open_conflicts(repo, &after_merge, &[unplaced.clone()]);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].missing);
+        let json = open_conflicts_json(&kept);
+        assert_eq!(json[0]["missing"], true);
+        let round_trip = read_open_conflicts(&serde_json::json!({ "open_conflicts": json }));
+        assert!(round_trip[0].missing);
+
+        // A similar file added later on relay does not close a recorded missing entry.
+        std::fs::write(repo.join("relay_similar.txt"), content("relay")).unwrap();
+        git(&["add", "relay_similar.txt"]);
+        git(&["commit", "-qm", "relay adds similar"]);
+        let after_similar = git(&["rev-parse", "HEAD"]);
+        assert!(new_file_missing(repo, &after_similar, &kept[0]));
+        assert!(!conflict_still_open(repo, &after_similar, &kept[0]));
+
+        // Restoring the path closes the recorded missing entry.
+        std::fs::create_dir_all(repo.join("f")).unwrap();
+        std::fs::write(repo.join("f/new.txt"), &orig_body).unwrap();
+        git(&["add", "f/new.txt"]);
+        git(&["commit", "-qm", "restore path"]);
+        let after_path = git(&["rev-parse", "HEAD"]);
+        assert!(!new_file_missing(repo, &after_path, &kept[0]));
+        assert!(keep_open_conflicts(repo, &after_path, &kept).is_empty());
+
+        // Restoring the blob under another path also closes it.
+        git(&["mv", "f/new.txt", "restored_elsewhere.txt"]);
+        git(&["commit", "-qm", "restore blob elsewhere"]);
+        let after_blob = git(&["rev-parse", "HEAD"]);
+        assert!(!new_file_missing(repo, &after_blob, &kept[0]));
+    }
+
+    #[test]
+    fn both_renamed_stays_open_when_both_gone_and_tracks_further_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let body = (1..=20)
+            .map(|n| format!("line-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("orig.txt"), body).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        git(&["mv", "orig.txt", "B.txt"]);
+        git(&["commit", "-qm", "main renames"]);
+        git(&["checkout", "-qb", "relay/x", "main~1"]);
+        git(&["mv", "orig.txt", "A.txt"]);
+        git(&["commit", "-qm", "relay renames"]);
+
+        let start = git(&["rev-parse", "HEAD"]);
+        let BringInResult::Done(b) = bring_in_branch(repo, &start, "main") else {
+            panic!("the branch was not brought in");
+        };
+        let c = &b.open_conflicts[0];
+        assert_eq!(c.kind, ConflictKind::BothRenamed);
+
+        // Both names deleted: stays open and reports both missing.
+        git(&["rm", "-q", "A.txt", "B.txt"]);
+        git(&["commit", "-qm", "drop both"]);
+        let both_gone = git(&["rev-parse", "HEAD"]);
+        assert!(conflict_still_open(repo, &both_gone, c));
+        assert!(both_renamed_missing(repo, &both_gone, c));
+        assert_eq!(
+            filter_open_conflicts(repo, &both_gone, &[c.clone()]).len(),
+            1
+        );
+
+        // One name renamed again: updates `names` and stays open with both present.
+        git(&["reset", "-q", "--hard", &b.start_commit]);
+        git(&["mv", "A.txt", "A2.txt"]);
+        git(&["commit", "-qm", "rename A again"]);
+        let renamed_again = git(&["rev-parse", "HEAD"]);
+        let updated = filter_open_conflicts(repo, &renamed_again, &[c.clone()]);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(
+            updated[0].names,
+            vec!["A2.txt".to_string(), "B.txt".to_string()]
+        );
+        assert!(!both_renamed_missing(repo, &renamed_again, &updated[0]));
+    }
+
+    #[test]
+    fn is_empty_blocked_stage_accepts_could_not_work_or_legacy_fields() {
+        assert!(is_empty_blocked_stage(&serde_json::json!({
+            "files": 0,
+            "could_not_work": true,
+        })));
+        assert!(is_empty_blocked_stage(&serde_json::json!({
+            "files": 0,
+            "needs_sign_in": true,
+        })));
+        assert!(is_empty_blocked_stage(&serde_json::json!({
+            "files": 0,
+            "out_of_usage": true,
+        })));
+        assert!(!is_empty_blocked_stage(&serde_json::json!({
+            "files": 1,
+            "out_of_usage": false,
+        })));
     }
 }

@@ -1805,7 +1805,9 @@ async fn research(action: ResearchCmd) -> i32 {
                     summary.stop, summary.baseline, summary.best, summary.experiments
                 );
                 match summary.best_branch {
-                    Some(b) => println!("best version is on branch {b}; review it and `git merge {b}` when happy"),
+                    Some(b) => println!(
+                        "best version is on branch {b}; review it and `git merge --no-edit {b}` when happy"
+                    ),
                     None => println!("no experiment beat the baseline"),
                 }
                 Ok(())

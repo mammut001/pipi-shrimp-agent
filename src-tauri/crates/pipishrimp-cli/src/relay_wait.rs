@@ -6,6 +6,7 @@ use crate::relay_log::{
     still_running, try_runs, Here, RunPick,
 };
 use crate::relay_status;
+use pipishrimp_core::external::GIT_REPO_VARS;
 use serde_json::Value;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -273,6 +274,75 @@ fn wait_run_with<W: Write>(
     1
 }
 
+#[cfg(any(unix, test))]
+fn branch_has_commits(dir: &Path, base: &str, branch: &str) -> Option<bool> {
+    if base.is_empty() || branch.is_empty() || base == "?" || branch == "?" {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["rev-list", "--count", &format!("{base}..{branch}")])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for var in GIT_REPO_VARS {
+        cmd.env_remove(var);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let count: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(count > 0)
+}
+
+#[cfg(any(unix, test))]
+fn worktree_has_changes(worktree: &Path) -> Option<bool> {
+    if !worktree.is_dir() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(worktree)
+        .args([
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for var in GIT_REPO_VARS {
+        cmd.env_remove(var);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
+}
+
+#[cfg(any(unix, test))]
+fn stop_summary(id: &str, run: &Value) -> String {
+    let branch = run["branch"].as_str().unwrap_or("?");
+    let worktree = run["worktree"].as_str().unwrap_or("?");
+    let base = run["base"].as_str().unwrap_or("");
+    let git_dir = ["worktree", "repo"]
+        .into_iter()
+        .filter_map(|k| run[k].as_str())
+        .map(Path::new)
+        .find(|p| p.is_dir());
+    let has_commits = git_dir.and_then(|dir| branch_has_commits(dir, base, branch));
+    let has_changes = worktree_has_changes(Path::new(worktree));
+    match (has_commits, has_changes) {
+        (Some(false), Some(true)) => format!(
+            "Stopped {id}. Its work is in the worktree {worktree}, not committed yet; Continue takes it along."
+        ),
+        (Some(false), Some(false)) => format!("Stopped {id}. It had changed nothing yet."),
+        _ => format!("Stopped {id}. Its work is kept on {branch} ({worktree})."),
+    }
+}
+
 /// `pipishrimp relay-stop [RUN]`.
 pub fn stop_run<W: Write>(w: &mut W, root: &Path, cwd: &Path, which: Option<&str>) -> i32 {
     stop_run_with(w, root, cwd, which, STOP_WAIT)
@@ -346,12 +416,7 @@ fn stop_run_with<W: Write>(
                 if let Some(fresh) = read_run_json(&run_dir) {
                     run = fresh;
                 }
-                let branch = run["branch"].as_str().unwrap_or("?");
-                let worktree = run["worktree"].as_str().unwrap_or("?");
-                let _ = writeln!(
-                    w,
-                    "Stopped {id}. Its work is kept on {branch} ({worktree})."
-                );
+                let _ = writeln!(w, "{}", stop_summary(&id, &run));
                 if let Some(line) = continue_command(&run) {
                     let _ = writeln!(w, "{line}");
                 }
@@ -761,5 +826,83 @@ mod tests {
             2
         );
         assert!(unk_out.is_empty());
+    }
+
+    #[test]
+    fn stop_summary_distinguishes_commits_uncommitted_and_clean() {
+        use serde_json::json;
+        let repo = tempfile::tempdir().unwrap();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt = wt_parent.path().join("wt");
+        let git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.path().join("a.txt"), "base\n").unwrap();
+        git(repo.path(), &["add", "a.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "base"]);
+        let base_out = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        let base = String::from_utf8(base_out.stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/1-0-0",
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let run = json!({
+            "repo": repo.path().display().to_string(),
+            "base": base,
+            "branch": "relay/1-0-0",
+            "worktree": wt.display().to_string(),
+        });
+        assert_eq!(
+            stop_summary("relay-1-0-0", &run),
+            "Stopped relay-1-0-0. It had changed nothing yet."
+        );
+
+        std::fs::write(wt.join("wip.txt"), "dirty\n").unwrap();
+        assert_eq!(
+            stop_summary("relay-1-0-0", &run),
+            format!(
+                "Stopped relay-1-0-0. Its work is in the worktree {}, not committed yet; Continue takes it along.",
+                wt.display()
+            )
+        );
+
+        git(&wt, &["add", "wip.txt"]);
+        git(&wt, &["commit", "-q", "-m", "saved"]);
+        assert_eq!(
+            stop_summary("relay-1-0-0", &run),
+            format!(
+                "Stopped relay-1-0-0. Its work is kept on relay/1-0-0 ({}).",
+                wt.display()
+            )
+        );
     }
 }

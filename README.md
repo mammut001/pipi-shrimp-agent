@@ -29,7 +29,7 @@ worktree. After each one it runs your check, and the next agent takes over when 
 pipishrimp relay "<task>"  # picks agents and runs detached; follow with relay-wait <id>
 pipishrimp agents          # which agents are installed
 pipishrimp relay "fix the failing test in calc.py" --chain agy,claude --accept "python3 check.py"
-git merge relay/<n>        # relay prints this line when the check passes
+git merge --no-edit relay/<n>  # relay prints this line when the check passes
 ```
 
 To let Claude Code, Codex or Cursor do this for you, run `pipishrimp skill install` once per machine. Then "let relay

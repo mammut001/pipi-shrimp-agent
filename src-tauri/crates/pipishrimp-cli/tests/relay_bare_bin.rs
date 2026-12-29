@@ -543,7 +543,7 @@ fn detached_stop_and_stdin_pipe() {
     let (scode, sout, serr) = e.run(&["relay-stop", &id]);
     assert_eq!(scode, 0, "stdout:\n{sout}\nstderr:\n{serr}");
     assert!(
-        sout.contains(&format!("Stopped {id}. Its work is kept on relay/")),
+        sout.contains(&format!("Stopped {id}. It had changed nothing yet.")),
         "{sout}"
     );
     assert!(
@@ -1303,7 +1303,10 @@ fn an_ending_with_a_merge_line_says_what_to_do_when_it_conflicts() {
         let mut args = vec!["relay", "fix state.txt", "--chain", "agy", "--foreground"];
         args.extend(accept);
         let (_, out, err) = e.run(&args);
-        assert!(out.contains("git merge "), "stdout:\n{out}\nstderr:\n{err}");
+        assert!(
+            out.contains("git merge --no-edit "),
+            "stdout:\n{out}\nstderr:\n{err}"
+        );
         let id = find_id(&out);
         assert!(
             out.contains(&format!(

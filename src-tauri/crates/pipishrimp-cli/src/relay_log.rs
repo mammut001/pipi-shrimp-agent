@@ -240,6 +240,11 @@ impl RunLog {
         continue_command(&self.run)
     }
 
+    /// ` --accept-timeout <2x>` when the last stage's check stopped at its limit.
+    pub(crate) fn accept_timeout_flag(&self) -> Option<String> {
+        accept_timeout_flag(&self.run)
+    }
+
     /// Twice the stage limit, when the last recorded stage was stopped at it.
     pub fn longer_stage_timeout(&self) -> Option<u64> {
         let last = self.run["stages"].as_array()?.last()?;
@@ -866,6 +871,16 @@ pub(crate) fn alive(run: &Value) -> Option<bool> {
     pid_alive(run)
 }
 
+/// ` --accept-timeout <2x>` when the last stage's check stopped at its limit.
+pub(crate) fn accept_timeout_flag(run: &Value) -> Option<String> {
+    run["stages"]
+        .as_array()
+        .and_then(|s| s.last())
+        .filter(|last| last["accept_timed_out"].as_bool() == Some(true))
+        .and_then(|_| run["accept_timeout"].as_u64())
+        .map(|secs| format!(" --accept-timeout {}", secs.max(1).saturating_mul(2)))
+}
+
 /// Format the `Continue:  pipishrimp relay --resume ...` line for `run`.
 pub(crate) fn continue_command(run: &Value) -> Option<String> {
     let id = run["id"].as_str()?;
@@ -881,8 +896,9 @@ pub(crate) fn continue_command(run: &Value) -> Option<String> {
         .and_then(|_| run["stage_timeout"].as_u64())
         .map(|secs| format!(" --stage-timeout {}", secs.max(1).saturating_mul(2)))
         .unwrap_or_default();
+    let longer_accept = accept_timeout_flag(run).unwrap_or_default();
     Some(format!(
-        "Continue:  pipishrimp relay --resume {id}{detach}{longer}"
+        "Continue:  pipishrimp relay --resume {id}{detach}{longer}{longer_accept}"
     ))
 }
 
@@ -1549,6 +1565,41 @@ mod tests {
         assert_eq!(
             continue_command(&det).as_deref(),
             Some("Continue:  pipishrimp relay --resume relay-2-0-0 --detach --stage-timeout 600")
+        );
+    }
+
+    #[test]
+    fn continue_command_adds_accept_timeout_when_last_check_timed_out() {
+        let run = json!({
+            "id": "relay-3-0-0",
+            "detached": true,
+            "stage_timeout": 300,
+            "accept_timeout": 120,
+            "stages": [{ "timed_out": true, "accept_timed_out": true }],
+        });
+        assert_eq!(
+            continue_command(&run).as_deref(),
+            Some(
+                "Continue:  pipishrimp relay --resume relay-3-0-0 --detach --stage-timeout 600 --accept-timeout 240"
+            )
+        );
+        assert_eq!(
+            accept_timeout_flag(&run).as_deref(),
+            Some(" --accept-timeout 240")
+        );
+
+        let cleared = json!({
+            "id": "relay-3-0-0",
+            "accept_timeout": 120,
+            "stages": [
+                { "accept_timed_out": true },
+                { "accept_timed_out": false },
+            ],
+        });
+        assert_eq!(accept_timeout_flag(&cleared), None);
+        assert_eq!(
+            continue_command(&cleared).as_deref(),
+            Some("Continue:  pipishrimp relay --resume relay-3-0-0")
         );
     }
 

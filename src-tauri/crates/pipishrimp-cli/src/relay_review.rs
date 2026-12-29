@@ -1015,7 +1015,10 @@ mod tests {
         );
         let (code, text) = s.run_and_stop();
         assert_eq!(code, 130, "{text}");
-        assert!(text.contains("to take that work: git merge "), "{text}");
+        assert!(
+            text.contains("to take that work: git merge --no-edit "),
+            "{text}"
+        );
         let (code, text) = s.resume();
         assert_eq!(code, 0, "{text}");
         let prompt = s.noted("agy.3");
