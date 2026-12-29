@@ -442,8 +442,10 @@ fn changes_already_in(repo: &Path, base: &str, branch: &str, target: &str) -> bo
     ) else {
         return false;
     };
-    let changed: std::collections::HashSet<&str> =
-        relay_changed.split('\0').filter(|s| !s.is_empty()).collect();
+    let changed: std::collections::HashSet<&str> = relay_changed
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .collect();
     if changed.is_empty() {
         return false;
     }

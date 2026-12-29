@@ -664,11 +664,7 @@ fn record_usage_messages(run: &Value, msgs: &mut HashMap<String, String>) {
         let Some(agent) = s["agent"].as_str().filter(|a| !a.is_empty()) else {
             continue;
         };
-        if let Some(model) = s["model"]
-            .as_str()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-        {
+        if let Some(model) = s["model"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
             record(&format!("{agent}:{model}"), msg);
         }
         record(agent, msg);
@@ -1667,10 +1663,26 @@ pub(crate) fn new_file_missing(repo: &Path, rev: &str, conflict: &OpenConflict) 
     tree_has_oid(repo, rev, oid) == Some(false)
 }
 
-/// True when `conflict.path` has the same blob (or is absent) on both `refs/heads/<branch>` and
-/// `relay_rev`.
+/// True when the user has settled `conflict` on their branch: it contains `relay_rev` (relay's
+/// work was merged), or has the same file (or none) at that path. Equal files say nothing when
+/// relay had deleted the file: the user's version was put back for the agent. Markers are never
+/// settled this way, they are still in the file.
 pub(crate) fn settled_with_branch(repo: &Path, relay_rev: &str, conflict: &OpenConflict) -> bool {
+    if conflict.kind == ConflictKind::Markers {
+        return false;
+    }
     let branch_ref = format!("refs/heads/{}", conflict.branch);
+    if git_ok_no_optional_locks(
+        repo,
+        &["merge-base", "--is-ancestor", relay_rev, &branch_ref],
+    )
+    .is_some()
+    {
+        return true;
+    }
+    if conflict.kind == ConflictKind::DeletedHere {
+        return false;
+    }
     let Some(user_state) = path_oid_state(repo, &branch_ref, &conflict.path) else {
         return false;
     };
@@ -2169,5 +2181,47 @@ mod tests {
             classify_conflict(dir.path(), "one.txt", &new_one_sided, 2),
             Some(ConflictKind::Unplaced)
         );
+    }
+
+    #[test]
+    fn a_conflict_is_settled_by_a_merge_or_equal_files_but_not_by_a_version_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        git(&["checkout", "-qb", "relay/x"]);
+        std::fs::write(repo.join("b.txt"), "relay\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "relay"]);
+
+        let conflict = |kind: ConflictKind| OpenConflict {
+            path: "a.txt".into(),
+            kind,
+            branch: "main".into(),
+            left: None,
+            own_markers: 0,
+            from_theirs: false,
+        };
+        // `a.txt` is the same on both branches, `main` does not have relay's commit.
+        let settled = |kind| settled_with_branch(repo, "relay/x", &conflict(kind));
+        assert!(settled(ConflictKind::BothChanged));
+        assert!(!settled(ConflictKind::DeletedHere));
+        assert!(!settled(ConflictKind::Markers));
+
+        git(&["checkout", "-q", "main"]);
+        git(&["merge", "-q", "--no-edit", "relay/x"]);
+        assert!(settled(ConflictKind::DeletedHere));
+        assert!(!settled(ConflictKind::Markers));
     }
 }

@@ -798,6 +798,7 @@ fn followup_on_accepted_run_carries_work_prompt_and_caution() {
         )),
         "{out1}"
     );
+    assert!(!out1.contains("removes the earlier rounds"), "{out1}");
 
     // Plain --resume without a text still refuses an accepted run and teaches the follow-up.
     let (rcode, rout, rerr) = e.run(&["relay", "--resume", &id1]);
@@ -846,6 +847,12 @@ fn followup_on_accepted_run_carries_work_prompt_and_caution() {
     assert!(
         out2.contains(&format!(
             "Change it:  pipishrimp relay --resume {id2} \"<what is still wrong>\""
+        )),
+        "{out2}"
+    );
+    assert!(
+        out2.contains(&format!(
+            "After merging:  pipishrimp relay-clean {id2} --yes\n(that relay-clean also removes the earlier rounds)\n"
         )),
         "{out2}"
     );

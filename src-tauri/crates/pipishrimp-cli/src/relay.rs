@@ -2173,6 +2173,13 @@ fn note_after_merge<W: Write>(w: &mut W, log: &Option<RunLog>) {
     }
 }
 
+/// After the clean-up command of a run that went on from another one.
+fn note_clean_takes_all<W: Write>(w: &mut W, log: &Option<RunLog>, went_on: bool) {
+    if went_on && log.as_ref().and_then(RunLog::id).is_some() {
+        let _ = writeln!(w, "(that relay-clean also removes the earlier rounds)");
+    }
+}
+
 /// After the merge line (or where it would be) on endings that leave work on a branch.
 fn note_change_it<W: Write>(w: &mut W, log: &Option<RunLog>) {
     if let Some(id) = log.as_ref().and_then(|log| log.id()) {
@@ -4024,6 +4031,7 @@ fn run_inner_with_resume<W: Write>(
     let mut after_review: Option<usize> = None;
     // The work the check passed on before it was last reviewed.
     let mut accepted_commit: Option<String> = None;
+    let went_on = resume.is_some();
     if let Some(plan) = resume {
         if accepted_without_agent {
             // Who a review's findings go to is told what the last agent did.
@@ -5844,6 +5852,7 @@ fn run_inner_with_resume<W: Write>(
                     w,
                     "{label} git merge --no-edit {branch} && pipishrimp relay-clean {id} --yes"
                 );
+                note_clean_takes_all(w, &log, went_on);
             } else {
                 let _ = writeln!(w, "{label} git merge --no-edit {branch}");
             }
@@ -6013,6 +6022,7 @@ fn run_inner_with_resume<W: Write>(
             );
         }
         note_after_merge(w, &log);
+        note_clean_takes_all(w, &log, went_on);
         note_change_it(w, &log);
         note_unsigned(w, &wt);
         note_merge_target(
