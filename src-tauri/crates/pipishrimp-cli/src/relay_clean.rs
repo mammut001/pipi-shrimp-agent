@@ -15,8 +15,7 @@ use pipishrimp_core::external::{worktree_place, GIT_REPO_VARS};
 use serde_json::Value;
 
 use crate::relay_log::{
-    ago, alive, continued_as, is_interrupted, pick_run, runs, still_running, try_runs,
-    write_private, RunPick,
+    ago, alive, is_interrupted, pick_run, runs, still_running, try_runs, write_private, RunPick,
 };
 use crate::relay_remote::sh_quote;
 
@@ -1253,9 +1252,9 @@ fn report_in<W: Write>(
             continue;
         };
         let base = r["base"].as_str().unwrap_or("");
-        if let Some(note) =
-            inside_worktree_note(&repo, r, p, cwd, None, continued_as(all, r).is_some())
-        {
+        // `continued_as` is silent about an accepted run.
+        let has_later_round = all.iter().any(|x| x["resumed_from"] == r["id"]);
+        if let Some(note) = inside_worktree_note(&repo, r, p, cwd, None, has_later_round) {
             let _ = writeln!(w, "{note}");
             inside_ids.push(&p.id);
             continue;
