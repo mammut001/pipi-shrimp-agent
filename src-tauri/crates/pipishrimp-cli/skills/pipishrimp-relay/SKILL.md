@@ -1,8 +1,8 @@
 ---
 name: pipishrimp-relay
 description: >-
-  Hand a coding task to other coding agents (agy, cursor-agent, grok, claude) with one command, `pipishrimp relay`.
-  Use when the user says "let relay do it" or "let agy / cursor-agent / grok write it", or wants a coding task
+  Hand a coding task to other coding agents (agy, cursor-agent, grok, codex, claude) with one command, `pipishrimp relay`.
+  Use when the user says "let relay do it" or "let agy / cursor-agent / grok / codex write it", or wants a coding task
   delegated or run unattended. Only the task text is needed; there are no flags to learn.
 ---
 <!-- pipishrimp-managed: this file is installed and replaced by `pipishrimp skill install` -->
@@ -42,6 +42,8 @@ commits before the check, so compare with `$RELAY_BASE`, not with HEAD.
 ## Only when needed
 - The user names an agent or model: `--chain agy` or `--chain agy:<model>,cursor-agent`. With both `--chain` and
   `--accept`, also add `--detach`.
+- `codex` works in its sandbox, without network: give it installed packages with `--link`; a task that needs the network
+  goes to another agent. Do not change the user's Codex settings.
 - The check needs installed packages: `--link node_modules` (this links the user's real folder).
 - To stop one: `pipishrimp relay-stop <id>`, then `pipishrimp relay-clean <id> --yes`.
 - Your sandbox ends background processes: `--foreground`.

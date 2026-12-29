@@ -1,14 +1,15 @@
 //! Default chain picking and input guards for bare `pipishrimp relay` calls.
 
 use crate::{relay, relay_log};
-use pipishrimp_core::external::{scan, Found};
+use pipishrimp_core::external::{clean_command, scan, Found};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-pub const FALLBACK_ORDER: &[&str] = &["agy", "cursor-agent", "grok", "claude"];
+pub const FALLBACK_ORDER: &[&str] = &["agy", "cursor-agent", "grok", "codex", "claude"];
 pub const SOURCE_HERE: &str = "your last run here";
 pub const SOURCE_OTHER: &str = "your last run in another repository";
 pub const SOURCE_INSTALLED: &str = "installed";
@@ -16,11 +17,87 @@ pub const NO_TASK_MSG: &str =
     "no task given. Type: pipishrimp relay \"<task>\"   or: pipishrimp relay - < task.md";
 pub const NESTED_MSG: &str =
     "you are already working inside a relay run. Do the task yourself in this directory.";
+pub const CODEX_NOT_SIGNED_IN_NOTE: &str =
+    "note: codex is installed but not signed in, so it comes last (sign in with: codex login)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickedAgent {
     pub spec: String,
     pub source: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CodexUnusable {
+    NotSignedIn,
+    NoAnswer,
+    FailedLastRun,
+    BadConfig(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoginCheck {
+    SignedIn,
+    NotSignedIn,
+    NoAnswer,
+    BadConfig(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CodexStatus {
+    SignedIn,
+    Unusable(CodexUnusable),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexRecent {
+    None,
+    Normal,
+    SignInFailed { ended_at: Option<i64> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickedChain {
+    pub agents: Vec<PickedAgent>,
+    pub codex_note: Option<String>,
+}
+
+impl PickedChain {
+    pub fn codex_note(&self) -> Option<&str> {
+        self.codex_note.as_deref()
+    }
+}
+
+fn format_codex_note(
+    unusable: &CodexUnusable,
+    in_chain: bool,
+    only_agent: bool,
+    has_api_key: bool,
+) -> String {
+    let reason = match unusable {
+        CodexUnusable::NotSignedIn => "is installed but not signed in",
+        CodexUnusable::NoAnswer => "did not answer \"codex login status\"",
+        CodexUnusable::FailedLastRun => "could not sign in at its last run",
+        CodexUnusable::BadConfig(_) => "cannot load its settings",
+    };
+    let place = if only_agent {
+        ""
+    } else if in_chain {
+        ", so it comes last"
+    } else {
+        ", so it is left out"
+    };
+    let remedy = match unusable {
+        CodexUnusable::NoAnswer => String::new(),
+        CodexUnusable::BadConfig(detail) => format!(" ({detail})"),
+        CodexUnusable::NotSignedIn | CodexUnusable::FailedLastRun => {
+            if has_api_key {
+                " (correct or unset CODEX_API_KEY)".to_string()
+            } else {
+                " (sign in with: codex login)".to_string()
+            }
+        }
+    };
+    format!("note: codex {reason}{place}{remedy}")
 }
 
 fn chain_binary(spec: &str) -> &str {
@@ -56,16 +133,191 @@ fn exhausted_agents(all: &[Value], now_secs: i64) -> HashSet<String> {
     })
 }
 
+fn run_time(run: &Value) -> Option<i64> {
+    run["ended"].as_i64().or_else(|| run["started"].as_i64())
+}
+
+fn within_last_day(run: &Value, now_secs: i64) -> bool {
+    run_time(run).is_some_and(|t| now_secs.saturating_sub(t) < 24 * 3600)
+}
+
 /// For each agent binary, whether its newest recorded stage has `needs_sign_in: true`
 /// and is less than 24 hours old (by the end of its run, else its start).
 fn signed_out_agents(all: &[Value], now_secs: i64) -> HashSet<String> {
     newest_stage_says(all, |run, stage| {
-        stage["needs_sign_in"].as_bool() == Some(true)
-            && run["ended"]
-                .as_i64()
-                .or_else(|| run["started"].as_i64())
-                .is_some_and(|t| now_secs.saturating_sub(t) < 24 * 3600)
+        stage["needs_sign_in"].as_bool() == Some(true) && within_last_day(run, now_secs)
     })
+}
+
+fn stage_ended_normally(stage: &Value) -> bool {
+    stage["exit"].as_i64() == Some(0)
+        && stage["timed_out"].as_bool() != Some(true)
+        && stage["stalled"].as_bool() != Some(true)
+        && stage["ended_early"].as_bool() != Some(true)
+        && stage["result_error"].as_bool() != Some(true)
+        && stage["interrupted"].as_bool() != Some(true)
+        && stage["needs_sign_in"].as_bool() != Some(true)
+}
+
+/// Inspect the newest relevant `codex` stage in runs of the last 24 hours.
+/// When `has_api_key` is true, only sign-in failures marked `"codex_api_key": true` count;
+/// otherwise only unmarked sign-in failures count.
+fn codex_recent_stage(all: &[Value], now_secs: i64, has_api_key: bool) -> CodexRecent {
+    for run in all {
+        if !within_last_day(run, now_secs) {
+            continue;
+        }
+        for stage in run["stages"].as_array().into_iter().flatten().rev() {
+            if stage["agent"].as_str() != Some("codex") {
+                continue;
+            }
+            if stage["needs_sign_in"].as_bool() == Some(true) {
+                let with_api_key = stage["codex_api_key"].as_bool() == Some(true);
+                if with_api_key == has_api_key {
+                    return CodexRecent::SignInFailed {
+                        ended_at: stage["ended_at"].as_i64().or_else(|| run_time(run)),
+                    };
+                }
+                continue;
+            }
+            if stage_ended_normally(stage) {
+                return CodexRecent::Normal;
+            }
+        }
+    }
+    CodexRecent::None
+}
+
+pub(crate) fn codex_api_key_set() -> bool {
+    std::env::var_os("CODEX_API_KEY").is_some_and(|v| !v.is_empty())
+}
+
+fn codex_home() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::tui::cwd::home_dir().map(|h| h.join(".codex")))
+}
+
+/// True when `auth.json` in `codex_home` does not exist (credentials stored outside a file,
+/// such as the keyring), or exists and its modification time (in whole Unix seconds) is
+/// strictly after `ended_secs`. Never opens the file.
+fn auth_modified_after_or_absent(codex_home: Option<&Path>, ended_secs: Option<i64>) -> bool {
+    let Some(dir) = codex_home else {
+        return false;
+    };
+    let meta = match std::fs::metadata(dir.join("auth.json")) {
+        Ok(m) => m,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let Some(ended) = ended_secs else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    match mtime.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok().is_some_and(|t| t > ended),
+        Err(_) => false,
+    }
+}
+
+/// True when `config.toml` in `codex_home` sets a top-level `model_provider` to something other
+/// than `"openai"`. Stops at the first `[table]` header.
+fn codex_has_custom_provider(codex_home: Option<&Path>) -> bool {
+    let Some(dir) = codex_home else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join("config.toml")) else {
+        return false;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            return false;
+        }
+        let Some(rest) = line.strip_prefix("model_provider") else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let value = if let Some(after_q) = rest.strip_prefix('"') {
+            after_q.split_once('"').map(|(v, _)| v)
+        } else if let Some(after_q) = rest.strip_prefix('\'') {
+            after_q.split_once('\'').map(|(v, _)| v)
+        } else {
+            None
+        };
+        if let Some(v) = value {
+            return !v.trim().is_empty() && v != "openai";
+        }
+    }
+    false
+}
+
+fn codex_status(
+    has_api_key: bool,
+    codex_home: Option<&Path>,
+    all: &[Value],
+    now_secs: i64,
+    path: &Path,
+    login_check: impl FnOnce(&Path) -> LoginCheck,
+) -> CodexStatus {
+    let recent = codex_recent_stage(all, now_secs, has_api_key);
+    if has_api_key {
+        return match recent {
+            CodexRecent::SignInFailed { .. } => CodexStatus::Unusable(CodexUnusable::FailedLastRun),
+            CodexRecent::None | CodexRecent::Normal => CodexStatus::SignedIn,
+        };
+    }
+    if recent == CodexRecent::Normal {
+        return CodexStatus::SignedIn;
+    }
+    if codex_has_custom_provider(codex_home) {
+        if let LoginCheck::BadConfig(detail) = login_check(path) {
+            return CodexStatus::Unusable(CodexUnusable::BadConfig(detail));
+        }
+        return match recent {
+            CodexRecent::SignInFailed { .. } => CodexStatus::Unusable(CodexUnusable::FailedLastRun),
+            CodexRecent::None | CodexRecent::Normal => CodexStatus::SignedIn,
+        };
+    }
+    match login_check(path) {
+        LoginCheck::BadConfig(detail) => CodexStatus::Unusable(CodexUnusable::BadConfig(detail)),
+        LoginCheck::NotSignedIn => CodexStatus::Unusable(CodexUnusable::NotSignedIn),
+        LoginCheck::NoAnswer => CodexStatus::Unusable(CodexUnusable::NoAnswer),
+        LoginCheck::SignedIn => match recent {
+            CodexRecent::SignInFailed { ended_at }
+                if !auth_modified_after_or_absent(codex_home, ended_at) =>
+            {
+                CodexStatus::Unusable(CodexUnusable::FailedLastRun)
+            }
+            _ => CodexStatus::SignedIn,
+        },
+    }
+}
+
+/// Sort key for candidate ordering: normal agents first (0), other set-aside agents next (1),
+/// and a Codex known not to be signed in last (2).
+fn candidate_rank(
+    bin: &str,
+    exhausted: &HashSet<String>,
+    signed_out: &HashSet<String>,
+    codex_state: Option<&CodexStatus>,
+) -> u8 {
+    if bin == "codex" {
+        return match codex_state {
+            Some(CodexStatus::Unusable(_)) => 2,
+            Some(CodexStatus::SignedIn) => u8::from(exhausted.contains(bin)),
+            None => u8::from(exhausted.contains(bin) || signed_out.contains(bin)),
+        };
+    }
+    u8::from(exhausted.contains(bin) || signed_out.contains(bin))
 }
 
 /// The agents whose newest recorded stage (in `all`, newest run first) meets `says`.
@@ -87,16 +339,10 @@ fn newest_stage_says(all: &[Value], says: impl Fn(&Value, &Value) -> bool) -> Ha
         .collect()
 }
 
-/// Agents out of usage or not signed in, which `pick_chain` puts last.
-fn set_aside_agents(all: &[Value], now_secs: i64) -> HashSet<String> {
-    let mut out = exhausted_agents(all, now_secs);
-    out.extend(signed_out_agents(all, now_secs));
-    out
-}
-
 /// The next installed agent in `pick_chain`'s order whose binary is not in `tried` and that is
 /// neither recorded as out of usage (with a future `resets_at`) nor marked out of usage by
-/// `is_exhausted`. Agents recently recorded as not signed in stay last, not left out.
+/// `is_exhausted`. Agents recently recorded as not signed in stay last, not left out; `codex` is
+/// left out when it is not usable by the rules of `pick_chain`.
 pub fn next_agent(
     path_var: &OsStr,
     log_root: Option<&Path>,
@@ -105,31 +351,135 @@ pub fn next_agent(
     is_exhausted: impl Fn(&str) -> bool,
     now_secs: i64,
 ) -> Option<PickedAgent> {
+    let home = codex_home();
+    next_agent_inner(
+        path_var,
+        log_root,
+        repo,
+        tried,
+        is_exhausted,
+        now_secs,
+        codex_api_key_set(),
+        home.as_deref(),
+        |path| codex_signed_in_at(path, LOGIN_CHECK_TIMEOUT),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn next_agent_inner(
+    path_var: &OsStr,
+    log_root: Option<&Path>,
+    repo: &Path,
+    tried: &[&str],
+    is_exhausted: impl Fn(&str) -> bool,
+    now_secs: i64,
+    has_codex_api_key: bool,
+    codex_home: Option<&Path>,
+    mut codex_usable: impl FnMut(&Path) -> LoginCheck,
+) -> Option<PickedAgent> {
     let found = scan(path_var);
     let all = log_root.map(relay_log::runs).unwrap_or_default();
     let exhausted = exhausted_agents(&all, now_secs);
-    ordered_candidates(&found, &all, repo, now_secs)
-        .into_iter()
-        .find(|p| {
-            let bin = chain_binary(&p.spec);
-            !tried.contains(&bin) && !exhausted.contains(bin) && !is_exhausted(&p.spec)
-        })
+    let signed_out = signed_out_agents(&all, now_secs);
+    let mut candidates = candidates_in_order(&found, &all, repo);
+    candidates.sort_by_key(|p| {
+        candidate_rank(
+            chain_binary(&p.spec),
+            &exhausted,
+            &signed_out,
+            Some(&CodexStatus::SignedIn),
+        )
+    });
+    candidates.into_iter().find(|p| {
+        let bin = chain_binary(&p.spec);
+        if tried.contains(&bin) || exhausted.contains(bin) || is_exhausted(&p.spec) {
+            return false;
+        }
+        bin != "codex"
+            || found.iter().any(|f| {
+                f.agent.binary == "codex"
+                    && f.agent.unattended.is_some()
+                    && codex_status(
+                        has_codex_api_key,
+                        codex_home,
+                        &all,
+                        now_secs,
+                        &f.path,
+                        &mut codex_usable,
+                    ) == CodexStatus::SignedIn
+            })
+    })
 }
 
-/// Ordered candidate agents for `pick_chain` and `next_agent`:
+const LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOGIN_CHECK_STDERR_LIMIT: u64 = 16 * 1024;
+const BAD_CONFIG_CHARS: usize = 160;
+
+fn bad_config_detail(stderr: &str) -> Option<String> {
+    let clean = crate::relay::printable(stderr);
+    let (line, after_mark) = clean.lines().find_map(|l| {
+        l.split_once("Error loading config")
+            .map(|(_, rest)| (l, rest))
+    })?;
+    let raw = after_mark.split_once(": ").map_or(line, |(_, rest)| rest);
+    let detail = relay_log::one_line(raw, BAD_CONFIG_CHARS);
+    if detail.is_empty() {
+        Some(relay_log::one_line(line, BAD_CONFIG_CHARS))
+    } else {
+        Some(detail)
+    }
+}
+
+/// Result of running `codex login status` within `limit`. Stdin is closed, stdout is discarded,
+/// and stderr is read (up to a few KB) only after the program exits: exit 0 is `SignedIn`, a
+/// non-zero exit whose stderr contains `Error loading config` is `BadConfig`, any other non-zero
+/// exit is `NotSignedIn`, and a start failure, wait error, or time-out is `NoAnswer`.
+fn codex_signed_in_at(path: &Path, limit: Duration) -> LoginCheck {
+    let mut command = clean_command(path);
+    command
+        .args(["login", "status"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = command.spawn() else {
+        return LoginCheck::NoAnswer;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return LoginCheck::SignedIn;
+                }
+                let mut err = Vec::new();
+                if let Some(stderr) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = stderr.take(LOGIN_CHECK_STDERR_LIMIT).read_to_end(&mut err);
+                }
+                let text = String::from_utf8_lossy(&err);
+                return match bad_config_detail(&text) {
+                    Some(detail) => LoginCheck::BadConfig(detail),
+                    None => LoginCheck::NotSignedIn,
+                };
+            }
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return LoginCheck::NoAnswer;
+            }
+        }
+    }
+}
+
+/// Agents that can be started, in order of preference:
 /// 1. newest qualifying run of this repository
 /// 2. newest qualifying run in any repository in the same data directory
 /// 3. installed agents with an unattended mode in `FALLBACK_ORDER`
 ///
-/// Keeps the first entry per binary, drops entries not on PATH or refused by `resolve_chain`,
-/// and moves agents whose newest stage is out of usage with a future `resets_at`, or failed
-/// less than 24 hours ago because the agent was not signed in, to the end.
-fn ordered_candidates(
-    found: &[Found],
-    all: &[Value],
-    repo: &Path,
-    now_secs: i64,
-) -> Vec<PickedAgent> {
+/// Keeps the first entry per binary and drops entries not on PATH or refused by `resolve_chain`.
+fn candidates_in_order(found: &[Found], all: &[Value], repo: &Path) -> Vec<PickedAgent> {
     let mut here = relay_log::Here::new(repo);
 
     let mut raw: Vec<PickedAgent> = Vec::new();
@@ -174,30 +524,141 @@ fn ordered_candidates(
             candidates.push(entry);
         }
     }
-
-    let set_aside = set_aside_agents(all, now_secs);
-    candidates.sort_by_key(|p| set_aside.contains(chain_binary(&p.spec)));
     candidates
 }
 
-/// Choose up to two agents when `--chain` is omitted, using `ordered_candidates`.
+/// Choose up to two agents when `--chain` is omitted:
+/// 1. newest qualifying run of this repository
+/// 2. newest qualifying run in any repository in the same data directory
+/// 3. installed agents with an unattended mode in `FALLBACK_ORDER`
+///
+/// Keeps the first entry per binary, drops entries not on PATH or refused by `resolve_chain`,
+/// moves agents whose newest stage is out of usage with a future `resets_at`, or failed less
+/// than 24 hours ago because the agent was not signed in, to the end. If `codex` would be in
+/// the first two were it signed in, checks whether it is signed in (`CODEX_API_KEY`, a recent
+/// normal `codex` stage after the last sign-in failure, or `codex login status`): if signed in,
+/// it keeps its normal place regardless of an older sign-in failure; if not, it moves behind
+/// every other installed agent (including set-aside ones). Takes the first two.
 pub fn pick_chain(
     path_var: &OsStr,
     log_root: Option<&Path>,
     repo: &Path,
     now_secs: i64,
 ) -> Result<Vec<PickedAgent>, String> {
+    pick_chain_with_note(path_var, log_root, repo, now_secs).map(|picked| picked.agents)
+}
+
+/// Like [`pick_chain`], also returning a note when `codex` could not be used.
+pub fn pick_chain_with_note(
+    path_var: &OsStr,
+    log_root: Option<&Path>,
+    repo: &Path,
+    now_secs: i64,
+) -> Result<PickedChain, String> {
+    let home = codex_home();
+    pick_chain_inner(
+        path_var,
+        log_root,
+        repo,
+        now_secs,
+        codex_api_key_set(),
+        home.as_deref(),
+        |path| codex_signed_in_at(path, LOGIN_CHECK_TIMEOUT),
+    )
+}
+
+/// Check that at least one agent is available for an automatic chain without asking `codex`
+/// about its login status. Used before detaching so the login check runs only once per run.
+pub fn ensure_any_agent(
+    path_var: &OsStr,
+    log_root: Option<&Path>,
+    repo: &Path,
+    now_secs: i64,
+) -> Result<(), String> {
+    pick_chain_inner(path_var, log_root, repo, now_secs, false, None, |_| {
+        LoginCheck::SignedIn
+    })
+    .map(|_| ())
+}
+
+fn pick_chain_inner(
+    path_var: &OsStr,
+    log_root: Option<&Path>,
+    repo: &Path,
+    now_secs: i64,
+    has_codex_api_key: bool,
+    codex_home: Option<&Path>,
+    codex_usable: impl FnOnce(&Path) -> LoginCheck,
+) -> Result<PickedChain, String> {
     let found = scan(path_var);
     let all = log_root.map(relay_log::runs).unwrap_or_default();
-    let mut candidates = ordered_candidates(&found, &all, repo, now_secs);
+    let mut candidates = candidates_in_order(&found, &all, repo);
     if candidates.is_empty() {
         return Err(format!(
             "none of the agents it can start is on PATH ({}). Install one, sign in to it, and run the same command again.",
             FALLBACK_ORDER.join(", ")
         ));
     }
+
+    let exhausted = exhausted_agents(&all, now_secs);
+    let signed_out = signed_out_agents(&all, now_secs);
+    // Order as if codex were signed in so a newer login overrides an older sign-in failure.
+    candidates.sort_by_key(|p| {
+        candidate_rank(
+            chain_binary(&p.spec),
+            &exhausted,
+            &signed_out,
+            Some(&CodexStatus::SignedIn),
+        )
+    });
+    let mut codex_state: Option<CodexStatus> = None;
+    if candidates
+        .iter()
+        .take(2)
+        .any(|p| chain_binary(&p.spec) == "codex")
+    {
+        if let Some(codex) = found
+            .iter()
+            .find(|f| f.agent.binary == "codex" && f.agent.unattended.is_some())
+        {
+            codex_state = Some(codex_status(
+                has_codex_api_key,
+                codex_home,
+                &all,
+                now_secs,
+                &codex.path,
+                codex_usable,
+            ));
+        }
+    }
+    if codex_state != Some(CodexStatus::SignedIn) {
+        candidates.sort_by_key(|p| {
+            candidate_rank(
+                chain_binary(&p.spec),
+                &exhausted,
+                &signed_out,
+                codex_state.as_ref(),
+            )
+        });
+    }
     candidates.truncate(2);
-    Ok(candidates)
+    let codex_note = match codex_state {
+        Some(CodexStatus::Unusable(ref unusable)) => {
+            let in_chain = candidates.iter().any(|p| chain_binary(&p.spec) == "codex");
+            let only_agent = in_chain && candidates.len() == 1;
+            Some(format_codex_note(
+                unusable,
+                in_chain,
+                only_agent,
+                has_codex_api_key,
+            ))
+        }
+        _ => None,
+    };
+    Ok(PickedChain {
+        agents: candidates,
+        codex_note,
+    })
 }
 
 pub fn format_picked(picked: &[PickedAgent]) -> String {
@@ -614,7 +1075,1298 @@ mod tests {
         let err = pick_chain(empty_bin.path().as_os_str(), None, repo.path(), 1000).unwrap_err();
         assert_eq!(
             err,
-            "none of the agents it can start is on PATH (agy, cursor-agent, grok, claude). Install one, sign in to it, and run the same command again."
+            "none of the agents it can start is on PATH (agy, cursor-agent, grok, codex, claude). Install one, sign in to it, and run the same command again."
+        );
+        assert_eq!(
+            ensure_any_agent(empty_bin.path().as_os_str(), None, repo.path(), 1000).unwrap_err(),
+            err
+        );
+    }
+
+    #[test]
+    fn codex_login_status_moves_signed_out_codex_to_end_and_asks_only_when_needed() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let codex_dir = tempfile::tempdir().unwrap();
+        let calls = rec.path().join("calls");
+        let codex = bin.path().join("codex");
+        std::fs::write(
+            &codex,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = login ] && [ \"$2\" = status ]; then exit 1; fi\nexit 0\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake_agent(bin.path(), "claude");
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+
+        // `ensure_any_agent` does not ask codex about its login status.
+        assert!(ensure_any_agent(bin.path().as_os_str(), None, repo.path(), 1000).is_ok());
+        assert!(!calls.exists());
+
+        // Signed-out codex moves behind claude and is asked once.
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(codex_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(picked.codex_note(), Some(CODEX_NOT_SIGNED_IN_NOTE));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+
+        // Signed-in codex stays ahead of claude and is asked once.
+        std::fs::write(
+            &codex,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = login ] && [ \"$2\" = status ]; then exit 0; fi\nexit 1\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&calls);
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(codex_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+
+        // Point 1: exit 0 after a recent sign-in failure counts only when auth.json was modified
+        // after that stage ended (falling back to the run's end).
+        std::fs::write(codex_dir.path().join("auth.json"), "{}").unwrap();
+        let auth_mtime = i64::try_from(
+            std::fs::metadata(codex_dir.path().join("auth.json"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let now = auth_mtime + 20;
+
+        let logs_newer_auth = tempfile::tempdir().unwrap();
+        write_run(
+            logs_newer_auth.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": auth_mtime - 20, "ended": auth_mtime - 10,
+                "finished": true, "accepted": false, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "needs_sign_in": true }],
+            }),
+        );
+        let _ = std::fs::remove_file(&calls);
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_newer_auth.path()),
+            repo.path(),
+            now,
+            false,
+            Some(codex_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+
+        // auth.json NOT modified after the failed run ended: exit 0 does not override the failure.
+        let logs = tempfile::tempdir().unwrap();
+        write_run(
+            logs.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": auth_mtime - 10, "ended": auth_mtime,
+                "finished": true, "accepted": false, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "needs_sign_in": true }],
+            }),
+        );
+        let _ = std::fs::remove_file(&calls);
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs.path()),
+            repo.path(),
+            now,
+            false,
+            Some(codex_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(
+            picked.codex_note(),
+            Some(
+                "note: codex could not sign in at its last run, so it comes last (sign in with: codex login)"
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+        let next = next_agent_inner(
+            bin.path().as_os_str(),
+            Some(logs.path()),
+            repo.path(),
+            &[],
+            |_| false,
+            now,
+            false,
+            Some(codex_dir.path()),
+            |_| LoginCheck::SignedIn,
+        );
+        assert_eq!(next.as_ref().map(|p| p.spec.as_str()), Some("claude"));
+
+        // Missing auth.json (e.g. keyring store): exit 0 after failure counts as signed in.
+        let empty_codex_dir = tempfile::tempdir().unwrap();
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_newer_auth.path()),
+            repo.path(),
+            now,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| LoginCheck::SignedIn,
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+
+        // Not-signed-in codex goes behind every other agent, including set-aside ones.
+        std::fs::write(
+            &codex,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = login ] && [ \"$2\" = status ]; then exit 1; fi\nexit 0\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        let logs_both_down = tempfile::tempdir().unwrap();
+        write_run(
+            logs_both_down.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 900, "ended": 950, "finished": true,
+                "accepted": false, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex", "claude"],
+                "stages": [
+                    { "agent": "codex", "needs_sign_in": true },
+                    { "agent": "claude", "needs_sign_in": true },
+                ],
+            }),
+        );
+        let _ = std::fs::remove_file(&calls);
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_both_down.path()),
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(picked.codex_note(), Some(CODEX_NOT_SIGNED_IN_NOTE));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+
+        // Left out: codex dropped behind a set-aside agent says "so it is left out".
+        let bin3 = tempfile::tempdir().unwrap();
+        for name in ["agy", "cursor-agent", "codex"] {
+            fake_agent(bin3.path(), name);
+        }
+        let logs_agy_down = tempfile::tempdir().unwrap();
+        write_run(
+            logs_agy_down.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 900, "ended": 950, "finished": true,
+                "accepted": false, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["agy"],
+                "stages": [{ "agent": "agy", "needs_sign_in": true }],
+            }),
+        );
+        let picked = pick_chain_inner(
+            bin3.path().as_os_str(),
+            Some(logs_agy_down.path()),
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| LoginCheck::NotSignedIn,
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cursor-agent", "agy"]
+        );
+        assert_eq!(
+            picked.codex_note(),
+            Some(
+                "note: codex is installed but not signed in, so it is left out (sign in with: codex login)"
+            )
+        );
+
+        // Only agent + NoAnswer: no place clause and no remedy.
+        let bin_only = tempfile::tempdir().unwrap();
+        fake_agent(bin_only.path(), "codex");
+        let picked = pick_chain_inner(
+            bin_only.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| LoginCheck::NotSignedIn,
+        )
+        .unwrap();
+        assert_eq!(
+            picked.codex_note(),
+            Some("note: codex is installed but not signed in (sign in with: codex login)")
+        );
+        let picked = pick_chain_inner(
+            bin_only.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| LoginCheck::NoAnswer,
+        )
+        .unwrap();
+        assert_eq!(
+            picked.codex_note(),
+            Some("note: codex did not answer \"codex login status\"")
+        );
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| LoginCheck::NoAnswer,
+        )
+        .unwrap();
+        assert_eq!(
+            picked.codex_note(),
+            Some("note: codex did not answer \"codex login status\", so it comes last")
+        );
+
+        // Point 2: CODEX_API_KEY skips the check and ignores unmarked sign-in failures.
+        let mut asked = false;
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs.path()),
+            repo.path(),
+            now,
+            true,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked = true;
+                LoginCheck::NotSignedIn
+            },
+        )
+        .unwrap();
+        assert!(!asked);
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+
+        // Point 2: a marked `codex_api_key: true` failure counts when CODEX_API_KEY is set now.
+        let logs_api_key = tempfile::tempdir().unwrap();
+        write_run(
+            logs_api_key.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 900, "ended": 950, "finished": true,
+                "accepted": false, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "needs_sign_in": true, "codex_api_key": true }],
+            }),
+        );
+        let mut asked = false;
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_api_key.path()),
+            repo.path(),
+            1000,
+            true,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked = true;
+                LoginCheck::SignedIn
+            },
+        )
+        .unwrap();
+        assert!(!asked);
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(
+            picked.codex_note(),
+            Some(
+                "note: codex could not sign in at its last run, so it comes last (correct or unset CODEX_API_KEY)"
+            )
+        );
+        assert_eq!(
+            next_agent_inner(
+                bin.path().as_os_str(),
+                Some(logs_api_key.path()),
+                repo.path(),
+                &[],
+                |_| false,
+                1000,
+                true,
+                Some(empty_codex_dir.path()),
+                |_| LoginCheck::SignedIn,
+            )
+            .map(|p| p.spec)
+            .as_deref(),
+            Some("claude")
+        );
+
+        // With CODEX_API_KEY unset, a marked `codex_api_key: true` failure does not block login.
+        let mut asked = false;
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_api_key.path()),
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked = true;
+                LoginCheck::SignedIn
+            },
+        )
+        .unwrap();
+        assert!(asked);
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+
+        // A normal codex stage after a marked failure clears it even with CODEX_API_KEY set.
+        write_run(
+            logs_api_key.path(),
+            "relay-2-0-0",
+            json!({
+                "id": "relay-2-0-0", "started": 960, "ended": 980, "finished": true,
+                "accepted": true, "chain_from": "typed",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "exit": 0 }],
+            }),
+        );
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_api_key.path()),
+            repo.path(),
+            1000,
+            true,
+            Some(empty_codex_dir.path()),
+            |_| LoginCheck::NotSignedIn,
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+
+        // Point 3: top-level model_provider other than openai still asks (to catch BadConfig),
+        // but other answers keep codex signed in unless a recent sign-in failure says otherwise.
+        let custom_provider = tempfile::tempdir().unwrap();
+        std::fs::write(
+            custom_provider.path().join("config.toml"),
+            "# comment\nmodel_provider = \"openrouter\"\n[profiles.x]\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let mut asked = false;
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(custom_provider.path()),
+            |_| {
+                asked = true;
+                LoginCheck::NotSignedIn
+            },
+        )
+        .unwrap();
+        assert!(asked);
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+
+        let mut asked = false;
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs.path()),
+            repo.path(),
+            now,
+            false,
+            Some(custom_provider.path()),
+            |_| {
+                asked = true;
+                LoginCheck::SignedIn
+            },
+        )
+        .unwrap();
+        assert!(asked);
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(
+            picked.codex_note(),
+            Some(
+                "note: codex could not sign in at its last run, so it comes last (sign in with: codex login)"
+            )
+        );
+
+        // `model_provider = "openai"` or one inside a [table] still asks.
+        for cfg in [
+            "model_provider = \"openai\"\n",
+            "[profiles.alt]\nmodel_provider = \"openrouter\"\n",
+            "# model_provider = \"openrouter\"\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("config.toml"), cfg).unwrap();
+            let mut asked = false;
+            let _ = pick_chain_inner(
+                bin.path().as_os_str(),
+                None,
+                repo.path(),
+                1000,
+                false,
+                Some(dir.path()),
+                |_| {
+                    asked = true;
+                    LoginCheck::NotSignedIn
+                },
+            )
+            .unwrap();
+            assert!(asked, "config must still ask: {cfg:?}");
+        }
+
+        // A normal codex stage (exit 0) within 24h after needs_sign_in skips the check.
+        let logs_recovered = tempfile::tempdir().unwrap();
+        write_run(
+            logs_recovered.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 800, "ended": 850, "finished": true,
+                "accepted": false, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "needs_sign_in": true }],
+            }),
+        );
+        write_run(
+            logs_recovered.path(),
+            "relay-2-0-0",
+            json!({
+                "id": "relay-2-0-0", "started": 900, "ended": 950, "finished": true,
+                "accepted": true, "chain_from": "typed",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "exit": 0, "result_error": false }],
+            }),
+        );
+        write_run(
+            logs_recovered.path(),
+            "relay-3-0-0",
+            json!({
+                "id": "relay-3-0-0", "started": 960, "ended": 990, "finished": true,
+                "accepted": false, "chain_from": "typed",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "exit": 1 }],
+            }),
+        );
+        let mut asked = false;
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_recovered.path()),
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked = true;
+                LoginCheck::NotSignedIn
+            },
+        )
+        .unwrap();
+        assert!(!asked);
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+
+        // A normal stage before needs_sign_in, with result_error, or >24h old still asks.
+        let logs_reexpired = tempfile::tempdir().unwrap();
+        write_run(
+            logs_reexpired.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 800, "ended": 850, "finished": true,
+                "accepted": true,
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "exit": 0 }],
+            }),
+        );
+        write_run(
+            logs_reexpired.path(),
+            "relay-2-0-0",
+            json!({
+                "id": "relay-2-0-0", "started": 900, "ended": 950, "finished": true,
+                "accepted": false,
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "needs_sign_in": true }],
+            }),
+        );
+        let mut asked = false;
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_reexpired.path()),
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked = true;
+                LoginCheck::NotSignedIn
+            },
+        )
+        .unwrap();
+        assert!(asked);
+        assert_eq!(picked.codex_note(), Some(CODEX_NOT_SIGNED_IN_NOTE));
+
+        let logs_bad_zero = tempfile::tempdir().unwrap();
+        write_run(
+            logs_bad_zero.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 900, "ended": 950, "finished": true,
+                "accepted": false,
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "exit": 0, "result_error": true }],
+            }),
+        );
+        let mut asked = false;
+        let _ = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_bad_zero.path()),
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked = true;
+                LoginCheck::NotSignedIn
+            },
+        )
+        .unwrap();
+        assert!(asked);
+
+        let mut asked = false;
+        let _ = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_recovered.path()),
+            repo.path(),
+            950 + 24 * 3600,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked = true;
+                LoginCheck::NotSignedIn
+            },
+        )
+        .unwrap();
+        assert!(asked);
+
+        // next_agent names codex only when signed in by the same rules.
+        let mut asked = 0usize;
+        let next = next_agent_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            &[],
+            |_| false,
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked += 1;
+                LoginCheck::NotSignedIn
+            },
+        );
+        assert_eq!(asked, 1);
+        assert_eq!(next.as_ref().map(|p| p.spec.as_str()), Some("claude"));
+
+        let mut asked = 0usize;
+        let next = next_agent_inner(
+            bin.path().as_os_str(),
+            Some(logs_newer_auth.path()),
+            repo.path(),
+            &[],
+            |_| false,
+            now,
+            false,
+            Some(codex_dir.path()),
+            |_| {
+                asked += 1;
+                LoginCheck::SignedIn
+            },
+        );
+        assert_eq!(asked, 1);
+        assert_eq!(next.as_ref().map(|p| p.spec.as_str()), Some("codex"));
+
+        let mut asked = 0usize;
+        let next = next_agent_inner(
+            bin.path().as_os_str(),
+            Some(logs.path()),
+            repo.path(),
+            &[],
+            |_| false,
+            now,
+            true,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked += 1;
+                LoginCheck::NotSignedIn
+            },
+        );
+        assert_eq!(asked, 0);
+        assert_eq!(next.as_ref().map(|p| p.spec.as_str()), Some("codex"));
+
+        let mut asked = 0usize;
+        let next = next_agent_inner(
+            bin.path().as_os_str(),
+            Some(logs_recovered.path()),
+            repo.path(),
+            &[],
+            |_| false,
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |_| {
+                asked += 1;
+                LoginCheck::NotSignedIn
+            },
+        );
+        assert_eq!(asked, 0);
+        assert_eq!(next.as_ref().map(|p| p.spec.as_str()), Some("codex"));
+
+        // Not among the first two candidates: codex is not asked and no note is set.
+        fake_agent(bin.path(), "agy");
+        fake_agent(bin.path(), "cursor-agent");
+        let _ = std::fs::remove_file(&calls);
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(empty_codex_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agy", "cursor-agent"]
+        );
+        assert_eq!(picked.codex_note(), None);
+        assert!(!calls.exists());
+
+        // Timed-out or missing program returns NoAnswer.
+        let slow = rec.path().join("slow-codex");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 2\nexit 0\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            codex_signed_in_at(&slow, Duration::from_millis(80)),
+            LoginCheck::NoAnswer
+        );
+        assert_eq!(
+            codex_signed_in_at(&rec.path().join("missing-codex"), Duration::from_secs(1)),
+            LoginCheck::NoAnswer
+        );
+    }
+
+    #[test]
+    fn codex_auth_compared_with_failed_stage_end_before_run_end() {
+        let bin = tempfile::tempdir().unwrap();
+        fake_agent(bin.path(), "codex");
+        fake_agent(bin.path(), "claude");
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+        let codex_dir = tempfile::tempdir().unwrap();
+        std::fs::write(codex_dir.path().join("auth.json"), "{}").unwrap();
+        let auth_mtime = i64::try_from(
+            std::fs::metadata(codex_dir.path().join("auth.json"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let now = auth_mtime + 30;
+
+        // auth.json is older than the run's end, but newer than the failed codex stage's end.
+        let logs = tempfile::tempdir().unwrap();
+        write_run(
+            logs.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": auth_mtime - 20, "ended": auth_mtime + 10,
+                "finished": true, "accepted": true, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex", "claude"],
+                "stages": [
+                    { "agent": "codex", "needs_sign_in": true, "ended_at": auth_mtime - 10 },
+                    { "agent": "claude", "exit": 0 },
+                ],
+            }),
+        );
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs.path()),
+            repo.path(),
+            now,
+            false,
+            Some(codex_dir.path()),
+            |_| LoginCheck::SignedIn,
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+        assert_eq!(
+            next_agent_inner(
+                bin.path().as_os_str(),
+                Some(logs.path()),
+                repo.path(),
+                &[],
+                |_| false,
+                now,
+                false,
+                Some(codex_dir.path()),
+                |_| LoginCheck::SignedIn,
+            )
+            .map(|p| p.spec)
+            .as_deref(),
+            Some("codex")
+        );
+
+        // auth.json modified at the same second as the failed stage's end does not count.
+        let logs_same = tempfile::tempdir().unwrap();
+        write_run(
+            logs_same.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": auth_mtime - 20, "ended": auth_mtime + 10,
+                "finished": true, "accepted": true, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex", "claude"],
+                "stages": [
+                    { "agent": "codex", "needs_sign_in": true, "ended_at": auth_mtime },
+                    { "agent": "claude", "exit": 0 },
+                ],
+            }),
+        );
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_same.path()),
+            repo.path(),
+            now,
+            false,
+            Some(codex_dir.path()),
+            |_| LoginCheck::SignedIn,
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(
+            picked.codex_note(),
+            Some(
+                "note: codex could not sign in at its last run, so it comes last (sign in with: codex login)"
+            )
+        );
+    }
+
+    #[test]
+    fn codex_login_status_counts_when_auth_json_is_absent() {
+        let bin = tempfile::tempdir().unwrap();
+        fake_agent(bin.path(), "codex");
+        fake_agent(bin.path(), "claude");
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+        let codex_dir = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        write_run(
+            logs.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 900, "ended": 980, "finished": true,
+                "accepted": false, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "needs_sign_in": true, "ended_at": 950 }],
+            }),
+        );
+
+        // No auth.json (e.g. keyring store): SignedIn overrides the recent failure.
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs.path()),
+            repo.path(),
+            1000,
+            false,
+            Some(codex_dir.path()),
+            |_| LoginCheck::SignedIn,
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+        assert_eq!(
+            next_agent_inner(
+                bin.path().as_os_str(),
+                Some(logs.path()),
+                repo.path(),
+                &[],
+                |_| false,
+                1000,
+                false,
+                Some(codex_dir.path()),
+                |_| LoginCheck::SignedIn,
+            )
+            .map(|p| p.spec)
+            .as_deref(),
+            Some("codex")
+        );
+
+        // No auth.json and NotSignedIn: codex still moves last with the usual note.
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs.path()),
+            repo.path(),
+            1000,
+            false,
+            Some(codex_dir.path()),
+            |_| LoginCheck::NotSignedIn,
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(picked.codex_note(), Some(CODEX_NOT_SIGNED_IN_NOTE));
+
+        // Once auth.json exists, its mtime must still be strictly after the failed stage's end.
+        std::fs::write(codex_dir.path().join("auth.json"), "{}").unwrap();
+        let auth_mtime = i64::try_from(
+            std::fs::metadata(codex_dir.path().join("auth.json"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let logs_with_auth = tempfile::tempdir().unwrap();
+        write_run(
+            logs_with_auth.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": auth_mtime - 10, "ended": auth_mtime,
+                "finished": true, "accepted": false, "chain_from": "picked",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "needs_sign_in": true, "ended_at": auth_mtime }],
+            }),
+        );
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_with_auth.path()),
+            repo.path(),
+            auth_mtime + 20,
+            false,
+            Some(codex_dir.path()),
+            |_| LoginCheck::SignedIn,
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(
+            picked.codex_note(),
+            Some(
+                "note: codex could not sign in at its last run, so it comes last (sign in with: codex login)"
+            )
+        );
+    }
+
+    #[test]
+    fn codex_bad_config_moves_codex_last_with_and_without_custom_provider() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let calls = rec.path().join("calls");
+        let calls_path = calls.display();
+        let codex = bin.path().join("codex");
+        let bad_cfg_line =
+            r#"/home/me/.codex/config.toml:9:12: `wire_api = "chat"` is no longer supported."#;
+        let bad_cfg_script = format!(
+            "#!/bin/sh\n\
+printf '%s\\n' \"$*\" >> '{calls_path}'\n\
+if [ \"$1\" = login ] && [ \"$2\" = status ]; then\n\
+cat >&2 <<'EOF'\n\
+Error loading configuration: {bad_cfg_line}\n\
+How to fix: set `wire_api = \"responses\"` in your provider config.\n\
+EOF\n\
+exit 1\n\
+fi\n\
+exit 0\n"
+        );
+        std::fs::write(&codex, bad_cfg_script).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake_agent(bin.path(), "claude");
+        let repo = tempfile::tempdir().unwrap();
+        init_repo(repo.path());
+        let expected_note =
+            format!("note: codex cannot load its settings, so it comes last ({bad_cfg_line})");
+
+        // Without a custom provider: BadConfig moves codex last with the config error note.
+        let plain_dir = tempfile::tempdir().unwrap();
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(plain_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(picked.codex_note(), Some(expected_note.as_str()));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+        let next = next_agent_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            &[],
+            |_| false,
+            1000,
+            false,
+            Some(plain_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        );
+        assert_eq!(next.as_ref().map(|p| p.spec.as_str()), Some("claude"));
+
+        // With a custom model_provider: codex is still asked and BadConfig still moves it last.
+        let custom_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            custom_dir.path().join("config.toml"),
+            "model_provider = \"openrouter\"\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&calls);
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(custom_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
+        assert_eq!(picked.codex_note(), Some(expected_note.as_str()));
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+        let next = next_agent_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            &[],
+            |_| false,
+            1000,
+            false,
+            Some(custom_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        );
+        assert_eq!(next.as_ref().map(|p| p.spec.as_str()), Some("claude"));
+
+        // With CODEX_API_KEY or a recent normal run, codex is still not asked.
+        let mut asked = false;
+        let _ = pick_chain_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            true,
+            Some(custom_dir.path()),
+            |_| {
+                asked = true;
+                LoginCheck::BadConfig("broken".into())
+            },
+        )
+        .unwrap();
+        assert!(!asked);
+        let logs_normal = tempfile::tempdir().unwrap();
+        write_run(
+            logs_normal.path(),
+            "relay-1-0-0",
+            json!({
+                "id": "relay-1-0-0", "started": 900, "ended": 950, "finished": true,
+                "accepted": true, "chain_from": "typed",
+                "repo": repo.path().display().to_string(),
+                "chain": ["codex"],
+                "stages": [{ "agent": "codex", "exit": 0 }],
+            }),
+        );
+        let mut asked = false;
+        let _ = pick_chain_inner(
+            bin.path().as_os_str(),
+            Some(logs_normal.path()),
+            repo.path(),
+            1000,
+            false,
+            Some(custom_dir.path()),
+            |_| {
+                asked = true;
+                LoginCheck::BadConfig("broken".into())
+            },
+        )
+        .unwrap();
+        assert!(!asked);
+
+        // With a custom model_provider and exit 1 without `Error loading config`: picked, no note.
+        let plain_fail = format!(
+            "#!/bin/sh\n\
+printf '%s\\n' \"$*\" >> '{calls_path}'\n\
+if [ \"$1\" = login ] && [ \"$2\" = status ]; then\n\
+echo 'Not logged in' >&2\n\
+exit 1\n\
+fi\n\
+exit 0\n"
+        );
+        std::fs::write(&codex, plain_fail).unwrap();
+        let _ = std::fs::remove_file(&calls);
+        let picked = pick_chain_inner(
+            bin.path().as_os_str(),
+            None,
+            repo.path(),
+            1000,
+            false,
+            Some(custom_dir.path()),
+            |p| codex_signed_in_at(p, LOGIN_CHECK_TIMEOUT),
+        )
+        .unwrap();
+        assert_eq!(
+            picked
+                .agents
+                .iter()
+                .map(|p| p.spec.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+        assert_eq!(picked.codex_note(), None);
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+
+        // Left-out and only-agent variants of the BadConfig note.
+        let detail = bad_cfg_line.to_string();
+        assert_eq!(
+            format_codex_note(
+                &CodexUnusable::BadConfig(detail.clone()),
+                false,
+                false,
+                false
+            ),
+            format!("note: codex cannot load its settings, so it is left out ({bad_cfg_line})")
+        );
+        assert_eq!(
+            format_codex_note(&CodexUnusable::BadConfig(detail), true, true, false),
+            format!("note: codex cannot load its settings ({bad_cfg_line})")
+        );
+
+        // Control chars/ANSI are cleaned and the reason is cut at 160 characters.
+        let long_raw = format!(
+            "Error loading configuration: \x1b[31m{}\x1b[0m\n",
+            "x".repeat(200)
+        );
+        let cut = bad_config_detail(&long_raw).unwrap();
+        assert_eq!(cut.chars().count(), BAD_CONFIG_CHARS);
+        assert!(cut.ends_with("..."));
+
+        // A program that prints Error loading config but does not exit in time stays NoAnswer.
+        let slow_bad = rec.path().join("slow-bad-codex");
+        std::fs::write(
+            &slow_bad,
+            "#!/bin/sh\necho 'Error loading configuration: bad' >&2\nsleep 2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            codex_signed_in_at(&slow_bad, Duration::from_millis(80)),
+            LoginCheck::NoAnswer
         );
     }
 

@@ -544,6 +544,7 @@ impl<'a> Reviews<'a> {
         if let Some(extra) = agent.stream_args {
             command.args(extra);
         }
+        super::codex_add_worktree_dir(&mut command, agent.binary, work_dir, &wt.path);
         let idle = agent.stream_args.and(opts.idle_timeout);
         let streams = agent.stream_args.is_some();
         let started = Instant::now();
@@ -733,6 +734,7 @@ mod tests {
                 unchecked: false,
                 chain_from: None,
                 picked_note: None,
+                codex_note: None,
                 accept_host: None,
                 accept_timeout: Duration::from_secs(600),
                 stage_timeout: Duration::from_secs(120),

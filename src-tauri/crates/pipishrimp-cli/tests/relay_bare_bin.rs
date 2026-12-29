@@ -3,9 +3,12 @@
 
 #![cfg(unix)]
 
+use pipishrimp_core::external::KNOWN;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 struct Env {
     bin: tempfile::TempDir,
@@ -14,6 +17,31 @@ struct Env {
     cfg: tempfile::TempDir,
     data: tempfile::TempDir,
     repo: tempfile::TempDir,
+}
+
+/// The commands of `/usr/bin` and `/bin` without any coding agent, so that an agent installed there
+/// is never started by a test.
+fn system_bin() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("system-bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        for from in ["/usr/bin", "/bin"] {
+            for entry in std::fs::read_dir(from).unwrap().flatten() {
+                let name = entry.file_name();
+                if KNOWN.iter().any(|a| name == a.binary) {
+                    continue;
+                }
+                match std::os::unix::fs::symlink(entry.path(), dir.join(&name)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                        panic!("link {name:?}: {e}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        dir
+    })
 }
 
 impl Env {
@@ -56,13 +84,15 @@ impl Env {
             .current_dir(self.repo.path())
             .env(
                 "PATH",
-                format!("{}:/usr/bin:/bin", self.bin.path().display()),
+                format!("{}:{}", self.bin.path().display(), system_bin().display()),
             )
             .env("HOME", self.home.path())
             .env("TMPDIR", self.tmp.path())
             .env("PIPISHRIMP_CONFIG_DIR", self.cfg.path())
             .env("PIPI_SHRIMP_DATA_DIR", self.data.path())
             .env_remove("PIPISHRIMP_IN_RELAY")
+            .env_remove("CODEX_API_KEY")
+            .env_remove("CODEX_HOME")
             .stdin(Stdio::null());
         c
     }
@@ -195,7 +225,7 @@ fn bare_call_with_no_agents_exits_2() {
     assert_eq!(code, 2, "{err}");
     assert!(
         err.contains(
-            "relay: none of the agents it can start is on PATH (agy, cursor-agent, grok, claude). Install one, sign in to it, and run the same command again."
+            "relay: none of the agents it can start is on PATH (agy, cursor-agent, grok, codex, claude). Install one, sign in to it, and run the same command again."
         ),
         "{err}"
     );
@@ -2682,4 +2712,176 @@ fn followup_conflict_does_not_commit_post_checkout_hook_file() {
     assert!(!files.contains(".envrc"), "{files}");
     let tree = git_out(e.repo.path(), &["ls-tree", "-r", "--name-only", new_branch]);
     assert!(!tree.contains(".envrc"), "{tree}");
+}
+
+#[test]
+fn codex_login_status_checked_once_on_bare_detached_and_never_with_explicit_chain() {
+    let e = Env::new();
+    let rec = tempfile::tempdir().unwrap();
+    let calls = rec.path().join("codex.calls");
+    let release = rec.path().join("release");
+    e.stand_in(
+        "codex",
+        &format!(
+            "if [ \"$1\" = login ] && [ \"$2\" = status ]; then\n\
+               printf '%s\\n' \"$*\" >> '{}'\n\
+               exit 1\n\
+             fi\n\
+             echo fixed > state.txt\n\
+             printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"turn.started\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1,\"reasoning_output_tokens\":0}}}}'",
+            calls.display()
+        ),
+    );
+    e.stand_in(
+        "claude",
+        &format!(
+            "while [ ! -f '{}' ]; do sleep 0.1; done\necho fixed > state.txt",
+            release.display()
+        ),
+    );
+
+    // Detached bare run asks `codex login status` once (not twice), picks claude over codex,
+    // and notes why right after `where:`.
+    let (code, out, err) = e.run(&["relay", "fix state.txt detached"]);
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    let id = find_id(&out).to_string();
+    assert!(out.contains(&format!("Started: {id}")), "{out}");
+    std::fs::write(&release, "").unwrap();
+    let (wcode, wout, werr) = e.run(&["relay-wait", &id, "--max", "30"]);
+    assert_eq!(wcode, 3, "stdout:\n{wout}\nstderr:\n{werr}");
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "login status\n");
+    let output_log = std::fs::read_to_string(
+        e.data
+            .path()
+            .join("relay-runs")
+            .join(&id)
+            .join("output.log"),
+    )
+    .unwrap();
+    assert!(
+        output_log.contains(
+            "where:  a separate copy of your last commit; your own files stay as they are until you merge\nnote: codex is installed but not signed in, so it comes last (sign in with: codex login)\n"
+        ),
+        "{output_log}"
+    );
+    let rec_json = e.latest_run_json();
+    assert_eq!(rec_json["chain_from"], "picked");
+    assert_eq!(rec_json["chain"], serde_json::json!(["claude", "codex"]));
+    assert_eq!(rec_json["stages"][0]["agent"], "claude");
+
+    // Explicit `--chain codex` never asks `codex login status` and never prints the note.
+    let _ = std::fs::remove_file(&calls);
+    let (code, out, err) = e.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "codex",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        !calls.exists(),
+        "explicit --chain must not call login status"
+    );
+    assert!(
+        !out.contains("note: codex is installed but not signed in"),
+        "{out}"
+    );
+    assert_eq!(e.latest_run_json()["stages"][0]["agent"], "codex");
+
+    // After a normal codex stage in the last 24h, a bare run skips `login status`, picks codex,
+    // and prints no note.
+    let _ = std::fs::remove_file(&calls);
+    let (code, out, err) = e.run(&["relay", "fix state.txt again", "--foreground"]);
+    assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
+    assert!(
+        !calls.exists(),
+        "recent normal codex stage must skip login status"
+    );
+    assert!(
+        !out.contains("note: codex is installed but not signed in"),
+        "{out}"
+    );
+    let rec_json = e.latest_run_json();
+    assert_eq!(rec_json["chain"], serde_json::json!(["codex", "claude"]));
+    assert_eq!(rec_json["stages"][0]["agent"], "codex");
+
+    // Rejected CODEX_API_KEY: records `codex_api_key: true`, prints the variable hint (never its
+    // value), and causes the next bare run with CODEX_API_KEY set to put codex last.
+    let secret = "sk-secret-value-never-printed";
+    e.stand_in(
+        "codex",
+        &format!(
+            "if [ \"$1\" = login ] && [ \"$2\" = status ]; then\n\
+               printf '%s\\n' \"$*\" >> '{}'\n\
+               exit 0\n\
+             fi\n\
+             echo 'unexpected status 401 Unauthorized: invalid key' >&2\n\
+             exit 1",
+            calls.display()
+        ),
+    );
+    let _ = std::fs::remove_file(&calls);
+    let out = e
+        .cmd(&[
+            "relay",
+            "fix state.txt",
+            "--chain",
+            "codex",
+            "--accept",
+            "grep -q fixed state.txt",
+        ])
+        .env("CODEX_API_KEY", secret)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("(codex used CODEX_API_KEY: correct it or unset it)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(secret), "{stdout}");
+    assert!(!stderr.contains(secret), "{stderr}");
+    let rec_json = e.latest_run_json();
+    assert_eq!(rec_json["stages"][0]["needs_sign_in"], true, "{rec_json}");
+    assert_eq!(rec_json["stages"][0]["codex_api_key"], true, "{rec_json}");
+    assert!(
+        !serde_json::to_string(&rec_json).unwrap().contains(secret),
+        "{rec_json}"
+    );
+
+    let out = e
+        .cmd(&["relay", "fix state.txt with bad key", "--foreground"])
+        .env("CODEX_API_KEY", secret)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !calls.exists(),
+        "must not ask login status with CODEX_API_KEY"
+    );
+    assert!(
+        stdout.contains(
+            "note: codex could not sign in at its last run, so it comes last (correct or unset CODEX_API_KEY)"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(secret), "{stdout}");
+    let rec_json = e.latest_run_json();
+    assert_eq!(rec_json["chain"], serde_json::json!(["claude", "codex"]));
+    assert_eq!(rec_json["stages"][0]["agent"], "claude");
 }

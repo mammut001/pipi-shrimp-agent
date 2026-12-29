@@ -15,8 +15,8 @@ pub(crate) mod relay_review;
 use crate::relay_log::{self, RunLog};
 use crate::relay_remote::{self, AcceptHost, RemoteCheck};
 use pipishrimp_core::agent_stream::{
-    format_local_time, json_string_value, next_local_time_unix, parse_line, starts_object,
-    AgentEvent, StreamState, ITS_OWN_MODEL,
+    format_local_time, json_string_value, local_datetime_unix, next_local_time_unix, parse_line,
+    starts_object, AgentEvent, StreamState, ITS_OWN_MODEL,
 };
 use pipishrimp_core::external::{
     capped_stat, clean_command, commit_failure, git, git_checked, run_limited,
@@ -84,6 +84,8 @@ pub struct RelayOptions {
     pub chain_from: Option<String>,
     /// Printed as `agents: ...` right after the record exists when relay picked the chain.
     pub picked_note: Option<String>,
+    /// Printed right after `where:  ...` when Codex was left out or put last for sign-in.
+    pub codex_note: Option<String>,
     /// Run `accept` over ssh in `<PATH>-relay-check` on this `HOST:PATH` instead of locally.
     pub accept_host: Option<String>,
     /// Time limit of each run of `accept`, the one before the first agent included.
@@ -234,17 +236,28 @@ pub fn parse_duration_arg(input: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(total))
 }
 
-/// Parse a reset time from a usage-limit message: relative (`resets in 2h 10m`) or clock time
-/// (`resets 9pm`, `resets at 5:30pm`, `resets at 17:30`). Clock times without a date resolve to
-/// the next such time in this machine's time zone.
+/// Parse a reset time from a usage-limit message: relative (`resets in 2h 10m`), clock time
+/// (`resets 9pm`, `resets at 5:30pm`, `resets at 17:30`), or Codex's `try again at <time>`
+/// (`try again at 12:53 AM`, `try again at Dec 25th, 2026 12:53 AM`). Clock times without a date
+/// resolve to the next such time in this machine's time zone.
 pub fn parse_reset_time(message: &str, now_secs: i64) -> Option<i64> {
-    parse_reset_time_with(message, now_secs, next_local_time_unix)
+    parse_reset_time_full(message, now_secs, next_local_time_unix, local_datetime_unix)
 }
 
+#[cfg(test)]
 fn parse_reset_time_with(
     message: &str,
     now_secs: i64,
     resolve_hhmm: impl Fn(i64, u32, u32) -> Option<i64>,
+) -> Option<i64> {
+    parse_reset_time_full(message, now_secs, resolve_hhmm, local_datetime_unix)
+}
+
+fn parse_reset_time_full(
+    message: &str,
+    now_secs: i64,
+    resolve_hhmm: impl Fn(i64, u32, u32) -> Option<i64>,
+    resolve_date: impl Fn(i32, u32, u32, u32, u32) -> Option<i64>,
 ) -> Option<i64> {
     let low = message.to_lowercase();
     let mut from = 0;
@@ -267,7 +280,103 @@ fn parse_reset_time_with(
             }
         }
     }
+    let mut from = 0;
+    while let Some(pos) = find_try_again_at(&low[from..]) {
+        let start = from + pos;
+        let rest = low[start..].trim_start();
+        from = start;
+        if let Some((year, month, day, hour, min)) = parse_month_day_year_clock(rest) {
+            if let Some(ts) = resolve_date(year, month, day, hour, min) {
+                return Some(ts);
+            }
+        }
+        if let Some((hour, min)) = parse_clock_hhmm(rest) {
+            if let Some(ts) = resolve_hhmm(now_secs, hour, min) {
+                return Some(ts);
+            }
+        }
+    }
     None
+}
+
+/// Byte offset just past `"try again at "` on a word boundary.
+fn find_try_again_at(low: &str) -> Option<usize> {
+    const MARK: &str = "try again at";
+    let mut from = 0;
+    while let Some(rel) = low[from..].find(MARK) {
+        let start = from + rel;
+        let before_ok = !low[..start].ends_with(|c: char| c.is_ascii_alphanumeric());
+        let tail = &low[start + MARK.len()..];
+        if before_ok && tail.starts_with(|c: char| c.is_whitespace()) {
+            let trimmed = tail.trim_start();
+            if !trimmed.is_empty() {
+                return Some(low.len() - trimmed.len());
+            }
+        }
+        from = start + MARK.len();
+    }
+    None
+}
+
+/// Parse a date and clock time like `dec 25th, 2026 12:53 am` at the start of lowercase `input`.
+fn parse_month_day_year_clock(input: &str) -> Option<(i32, u32, u32, u32, u32)> {
+    let rest = input.trim_start();
+    let m_end = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    let month = match &rest[..m_end] {
+        "jan" | "january" => 1,
+        "feb" | "february" => 2,
+        "mar" | "march" => 3,
+        "apr" | "april" => 4,
+        "may" => 5,
+        "jun" | "june" => 6,
+        "jul" | "july" => 7,
+        "aug" | "august" => 8,
+        "sep" | "sept" | "september" => 9,
+        "oct" | "october" => 10,
+        "nov" | "november" => 11,
+        "dec" | "december" => 12,
+        _ => return None,
+    };
+    let rest = rest[m_end..].trim_start();
+    let d_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if d_end == 0 || d_end > 2 {
+        return None;
+    }
+    let day = rest[..d_end].parse::<u32>().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut rest = &rest[d_end..];
+    for suf in ["st", "nd", "rd", "th"] {
+        if let Some(after) = rest.strip_prefix(suf) {
+            rest = after;
+            break;
+        }
+    }
+    let rest = if let Some(after_comma) = rest.strip_prefix(',') {
+        after_comma.trim_start()
+    } else if rest.starts_with(|c: char| c.is_whitespace()) {
+        rest.trim_start()
+    } else {
+        return None;
+    };
+    let y_end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if y_end != 4 {
+        return None;
+    }
+    let year = rest[..y_end].parse::<i32>().ok()?;
+    let rest = &rest[y_end..];
+    if !rest.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let (hour, min) = parse_clock_hhmm(rest)?;
+    Some((year, month, day, hour, min))
 }
 
 /// Byte offset just past `"resets "` or `"reset "` on a word boundary.
@@ -1088,36 +1197,126 @@ fn short_reason(text: &str) -> String {
     relay_log::one_line(&clean, REASON_CHARS)
 }
 
+/// If `line` starts with an ISO-8601 timestamp, optional spaces, and a log level
+/// (`ERROR`/`WARN`/`INFO`/`DEBUG`/`TRACE`), returns the message after the level and any
+/// `a::b::c: ` module path.
+fn log_line_message(line: &str) -> Option<&str> {
+    let b = line.as_bytes();
+    // YYYY-MM-DD[T ]HH:MM:SS
+    if b.len() < 19
+        || !b[0..4].iter().all(u8::is_ascii_digit)
+        || b[4] != b'-'
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || b[7] != b'-'
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || !b[11..13].iter().all(u8::is_ascii_digit)
+        || b[13] != b':'
+        || !b[14..16].iter().all(u8::is_ascii_digit)
+        || b[16] != b':'
+        || !b[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let mut i = 19;
+    // Optional fractional seconds: .123456 (or ,123)
+    if i < b.len() && matches!(b[i], b'.' | b',') {
+        let start = i + 1;
+        i = start;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    }
+    // Optional timezone: Z / z / ±HH:MM / ±HHMM / ±HH
+    if i < b.len() && matches!(b[i], b'Z' | b'z') {
+        i += 1;
+    } else if i < b.len() && matches!(b[i], b'+' | b'-') {
+        i += 1;
+        if i + 2 > b.len() || !b[i..i + 2].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        i += 2;
+        if i < b.len() && b[i] == b':' {
+            i += 1;
+            if i + 2 > b.len() || !b[i..i + 2].iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            i += 2;
+        } else if i + 2 <= b.len() && b[i..i + 2].iter().all(u8::is_ascii_digit) {
+            i += 2;
+        }
+    }
+    let after_ts = line[i..].trim_start_matches([' ', '\t']);
+    let level = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
+        .into_iter()
+        .find(|lvl| after_ts.starts_with(lvl))?;
+    let after_level = &after_ts[level.len()..];
+    if !after_level.is_empty() && !after_level.starts_with([' ', '\t']) {
+        return None;
+    }
+    let body = after_level.trim_start_matches([' ', '\t']);
+    let msg = match body.split_once(": ") {
+        Some((target, rest))
+            if target.contains("::")
+                && target.split("::").all(|seg| {
+                    !seg.is_empty()
+                        && seg
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+                }) =>
+        {
+            rest.trim_start_matches([' ', '\t'])
+        }
+        _ => body,
+    };
+    Some(msg)
+}
+
 /// Why an agent could not work, as one short line: a late line of stderr that names a reason, else
-/// the result event's error, else the last line of stderr.
+/// the result event's error, else the last line of stderr. A program's own log line is weaker than
+/// `error_text`, and without `error_text` loses its timestamp, level, and module path.
 fn failure_reason(stderr: &str, error_text: Option<&str>) -> Option<String> {
     let lines: Vec<String> = as_shown(stderr)
         .lines()
         .map(|l| relay_log::one_line(l, usize::MAX))
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && l != "Reading additional input from stdin...")
         .collect();
     let lines = &lines[lines.len().saturating_sub(REASON_TAIL_LINES)..];
+    let error = error_text.map(strip_ansi).filter(|t| !t.trim().is_empty());
     let line = match lines.iter().position(|l| names_a_reason(&l.to_lowercase())) {
         Some(at) => {
             let line = &lines[at];
-            let message = line
-                .ends_with('{')
-                .then(|| {
-                    lines[at + 1..]
-                        .iter()
-                        .find_map(|l| json_string_value(l, "message"))
-                })
-                .flatten()
-                .map(|m| strip_ansi(&m));
-            match message {
-                Some(message) => format!("{line} {message}"),
-                None => line.clone(),
+            if let Some(msg) = log_line_message(line) {
+                match error {
+                    Some(err) => err,
+                    None if msg.is_empty() => line.clone(),
+                    None => msg.to_string(),
+                }
+            } else {
+                let message = line
+                    .ends_with('{')
+                    .then(|| {
+                        lines[at + 1..]
+                            .iter()
+                            .find_map(|l| json_string_value(l, "message"))
+                    })
+                    .flatten()
+                    .map(|m| strip_ansi(&m));
+                match message {
+                    Some(message) => format!("{line} {message}"),
+                    None => line.clone(),
+                }
             }
         }
-        None => error_text
-            .map(strip_ansi)
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| lines.last().cloned())?,
+        None => error.or_else(|| {
+            lines.last().map(|last| match log_line_message(last) {
+                Some(msg) if !msg.is_empty() => msg.to_string(),
+                _ => last.clone(),
+            })
+        })?,
     };
     Some(short_reason(&line)).filter(|l| !l.is_empty())
 }
@@ -1143,6 +1342,22 @@ fn needs_sign_in(reason: &str, agent: &str) -> bool {
         .iter()
         .any(|mark| low.contains(mark))
         || (agent == "claude" && low.contains("please run /login"))
+        || (agent == "codex"
+            && [
+                "401 unauthorized",
+                "access token could not be refreshed",
+                "sign in again",
+            ]
+            .iter()
+            .any(|mark| low.contains(mark)))
+}
+
+/// List the agents that could not work and why.
+fn list_could_not_work<W: Write>(w: &mut W, could_not_work: &[(usize, String, String)]) {
+    let _ = writeln!(w, "No agent could work:");
+    for (_, agent, why) in could_not_work {
+        let _ = writeln!(w, "  {agent}: {}", printable(why));
+    }
 }
 
 /// [`reason_hint`], asking `is_set` about the variables of the session relay runs in.
@@ -1171,7 +1386,14 @@ fn reason_hint_with(
         let resume = id
             .map(|id| format!(", then: pipishrimp relay --resume {id}"))
             .unwrap_or_default();
-        return format!(" (sign in to {agent} on this machine{unpassed}){resume}");
+        let how = if agent == "codex" && is_set("CODEX_API_KEY") {
+            "codex used CODEX_API_KEY: correct it or unset it".to_string()
+        } else if agent == "codex" {
+            format!("sign in to {agent} on this machine with `codex login`")
+        } else {
+            format!("sign in to {agent} on this machine")
+        };
+        return format!(" ({how}{unpassed}){resume}");
     }
     let refused = [
         "unexpected argument",
@@ -3144,9 +3366,12 @@ fn note_after_review(info: &mut serde_json::Value, after_review: Option<usize>) 
     }
 }
 
-fn note_needs_sign_in(info: &mut serde_json::Value, signed_out: bool) {
+fn note_needs_sign_in(info: &mut serde_json::Value, signed_out: bool, agent: &str) {
     if let (true, Some(obj)) = (signed_out, info.as_object_mut()) {
         obj.insert("needs_sign_in".to_string(), json!(true));
+        if agent == "codex" && crate::relay_defaults::codex_api_key_set() {
+            obj.insert("codex_api_key".to_string(), json!(true));
+        }
     }
 }
 
@@ -3421,6 +3646,19 @@ fn ensure_on_relay_branch<W: Write>(w: &mut W, wt: &Worktree) {
             w,
             "note: the acceptance command left the worktree on another commit; relay went back to its branch"
         );
+    }
+}
+
+/// Pass `--add-dir <worktree root>` to `codex` when it runs inside a subfolder of the worktree,
+/// so its `workspace-write` sandbox can edit files elsewhere in the worktree too.
+pub(crate) fn codex_add_worktree_dir(
+    command: &mut Command,
+    binary: &str,
+    work_dir: &std::path::Path,
+    worktree_root: &std::path::Path,
+) {
+    if binary == "codex" && work_dir != worktree_root {
+        command.arg("--add-dir").arg(worktree_root);
     }
 }
 
@@ -4393,6 +4631,9 @@ fn run_inner_with_resume<W: Write>(
             w,
             "where:  a separate copy of your last commit; your own files stay as they are until you merge"
         );
+        if let Some(codex_note) = &opts.codex_note {
+            let _ = writeln!(w, "{codex_note}");
+        }
     }
     if opts.unchecked {
         let _ = writeln!(
@@ -4854,9 +5095,9 @@ fn run_inner_with_resume<W: Write>(
             }
         }
     }
-    // Agents whose stages changed nothing and did not finish normally: (chain index, agent, why,
-    // out of usage or not signed in).
-    let mut could_not_work: Vec<(usize, &str, String, bool)> = Vec::new();
+    // Agents whose stages changed nothing and did not finish normally: (chain index, agent with
+    // its model where the chain has several, why).
+    let mut could_not_work: Vec<(usize, String, String)> = Vec::new();
     let mut index = 0usize;
     let mut stage = 0usize;
     let mut retried = false;
@@ -4932,7 +5173,7 @@ fn run_inner_with_resume<W: Write>(
             if let Some((f, model, spec)) = next {
                 let failed: Vec<String> = could_not_work
                     .iter()
-                    .map(|(i, agent, _, _)| could_not_work_label(&chain, *i, agent))
+                    .map(|(_, agent, _)| agent.clone())
                     .collect();
                 let _ = writeln!(
                     w,
@@ -5060,8 +5301,9 @@ fn run_inner_with_resume<W: Write>(
                 Some(msg) if !msg.is_empty() => format!("out of usage: {msg}"),
                 _ => "out of usage".to_string(),
             };
-            could_not_work.retain(|(i, _, _, _)| *i != index);
-            could_not_work.push((index, f.agent.binary, why, true));
+            could_not_work.retain(|(i, _, _)| *i != index);
+            let label = could_not_work_label(&chain, index, f.agent.binary);
+            could_not_work.push((index, label, why));
             index += 1;
             continue;
         }
@@ -5180,6 +5422,7 @@ fn run_inner_with_resume<W: Write>(
         if let Some(extra) = f.agent.stream_args {
             command.args(extra);
         }
+        codex_add_worktree_dir(&mut command, f.agent.binary, &work_dir, &wt.path);
         // Events make silence meaningful. Without them a quiet agent and a long command look the
         // same, so the idle limit stays off. stderr is not activity either way.
         let idle = f.agent.stream_args.and(opts.idle_timeout);
@@ -5873,7 +6116,7 @@ fn run_inner_with_resume<W: Write>(
                     "ignored_new": Vec::<String>::new(),
                     "settings_changed": settings,
                 });
-                note_needs_sign_in(&mut info, signed_out);
+                note_needs_sign_in(&mut info, signed_out, f.agent.binary);
                 note_could_not_work(&mut info, stage_could_not_work_base);
                 note_after_review(&mut info, after_review);
                 if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
@@ -5954,7 +6197,7 @@ fn run_inner_with_resume<W: Write>(
                     "ignored_new": Vec::<String>::new(),
                     "settings_changed": settings,
                 });
-                note_needs_sign_in(&mut info, signed_out);
+                note_needs_sign_in(&mut info, signed_out, f.agent.binary);
                 note_could_not_work(&mut info, stage_could_not_work_base);
                 note_after_review(&mut info, after_review);
                 if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
@@ -6174,8 +6417,8 @@ fn run_inner_with_resume<W: Write>(
                 Some(message) => format!("out of usage: {message}"),
                 None => reason.clone().unwrap_or_else(|| how.clone()),
             };
-            could_not_work.retain(|(i, _, _, _)| *i != index);
-            could_not_work.push((index, name, why, out_of_usage.is_some() || signed_out));
+            could_not_work.retain(|(i, _, _)| *i != index);
+            could_not_work.push((index, could_not_work_label(&chain, index, name), why));
         } else {
             some_stage_worked = true;
             worked_in_this_run = true;
@@ -6303,7 +6546,7 @@ fn run_inner_with_resume<W: Write>(
                     obj.insert("not_checked".to_string(), json!(true));
                 }
             }
-            note_needs_sign_in(&mut info, signed_out);
+            note_needs_sign_in(&mut info, signed_out, f.agent.binary);
             note_could_not_work(&mut info, stage_could_not_work);
             note_after_review(&mut info, after_review);
             if let (Some((round, max)), Some(obj)) = (current_repair, info.as_object_mut()) {
@@ -6829,28 +7072,24 @@ fn run_inner_with_resume<W: Write>(
             return 1;
         }
         if !has_diff {
-            let all_out_or_signed_out = !some_stage_worked
-                && !could_not_work.is_empty()
-                && could_not_work.iter().all(|(_, _, _, blocked)| *blocked);
-            if !last_nested.is_empty() {
-                let _ = writeln!(
-                    w,
-                    "\nNothing is on {branch}: the edits are inside {} (a submodule or nested repository) in the worktree {work}",
-                    some_of(&last_nested)
-                );
-            } else if all_out_or_signed_out {
-                let _ = writeln!(w, "\nNo agent could work:");
-                for (i, agent, why, _) in &could_not_work {
-                    let label = could_not_work_label(&chain, *i, agent);
-                    let _ = writeln!(w, "  {label}: {}", printable(why));
-                }
+            let nobody_worked =
+                last_nested.is_empty() && !some_stage_worked && !could_not_work.is_empty();
+            if nobody_worked {
+                let _ = writeln!(w);
+                list_could_not_work(w, &could_not_work);
             } else {
-                let _ = writeln!(
-                    w,
-                    "\nNo agent changed a file, so there is nothing to review."
-                );
-            }
-            if !all_out_or_signed_out {
+                if last_nested.is_empty() {
+                    let _ = writeln!(
+                        w,
+                        "\nNo agent changed a file, so there is nothing to review."
+                    );
+                } else {
+                    let _ = writeln!(
+                        w,
+                        "\nNothing is on {branch}: the edits are inside {} (a submodule or nested repository) in the worktree {work}",
+                        some_of(&last_nested)
+                    );
+                }
                 if let Some((agent, _, final_answer)) = &last_stage_summary {
                     let shown = tail(printable(final_answer).trim(), 600);
                     if !shown.is_empty() {
@@ -6862,7 +7101,7 @@ fn run_inner_with_resume<W: Write>(
                 }
             }
             note_log(w, &log);
-            if all_out_or_signed_out {
+            if nobody_worked {
                 note_continue_or_wait(w, &log, opts, &exhausted, only_waiting_left, clock);
             } else if last_nested.is_empty() && last_stage_clean {
                 note_ask_again(w, &log);
@@ -7130,11 +7369,7 @@ fn run_inner_with_resume<W: Write>(
         let last = tail(printable(&acceptance_output).trim(), 600);
         if no_agent_worked {
             // The check's output says nothing new when no agent got to work.
-            let _ = writeln!(w, "No agent could work:");
-            for (i, agent, why, _) in &could_not_work {
-                let label = could_not_work_label(&chain, *i, agent);
-                let _ = writeln!(w, "  {label}: {}", printable(why));
-            }
+            list_could_not_work(w, &could_not_work);
             if accept_timed_out {
                 let _ = writeln!(
                     w,
@@ -7392,6 +7627,7 @@ mod tests {
             unchecked: false,
             chain_from: None,
             picked_note: None,
+            codex_note: None,
             accept_host: None,
             accept_timeout: Duration::from_secs(600),
             stage_timeout: timeout,
@@ -16391,6 +16627,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         o.accept.clear();
         o.chain_from = Some("picked".into());
         o.picked_note = Some("agents: agy (installed)   change: --chain a,b".into());
+        o.codex_note = Some(crate::relay_defaults::CODEX_NOT_SIGNED_IN_NOTE.into());
         o.log_root = Some(logs.path().to_path_buf());
         let mut out = Vec::new();
         let code = run(&mut out, bin.path().as_os_str(), &o);
@@ -16398,9 +16635,10 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         assert_eq!(code, 3, "{text}");
         assert!(text.contains("run:    relay-"), "{text}");
         assert!(
-            text.contains(
-                "agents: agy (installed)   change: --chain a,b\nwhere:  a separate copy of your last commit; your own files stay as they are until you merge\n"
-            ),
+            text.contains(&format!(
+                "agents: agy (installed)   change: --chain a,b\nwhere:  a separate copy of your last commit; your own files stay as they are until you merge\n{}\n",
+                crate::relay_defaults::CODEX_NOT_SIGNED_IN_NOTE
+            )),
             "{text}"
         );
         assert!(
@@ -18509,7 +18747,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             .unwrap()
             .to_string();
         assert!(
-            text2.contains("No agent changed a file, so there is nothing to review."),
+            text2.contains("No agent could work:\n  agy: boom\n"),
             "{text2}"
         );
         assert!(
@@ -18517,6 +18755,363 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             "{text2}"
         );
         assert!(!text2.contains("Ask again, more exactly:"), "{text2}");
+    }
+
+    #[test]
+    fn codex_try_again_reset_times_and_sign_in_hint() {
+        let resolve_hhmm = |_now: i64, h: u32, m: u32| Some(i64::from(h * 3600 + m * 60));
+        let resolve_date = |y: i32, mo: u32, d: u32, h: u32, m: u32| {
+            Some(i64::from(y) * 100_000_000 + i64::from(mo * 1_000_000 + d * 10_000 + h * 100 + m))
+        };
+        assert_eq!(
+            parse_reset_time_full(
+                "You've hit your usage limit. Try again at 12:53 AM.",
+                1000,
+                resolve_hhmm,
+                resolve_date
+            ),
+            Some(53 * 60)
+        );
+        assert_eq!(
+            parse_reset_time_full(
+                "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at Dec 25th, 2026 12:53 AM.",
+                1000,
+                resolve_hhmm,
+                resolve_date
+            ),
+            Some(202612250053)
+        );
+        for (msg, expected) in [
+            ("try again at Jan 1st, 2027 9:05 PM", Some(202701012105)),
+            ("try again at Feb 2nd, 2026 12:00 PM", Some(202602021200)),
+            ("try again at Mar 3rd, 2026 1:15 AM", Some(202603030115)),
+            ("try again later.", None),
+            ("try again at Feb 30th, 2026 12:53 AM", None),
+        ] {
+            assert_eq!(
+                parse_reset_time_full(msg, 1000, resolve_hhmm, |y, mo, d, h, m| {
+                    local_datetime_unix(y, mo, d, h, m)?;
+                    resolve_date(y, mo, d, h, m)
+                }),
+                expected,
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            parse_reset_time("try again at Dec 25th, 2026 12:53 AM.", 1000),
+            local_datetime_unix(2026, 12, 25, 0, 53)
+        );
+        assert_eq!(
+            failure_reason("Reading additional input from stdin...\n", None),
+            None
+        );
+        let auth = "Reconnecting... 2/5 (unexpected status 401 Unauthorized: Missing bearer or basic authentication in header)";
+        assert!(needs_sign_in(auth, "codex"));
+        assert!(!needs_sign_in(auth, "claude"));
+        assert_eq!(
+            reason_hint_with(auth, "codex", 0, Some("1-2-0"), |_| false),
+            " (sign in to codex on this machine with `codex login`), then: pipishrimp relay --resume 1-2-0"
+        );
+        assert_eq!(
+            reason_hint_with(auth, "codex", 0, Some("1-2-0"), |name| {
+                name == "CODEX_API_KEY"
+            }),
+            " (codex used CODEX_API_KEY: correct it or unset it), then: pipishrimp relay --resume 1-2-0"
+        );
+        assert_eq!(
+            reason_hint_with(auth, "codex", 0, None, |name| name == "CODEX_API_KEY"),
+            " (codex used CODEX_API_KEY: correct it or unset it)"
+        );
+        for expired in [
+            "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
+            "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.",
+            "Your access token could not be refreshed because your refresh token was revoked.",
+            "Could not refresh your access token. Please log out and sign in again.",
+        ] {
+            assert!(needs_sign_in(expired, "codex"), "{expired}");
+            assert!(!needs_sign_in(expired, "claude"), "{expired}");
+            assert_eq!(
+                reason_hint_with(expired, "codex", 0, Some("1-2-0"), |_| false),
+                " (sign in to codex on this machine with `codex login`), then: pipishrimp relay --resume 1-2-0",
+                "{expired}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_stand_in_passes_add_dir_only_from_subfolder() {
+        let read_args = |path: &Path| -> Vec<String> {
+            std::fs::read(path)
+                .unwrap()
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect()
+        };
+        let add_dir_of = |args: &[String]| -> Option<String> {
+            args.windows(2)
+                .find(|w| w[0] == "--add-dir")
+                .map(|w| w[1].clone())
+        };
+        let r = repo();
+        let sub = r.path().join("pkg");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("mod.rs"), "// pkg\n").unwrap();
+        git(r.path(), &["add", "pkg/mod.rs"]);
+        git(r.path(), &["commit", "-q", "-m", "add pkg"]);
+
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let stage_args = rec.path().join("codex.stage.args");
+        let review_args = rec.path().join("codex.review.args");
+        let agy_args = rec.path().join("agy.args");
+        let codex_body = format!(
+            "if [ ! -f '{0}' ]; then printf '%s\\000' \"$@\" > '{0}'; else printf '%s\\000' \"$@\" > '{1}'; fi\n\
+             top=$(git rev-parse --show-toplevel)\n\
+             if ! grep -q fixed \"$top/state.txt\"; then echo fixed > \"$top/state.txt\"; fi\n\
+             cat <<'EOF'\n\
+             {{\"type\":\"thread.started\",\"thread_id\":\"t1\"}}\n\
+             {{\"type\":\"turn.started\"}}\n\
+             {{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"REVIEW: PASS\"}}}}\n\
+             {{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":1,\"cached_input_tokens\":0,\"output_tokens\":1,\"reasoning_output_tokens\":0}}}}\n\
+             EOF",
+            stage_args.display(),
+            review_args.display()
+        );
+        script(bin.path(), "codex", &codex_body);
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "printf '%s\\000' \"$@\" > '{}'\n\
+                 top=$(git rev-parse --show-toplevel)\n\
+                 echo fixed > \"$top/state.txt\"",
+                agy_args.display()
+            ),
+        );
+
+        // Started from a subfolder: codex stage gets `--add-dir <worktree>`.
+        let logs1 = tempfile::tempdir().unwrap();
+        let mut o1 = opts(&sub, &["codex"], Duration::from_secs(20));
+        o1.accept = "grep -q fixed ../state.txt".into();
+        o1.log_root = Some(logs1.path().to_path_buf());
+        let mut out1 = Vec::new();
+        assert_eq!(run(&mut out1, bin.path().as_os_str(), &o1), 0);
+        let wt1 = crate::relay_log::runs(logs1.path())[0]["worktree"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            add_dir_of(&read_args(&stage_args)).as_deref(),
+            Some(wt1.as_str())
+        );
+
+        // Started from a subfolder: agy stage does not get `--add-dir`; codex reviewer does.
+        let _ = std::fs::remove_file(&stage_args);
+        let _ = std::fs::remove_file(&review_args);
+        let logs2 = tempfile::tempdir().unwrap();
+        let mut o2 = opts(&sub, &["agy"], Duration::from_secs(20));
+        o2.accept = "grep -q fixed ../state.txt".into();
+        o2.review = Some("codex".into());
+        o2.log_root = Some(logs2.path().to_path_buf());
+        let mut out2 = Vec::new();
+        assert_eq!(run(&mut out2, bin.path().as_os_str(), &o2), 0);
+        let wt2 = crate::relay_log::runs(logs2.path())[0]["worktree"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(add_dir_of(&read_args(&agy_args)), None);
+        assert_eq!(
+            add_dir_of(&read_args(&stage_args)).as_deref(),
+            Some(wt2.as_str())
+        );
+
+        // Started at the top of the worktree: neither codex stage nor reviewer gets `--add-dir`.
+        let _ = std::fs::remove_file(&stage_args);
+        let _ = std::fs::remove_file(&review_args);
+        let mut o3 = opts(r.path(), &["codex"], Duration::from_secs(20));
+        o3.review = Some("codex".into());
+        let mut out3 = Vec::new();
+        assert_eq!(run(&mut out3, bin.path().as_os_str(), &o3), 0);
+        assert_eq!(add_dir_of(&read_args(&stage_args)), None);
+        assert_eq!(add_dir_of(&read_args(&review_args)), None);
+    }
+
+    #[test]
+    fn codex_stand_in_relay_run_uses_json_stream_and_records_final_text() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "codex",
+            r#"echo fixed > state.txt
+echo 'Reading additional input from stdin...' >&2
+cat <<'EOF'
+{"type":"thread.started","thread_id":"01a2a9f8-ac38-7822-b232-dd331c28e072"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Looking at the repo**"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"I will write the file."}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/bin/bash -lc 'echo good > f && cat f'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/bin/bash -lc 'echo good > f && cat f'","aggregated_output":"good\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"/bin/bash -lc false","aggregated_output":"","exit_code":1,"status":"failed"}}
+{"type":"item.started","item":{"id":"item_0","type":"file_change","changes":[{"path":"/w/f","kind":"add"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"file_change","changes":[{"path":"/w/f","kind":"add"}],"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_6","type":"agent_message","text":"Wrote f.\n\nAll done."}}
+{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":0,"output_tokens":100,"reasoning_output_tokens":0}}
+EOF"#,
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["codex"], Duration::from_secs(20));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Accepted"), "{text}");
+        let runs = crate::relay_log::runs(logs.path());
+        assert_eq!(runs.len(), 1);
+        let rec = &runs[0];
+        assert_eq!(rec["accepted"], true);
+        assert_eq!(rec["stages"][0]["agent"], "codex");
+        assert_eq!(rec["stages"][0]["tool_calls"], 3);
+        let dir = logs.path().join(rec["id"].as_str().unwrap());
+        let agent_log = std::fs::read_to_string(dir.join("stage1.agent.log")).unwrap();
+        assert!(agent_log.contains("Wrote f.\n\nAll done."), "{agent_log}");
+        assert!(!agent_log.contains("Looking at the repo"), "{agent_log}");
+    }
+
+    const CODEX_SIGNED_OUT_STDERR: &str = "Reading additional input from stdin...\n2026-12-29T01:22:37.969730Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: HTTP error: 401 Unauthorized, url: wss://api.openai.com/v1/responses";
+    const CODEX_SIGNED_OUT_ERROR: &str = "unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses, request id: req_123";
+
+    #[test]
+    fn program_log_line_yields_to_error_text_and_strips_prefix() {
+        assert_eq!(
+            failure_reason(CODEX_SIGNED_OUT_STDERR, Some(CODEX_SIGNED_OUT_ERROR)).as_deref(),
+            Some(CODEX_SIGNED_OUT_ERROR)
+        );
+        let stripped = "failed to connect to websocket: HTTP error: 401 Unauthorized, url: wss://api.openai.com/v1/responses";
+        assert_eq!(
+            failure_reason(CODEX_SIGNED_OUT_STDERR, None).as_deref(),
+            Some(stripped)
+        );
+        assert_eq!(
+            failure_reason(CODEX_SIGNED_OUT_STDERR, Some("   ")).as_deref(),
+            Some(stripped)
+        );
+        assert_eq!(
+            failure_reason("Error: Not signed in.\n", Some(CODEX_SIGNED_OUT_ERROR)).as_deref(),
+            Some("Error: Not signed in.")
+        );
+        for (stderr, error_text, expected) in [
+            (
+                "2026-12-29T01:22:37Z WARN a::b::c: retrying",
+                None,
+                "retrying",
+            ),
+            (
+                "2026-12-29T01:22:37+00:00  INFO  a::b: starting up",
+                None,
+                "starting up",
+            ),
+            (
+                "2026-12-29T01:22:37-0500 DEBUG a::b: details",
+                Some("real error"),
+                "real error",
+            ),
+            (
+                "2026-12-29 01:22:37.123ZTRACE a::b: trace error",
+                None,
+                "trace error",
+            ),
+            (
+                "2026-12-29T01:22:37Z ERROR Error: connection refused",
+                None,
+                "Error: connection refused",
+            ),
+            (
+                "2026-12-29T01:22:37Z ERROR failed to connect: timeout",
+                None,
+                "failed to connect: timeout",
+            ),
+            (
+                "2026-12-29T01:22:37Z ERRORS a::b: not a level",
+                Some("real error"),
+                "2026-12-29T01:22:37Z ERRORS a::b: not a level",
+            ),
+        ] {
+            assert_eq!(
+                failure_reason(stderr, error_text).as_deref(),
+                Some(expected),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn unchecked_run_says_no_agent_could_work_for_signed_out_codex() {
+        let bin = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        script(
+            bin.path(),
+            "codex",
+            &format!(
+                "cat >&2 <<'EOF'\n{CODEX_SIGNED_OUT_STDERR}\nEOF\ncat <<'EOF'\n{{\"type\":\"thread.started\",\"thread_id\":\"01a2a9f8-ac38-7822-b232-dd331c28e072\"}}\n{{\"type\":\"turn.started\"}}\n{{\"type\":\"turn.failed\",\"error\":{{\"message\":\"{CODEX_SIGNED_OUT_ERROR}\"}}}}\nEOF\nexit 1"
+            ),
+        );
+        let r = repo();
+        let mut o = opts(r.path(), &["codex"], Duration::from_secs(60));
+        o.unchecked = true;
+        o.accept.clear();
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        let code = run(&mut out, bin.path().as_os_str(), &o);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let id = crate::relay_log::runs(logs.path())[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            text.contains(&format!(
+                "note: codex said: {CODEX_SIGNED_OUT_ERROR} (sign in to codex on this machine with `codex login`), then: pipishrimp relay --resume {id}"
+            )),
+            "{text}"
+        );
+        let block = format!("\nNo agent could work:\n  codex: {CODEX_SIGNED_OUT_ERROR}\nLog:");
+        assert!(text.contains(&block), "{text}");
+        assert!(
+            text.contains(&format!("Continue:  pipishrimp relay --resume {id}")),
+            "{text}"
+        );
+        assert!(!text.contains("No agent changed a file"), "{text}");
+        assert!(!text.contains("(its own claim)"), "{text}");
+
+        // Edits inside a nested repository keep their ending even when the agent failed.
+        let bin2 = tempfile::tempdir().unwrap();
+        script(
+            bin2.path(),
+            "codex",
+            &format!(
+                "echo x > sub/file.txt\n{}",
+                fails_with("Error: Not signed in.")
+            ),
+        );
+        let r2 = repo();
+        let head = git(r2.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        let link = format!("160000,{head},sub");
+        git(r2.path(), &["update-index", "--add", "--cacheinfo", &link]);
+        git(r2.path(), &["commit", "-q", "-m", "submodule"]);
+        let mut o2 = opts(r2.path(), &["codex"], Duration::from_secs(60));
+        o2.unchecked = true;
+        o2.accept.clear();
+        let mut out2 = Vec::new();
+        let code2 = run(&mut out2, bin2.path().as_os_str(), &o2);
+        let text2 = String::from_utf8(out2).unwrap();
+        assert_eq!(code2, 1, "{text2}");
+        assert!(
+            text2.contains("the edits are inside sub (a submodule or nested repository)"),
+            "{text2}"
+        );
+        assert!(!text2.contains("No agent could work"), "{text2}");
     }
 
     #[test]
