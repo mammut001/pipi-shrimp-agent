@@ -642,7 +642,11 @@ this repository).
   only relay's work and `git merge <branch>` fast-forwards, and records `brought_in` in `run.json`. Conflicts are
   committed with their markers so the agent starts clean and is told to resolve them; remaining markers fail the
   stage (skipping `--accept`) on checked runs, become a caution with a `--resume` command on unchecked runs, and are
-  remembered by a plain `--resume`. If bringing them in fails, the merge is aborted and
+  remembered by a plain `--resume`. Conflicts that leave no markers are named to the agent as well, with what git
+  did: binary files, a file deleted on one side and changed on the other, a file renamed on both sides (both names
+  are there; one has to go) and a new file of yours that git could not place because relay moved its folder. Each
+  one that the agent did not settle becomes a caution at the end and stays on record for the next round
+  (`open_conflicts` in `run.json`). If bringing them in fails, the merge is aborted and
   the run goes on from the old tip. Endings that leave work on a branch print `Change it:`. Every
   other option keeps the old run's value unless you give it again. After merging, start a new relay for more changes.
   The run works in the same repository and subdirectory, wherever you start it.
