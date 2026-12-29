@@ -486,15 +486,17 @@ fn detached_start_duplicate_guard_wait_and_output_log() {
     assert!(fout.contains("Finished, NOT CHECKED:"), "{fout}");
     assert!(fout.contains("done detached"), "{fout}");
 
-    // relay-wait with no running relay exits 2 naming the newest run.
-    let (ncode, _nout, nerr) = e.run(&["relay-wait"]);
-    assert_eq!(ncode, 2, "{nerr}");
+    // relay-wait with no running relay shows the newest ended run from the last 24 hours.
+    let (ncode, nout, nerr) = e.run(&["relay-wait"]);
+    assert_eq!(ncode, 3, "stdout:\n{nout}\nstderr:\n{nerr}");
     assert!(
-        nerr.contains(&format!(
-            "relay-wait: no relay is running for this repository; the newest is {id} (not checked). Name a run."
+        nout.starts_with(&format!(
+            "no relay is running here now; this is the newest one, {id}:\n"
         )),
-        "{nerr}"
+        "{nout}"
     );
+    assert!(nout.contains("Finished, NOT CHECKED:"), "{nout}");
+    assert!(nout.contains("done detached"), "{nout}");
 }
 
 #[test]
@@ -1184,11 +1186,11 @@ fn broken_check_reports_before_agent_and_same_output_note() {
     let count = ctrl.path().join("count");
     let count2 = ctrl.path().join("count2");
 
-    // Same failure text apart from digits and trailing blanks.
+    // Same failure text apart from durations and trailing blanks.
     e.stand_in(
         "same-check",
         &format!(
-            "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; printf 'traceback at line %s   \\nModuleNotFoundError: No module named slug  \\n\\n' \"$n\" >&2; exit 1",
+            "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; printf 'failed in %s.03s   \\nModuleNotFoundError: No module named slug  \\n\\n' \"$n\" >&2; exit 1",
             count.display()
         ),
     );
@@ -1254,6 +1256,29 @@ fn broken_check_reports_before_agent_and_same_output_note() {
     assert_eq!(dout.matches(same_note).count(), 1, "{dout}");
     let dend_pos = dout.find("No stage passed").expect(&dout);
     assert!(!dout[dend_pos..].contains(same_note), "{dout}");
+
+    // Changed failure counts do NOT count as the same output.
+    let count3 = ctrl.path().join("count3");
+    e.stand_in(
+        "count-check",
+        &format!(
+            "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; printf '%s tests failed\\n' \"$n\" >&2; exit 1",
+            count3.display()
+        ),
+    );
+    let (ccode, cout, cerr) = e.run(&[
+        "relay",
+        "fix state.txt counts",
+        "--chain",
+        "agy",
+        "--accept",
+        "count-check",
+    ]);
+    assert_eq!(ccode, 1, "stdout:\n{cout}\nstderr:\n{cerr}");
+    assert!(
+        !cout.contains("the check printed the same as before any agent ran"),
+        "{cout}"
+    );
 }
 
 #[test]
@@ -1455,4 +1480,65 @@ fn outdated_skill_warns_on_new_run_and_detached_not_resume() {
     std::fs::write(&release, "go").unwrap();
     let (wcode, wout, werr) = e.run(&["relay-wait", &did, "--max", "30"]);
     assert_eq!(wcode, 3, "stdout:\n{wout}\nstderr:\n{werr}");
+}
+
+#[test]
+fn unchecked_followup_without_changes_warns_and_plain_resume_keeps_followup() {
+    // Item 1: unchecked follow-up with no file change warns under Check these first:.
+    let e = Env::new();
+    e.stand_in("agy", "echo fixed > state.txt");
+    let (code1, out1, err1) = e.run(&["relay", "fix state.txt", "--foreground"]);
+    assert_eq!(code1, 3, "stdout:\n{out1}\nstderr:\n{err1}");
+    assert!(
+        !out1.contains("no file changed since you asked for more"),
+        "{out1}"
+    );
+    let id1 = find_id(&out1).to_string();
+
+    e.stand_in("agy", "echo 'nothing to do'");
+    let (code2, out2, err2) =
+        e.run(&["relay", "--resume", &id1, "also handle X", "--foreground"]);
+    assert_eq!(code2, 3, "stdout:\n{out2}\nstderr:\n{err2}");
+    let expected_caution =
+        "no file changed since you asked for more, so the follow-up is probably not done";
+    assert!(out2.contains("Check these first:"), "{out2}");
+    assert!(out2.contains(expected_caution), "{out2}");
+    let rec2 = e.latest_run_json();
+    assert!(
+        rec2["cautions"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|v| v.as_str() == Some(expected_caution))),
+        "{rec2}"
+    );
+    assert!(rec2["followup_from"].as_str().is_some(), "{rec2}");
+
+    // Item 4: accepted run A -> follow-up B with no file change -> plain resume C with no file
+    // change stays a follow-up and is NOT reported as a bare Accepted.
+    let e2 = Env::new();
+    e2.stand_in("agy", "echo fixed > state.txt");
+    let (acode, aout, aerr) = e2.run(&[
+        "relay",
+        "fix state.txt",
+        "--chain",
+        "agy",
+        "--accept",
+        "grep -q fixed state.txt",
+    ]);
+    assert_eq!(acode, 0, "stdout:\n{aout}\nstderr:\n{aerr}");
+    let aid = find_id(&aout).to_string();
+
+    e2.stand_in("agy", "echo 'nothing to do'");
+    let (bcode, bout, berr) =
+        e2.run(&["relay", "--resume", &aid, "also handle X", "--foreground"]);
+    assert_eq!(bcode, 1, "stdout:\n{bout}\nstderr:\n{berr}");
+    let bid = find_id(&bout).to_string();
+    let brec = e2.latest_run_json();
+    let followup_from = brec["followup_from"].as_str().unwrap().to_string();
+
+    let (ccode, cout, cerr) = e2.run(&["relay", "--resume", &bid]);
+    assert_eq!(ccode, 1, "stdout:\n{cout}\nstderr:\n{cerr}");
+    assert!(cout.contains("Not finished:"), "{cout}");
+    assert!(!cout.contains("Accepted."), "{cout}");
+    let crec = e2.latest_run_json();
+    assert_eq!(crec["followup_from"].as_str(), Some(followup_from.as_str()));
 }

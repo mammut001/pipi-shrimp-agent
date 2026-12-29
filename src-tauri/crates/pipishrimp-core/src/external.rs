@@ -1908,6 +1908,39 @@ fn checkout_destinations(reflog: &str) -> std::collections::HashSet<&str> {
         .collect()
 }
 
+fn worktree_repo_dir(dir: &Path) -> Result<(String, bool), String> {
+    let top = git_checked(dir, &["rev-parse", "--show-toplevel"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if !top.is_empty() {
+        return Ok((top, false));
+    }
+    let is_bare = git_checked(dir, &["rev-parse", "--is-bare-repository"])
+        .is_some_and(|s| s.trim() == "true");
+    if is_bare {
+        if let Some(common) = git_checked(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        {
+            return Ok((common, true));
+        }
+    }
+    Err(format!(
+        "{} is not in a git repository (other agents work in a git worktree, so relay needs one)",
+        dir.display()
+    ))
+}
+
+fn no_commit_error(dir: &Path) -> String {
+    format!(
+        "the repository in {} has no commit yet; commit the files first (other agents start from the last commit)",
+        dir.display()
+    )
+}
+
 impl Worktree {
     pub fn create(dir: &Path) -> Result<Worktree, String> {
         Self::create_with_cancel(dir, None)
@@ -1917,14 +1950,10 @@ impl Worktree {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             return Err("could not create a worktree: cancelled".to_string());
         }
-        let top = git(dir, &["rev-parse", "--show-toplevel"]);
-        let top = top.trim();
+        let _ = worktree_repo_dir(dir)?;
         let base = git(dir, &["rev-parse", "HEAD"]).trim().to_string();
-        if top.is_empty() || base.is_empty() || !base.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(format!(
-                "{} is not a git repository with a commit (external agents work in a git worktree)",
-                dir.display()
-            ));
+        if base.is_empty() || !base.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(no_commit_error(dir));
         }
         Self::create_from_with_cancel(dir, &base, &base, cancel)
     }
@@ -1940,29 +1969,10 @@ impl Worktree {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             return Err("could not create a worktree: cancelled".to_string());
         }
-        let top = git_checked(dir, &["rev-parse", "--show-toplevel"])
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        let is_bare = git_checked(dir, &["rev-parse", "--is-bare-repository"])
-            .is_some_and(|s| s.trim() == "true");
-        let repo_dir = if !top.is_empty() {
-            top
-        } else if is_bare {
-            git_checked(
-                dir,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let (repo_dir, is_bare) = worktree_repo_dir(dir)?;
         let is_hex = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit());
-        if repo_dir.is_empty() || !is_hex(start) || !is_hex(base) {
-            return Err(format!(
-                "{} is not a git repository with a commit (external agents work in a git worktree)",
-                dir.display()
-            ));
+        if !is_hex(start) || !is_hex(base) {
+            return Err(no_commit_error(dir));
         }
         let repo = PathBuf::from(repo_dir);
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -5508,6 +5518,42 @@ mod tests {
             "hello\n"
         );
         let _ = std::fs::remove_dir_all(&wt.path);
+    }
+
+    #[test]
+    fn create_distinguishes_missing_repo_from_no_commit() {
+        let plain = tempfile::tempdir().unwrap();
+        let expected_not_repo = format!(
+            "{} is not in a git repository (other agents work in a git worktree, so relay needs one)",
+            plain.path().display()
+        );
+        assert_eq!(
+            Worktree::create(plain.path()).err().unwrap(),
+            expected_not_repo
+        );
+        assert_eq!(
+            Worktree::create_from_with_cancel(plain.path(), "deadbeef", "deadbeef", None)
+                .err()
+                .unwrap(),
+            expected_not_repo
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        git(empty.path(), &["init", "-q"]);
+        let expected_no_commit = format!(
+            "the repository in {} has no commit yet; commit the files first (other agents start from the last commit)",
+            empty.path().display()
+        );
+        assert_eq!(
+            Worktree::create(empty.path()).err().unwrap(),
+            expected_no_commit
+        );
+        assert_eq!(
+            Worktree::create_from_with_cancel(empty.path(), "", "", None)
+                .err()
+                .unwrap(),
+            expected_no_commit
+        );
     }
 
     #[cfg(unix)]

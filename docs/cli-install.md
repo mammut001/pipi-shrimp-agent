@@ -411,7 +411,11 @@ same bare task or follow-up twice while one is still running in the same reposit
 
 `pipishrimp relay-wait [RUN] [--max SECS]` waits up to `--max` seconds (default 100; `0` means no limit), prints the
 last 8 KB of `output.log` (or the `relay-log` view if absent) once the relay process has exited, and returns 0
-accepted, 1 not accepted, 2 usage, 3 not checked, 4 still running, or 129/130/143 interrupted. Ending `relay-wait`
+accepted, 1 not accepted, 2 usage, 3 not checked, 4 still running, or 129/130/143 interrupted. Without `RUN`, it
+takes the only running relay of this repository; if none is running and the newest ended (finished or interrupted)
+less than 24 hours ago, it prints `no relay is running here now; this is the newest one, <id>:` followed by the same
+output and exit code as `relay-wait <id>`. Older runs, runs whose state is unknown, or several running relays exit 2.
+Ending `relay-wait`
 never affects the run. `pipishrimp relay-stop [RUN]` sends `SIGTERM` to a verified live relay process and waits up to
 15 s for it to exit, keeping its work on the branch. For an orphaned agent, it prints what `relay-status` prints and
 signals nothing itself.

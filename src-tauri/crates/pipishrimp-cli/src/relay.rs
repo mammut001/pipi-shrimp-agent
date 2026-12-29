@@ -1560,8 +1560,119 @@ fn last_check_line(text: &str) -> Option<String> {
         .map(|l| l.chars().take(160).collect())
 }
 
-/// Normalize a check's output for comparison across runs: ignores ASCII digits and trailing
-/// blanks. Returns `None` when the output is empty or only blanks.
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn match_iso_date(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && is_word_byte(b[i - 1]) {
+        return None;
+    }
+    let s = b.get(i..i + 10)?;
+    let is_digits = |r: std::ops::Range<usize>| s[r].iter().all(u8::is_ascii_digit);
+    if is_digits(0..4) && s[4] == b'-' && is_digits(5..7) && s[7] == b'-' && is_digits(8..10) {
+        if b.get(i + 10).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        return Some(i + 10);
+    }
+    None
+}
+
+fn match_clock_time(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && b[i - 1].is_ascii_digit() {
+        return None;
+    }
+    let s = b.get(i..i + 8)?;
+    let is_digits = |r: std::ops::Range<usize>| s[r].iter().all(u8::is_ascii_digit);
+    if !(is_digits(0..2) && s[2] == b':' && is_digits(3..5) && s[5] == b':' && is_digits(6..8)) {
+        return None;
+    }
+    let mut end = i + 8;
+    if b.get(end) == Some(&b'.') && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+        while b.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+    }
+    if b.get(end).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(end)
+}
+
+fn match_hex_addr(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && is_word_byte(b[i - 1]) {
+        return None;
+    }
+    if b.get(i) != Some(&b'0') || !matches!(b.get(i + 1), Some(b'x' | b'X')) {
+        return None;
+    }
+    let mut end = i + 2;
+    while b.get(end).is_some_and(u8::is_ascii_hexdigit) {
+        end += 1;
+    }
+    if end == i + 2 || b.get(end).is_some_and(|c| is_word_byte(*c)) {
+        return None;
+    }
+    Some(end)
+}
+
+fn match_duration(b: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && (is_word_byte(b[i - 1]) || b[i - 1] == b'.') {
+        return None;
+    }
+    let mut pos = i;
+    while b.get(pos).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+    }
+    if pos == i {
+        return None;
+    }
+    if b.get(pos) == Some(&b'.') && b.get(pos + 1).is_some_and(u8::is_ascii_digit) {
+        pos += 1;
+        while b.get(pos).is_some_and(u8::is_ascii_digit) {
+            pos += 1;
+        }
+    }
+    if matches!(b.get(pos), Some(b' ' | b'\t')) {
+        pos += 1;
+    }
+    // Longest units first so e.g. `seconds` matches before `s` and `min` before `m`.
+    for unit in ["seconds", "secs", "sec", "min", "ms", "s", "m"] {
+        let u = unit.as_bytes();
+        if b.get(pos..pos + u.len()) == Some(u)
+            && !b.get(pos + u.len()).is_some_and(|c| is_word_byte(*c))
+        {
+            return Some(pos + u.len());
+        }
+    }
+    None
+}
+
+fn strip_volatile_tokens(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if let Some(end) = match_iso_date(b, i)
+            .or_else(|| match_clock_time(b, i))
+            .or_else(|| match_hex_addr(b, i))
+            .or_else(|| match_duration(b, i))
+        {
+            i = end;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    // Every dropped span consists solely of ASCII bytes, so the remainder is valid UTF-8.
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Normalize a check's output for comparison across runs: drops durations, clock times, ISO dates,
+/// hexadecimal addresses, and trailing blanks. Returns `None` when the output is empty or only
+/// blanks.
 fn same_check_key(text: &str) -> Option<String> {
     let shown = printable(text);
     if shown.trim().is_empty() {
@@ -1569,13 +1680,7 @@ fn same_check_key(text: &str) -> Option<String> {
     }
     let mut lines: Vec<String> = shown
         .lines()
-        .map(|l| {
-            l.chars()
-                .filter(|c| !c.is_ascii_digit())
-                .collect::<String>()
-                .trim_end()
-                .to_string()
-        })
+        .map(|l| strip_volatile_tokens(l).trim_end().to_string())
         .collect();
     while lines.last().is_some_and(String::is_empty) {
         lines.pop();
@@ -2320,8 +2425,8 @@ fn branch_unchanged(wt: &Worktree, normalized: Option<&str>, went_back: Option<&
     }
 }
 
-fn branch_diff_from_start_empty(wt: &Worktree, normalized: Option<&str>) -> bool {
-    let from = normalized.unwrap_or(&wt.start);
+fn branch_diff_from_start_empty(wt: &Worktree, from: Option<&str>) -> bool {
+    let from = from.unwrap_or(&wt.start);
     git(
         &wt.path,
         &[
@@ -3068,6 +3173,12 @@ fn run_inner_with_resume<W: Write>(
                 if plan.from_unchecked {
                     obj.insert("from_unchecked".to_string(), json!(true));
                 }
+                if let Some(from) = plan.followup_from.as_deref().or_else(|| {
+                    plan.is_followup
+                        .then(|| normalized.as_deref().unwrap_or(wt.start.as_str()))
+                }) {
+                    obj.insert("followup_from".to_string(), json!(from));
+                }
                 if carry.as_ref().is_some_and(|c| c.carried_over) {
                     obj.insert("carried_over".to_string(), json!(true));
                 }
@@ -3195,6 +3306,10 @@ fn run_inner_with_resume<W: Write>(
     let mut carried_passes = false;
     let from_unchecked = resume.as_ref().is_some_and(|p| p.from_unchecked);
     let is_followup = resume.as_ref().is_some_and(|p| p.is_followup);
+    let inherited_followup_from = resume.as_ref().and_then(|p| p.followup_from.clone());
+    let followup_diff_base = inherited_followup_from
+        .as_deref()
+        .or(normalized.as_deref());
     if opts.unchecked {
         for name in unlinked_dependencies(&wt, &prefix, &links) {
             let _ = writeln!(w, "{}", not_linked_note(&name));
@@ -4620,7 +4735,7 @@ fn run_inner_with_resume<W: Write>(
         // A stage cut off by a usage limit never settles.
         let no_followup_change = followup_already_passes
             && stage_accepted
-            && branch_diff_from_start_empty(&wt, normalized.as_deref());
+            && branch_diff_from_start_empty(&wt, followup_diff_base);
         let pass_shows_nothing = !opts.unchecked
             && stage_accepted
             && out_of_usage.is_none()
@@ -5115,6 +5230,12 @@ fn run_inner_with_resume<W: Write>(
         }
     } else if opts.unchecked {
         if not_checked_settled {
+            if is_followup && branch_diff_from_start_empty(&wt, followup_diff_base) {
+                cautions.push(
+                    "no file changed since you asked for more, so the follow-up is probably not done"
+                        .to_string(),
+                );
+            }
             if let Some(what) = accepted_left {
                 cautions.push(format!(
                     "the stage left a command running in the background ({what}); it was stopped"
@@ -14494,5 +14615,190 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn same_check_key_drops_volatile_tokens_only() {
+        // Durations in all supported forms normalize equally.
+        assert_eq!(
+            same_check_key("failed in 0.03s   \nboom\n\n"),
+            same_check_key("failed in 12.4 s\nboom")
+        );
+        assert_eq!(
+            same_check_key("done (12 ms) in 2 sec, 5 secs, 3 seconds, 1m, 4 min"),
+            same_check_key("done (999 ms) in 8 sec, 1 secs, 10 seconds, 9m, 20 min")
+        );
+        // Clock times (with and without fractional seconds), ISO dates, and hex addresses.
+        assert_eq!(
+            same_check_key("2026-12-28T12:34:56.789Z panic at 0x7fff5fbff8c0"),
+            same_check_key("2026-01-02T03:04:05Z panic at 0xdeadbeef")
+        );
+        // Changed counts, line numbers, and words starting with unit letters stay distinct.
+        assert_ne!(
+            same_check_key("3 tests failed in 0.03s"),
+            same_check_key("1 tests failed in 0.03s")
+        );
+        assert_ne!(
+            same_check_key("traceback at line 1"),
+            same_check_key("traceback at line 2")
+        );
+        assert_ne!(
+            same_check_key("3 src/lib.rs errors"),
+            same_check_key("1 src/lib.rs errors")
+        );
+        assert_ne!(same_check_key("12 meters"), same_check_key("5 meters"));
+        assert_ne!(same_check_key("foo12s"), same_check_key("foo99s"));
+    }
+
+    #[test]
+    fn open_followup_blocks_accept_without_agent_across_stageless_runs() {
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+        git(r.path(), &["branch", "relay/review", &base]);
+        git(r.path(), &["branch", "relay/fu-empty", &base]);
+        git(r.path(), &["branch", "relay/fu-empty-2", &base]);
+
+        // Run A: accepted under --review (interrupted during review so plain resume could accept).
+        write_run_json(
+            logs.path(),
+            "relay-review",
+            &json!({
+                "id": "relay-review", "started": 1_000, "finished": false, "interrupted": true,
+                "accepted": null, "accepted_commit": base, "review": "cursor-agent",
+                "task": "fix state.txt", "chain": ["agy"],
+                "accept": "grep -q fixed state.txt", "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/review", "worktree": "",
+                "stages": [{
+                    "n": 1, "agent": "agy", "how": "finished", "exit": 0,
+                    "timed_out": false, "stalled": false, "ended_early": false,
+                    "result_error": false, "out_of_usage": false, "usage_limit": null,
+                    "accepted": true, "accept_timed_out": false, "settled": "Ours", "files": 1,
+                }],
+            }),
+        );
+        // Run B: stage-less follow-up with followup_from recorded.
+        write_run_json(
+            logs.path(),
+            "relay-fu-empty",
+            &json!({
+                "id": "relay-fu-empty", "started": 1_001, "finished": false, "interrupted": true,
+                "resumed_from": "relay-review", "followup_from": base,
+                "task": "fix state.txt\n\n## Asked for after looking at the work so far\nalso X",
+                "chain": ["agy"], "accept": "grep -q fixed state.txt",
+                "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/fu-empty", "worktree": "",
+                "stages": [],
+            }),
+        );
+        // Plain resume of B blocks accept without an agent and inherits followup_from.
+        let req_b = resume_req("relay-fu-empty", r.path(), logs.path());
+        let (_, plan_b) = relay_resume::prepare(&req_b, &fast_clock()).unwrap();
+        assert!(plan_b.is_followup);
+        assert_eq!(plan_b.followup_from.as_deref(), Some(base.as_str()));
+        assert!(!plan_b.can_accept_without_agent_base);
+
+        // Run C: another stage-less run without followup_from sitting in front of B.
+        write_run_json(
+            logs.path(),
+            "relay-fu-empty-2",
+            &json!({
+                "id": "relay-fu-empty-2", "started": 1_002, "finished": false, "interrupted": true,
+                "resumed_from": "relay-fu-empty",
+                "task": "fix state.txt\n\n## Asked for after looking at the work so far\nalso X",
+                "chain": ["agy"], "accept": "grep -q fixed state.txt",
+                "repo": r.path().display().to_string(),
+                "base": base, "branch": "relay/fu-empty-2", "worktree": "",
+                "stages": [],
+            }),
+        );
+        let req_c = resume_req("relay-fu-empty-2", r.path(), logs.path());
+        let (_, plan_c) = relay_resume::prepare(&req_c, &fast_clock()).unwrap();
+        assert!(plan_c.is_followup);
+        assert_eq!(plan_c.followup_from.as_deref(), Some(base.as_str()));
+        assert!(!plan_c.can_accept_without_agent_base);
+    }
+
+    #[test]
+    fn inherited_followup_counts_earlier_stage_work_and_clears_after_not_checked() {
+        let bin = tempfile::tempdir().unwrap();
+        let r = repo();
+        let logs = tempfile::tempdir().unwrap();
+        let base = git(r.path(), &["rev-parse", "HEAD"]).trim().to_string();
+
+        // Run A: accepted run with state.txt=fixed.
+        script(bin.path(), "agy", "echo fixed > state.txt");
+        let mut o = opts(r.path(), &["agy"], Duration::from_secs(60));
+        o.log_root = Some(logs.path().to_path_buf());
+        let mut out = Vec::new();
+        assert_eq!(run(&mut out, bin.path().as_os_str(), &o), 0);
+        let a = crate::relay_log::runs(logs.path()).into_iter().next().unwrap();
+        let a_id = a["id"].as_str().unwrap().to_string();
+
+        // Run B: follow-up where agy edits extra.txt then exits 1 (not accepted).
+        script(bin.path(), "agy", "echo x > extra.txt; exit 1");
+        let mut req_b = resume_req(&a_id, r.path(), logs.path());
+        req_b.followup = Some("add extra.txt".to_string());
+        let mut out = Vec::new();
+        assert_eq!(
+            run_resume_inner(
+                &mut out,
+                bin.path().as_os_str(),
+                &req_b,
+                &StopFlag::new(),
+                &fast_clock(),
+            ),
+            1
+        );
+        let b = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == a_id.as_str())
+            .unwrap();
+        let b_id = b["id"].as_str().unwrap().to_string();
+        let followup_from = b["followup_from"].as_str().unwrap().to_string();
+
+        // Run C: plain resume of B where agy makes no further edits and exits 0.
+        // Because extra.txt changed since followup_from (B's work), C is accepted (with caution).
+        script(bin.path(), "agy", "echo 'already edited'");
+        let req_c = resume_req(&b_id, r.path(), logs.path());
+        let mut out = Vec::new();
+        let code_c = run_resume_inner(
+            &mut out,
+            bin.path().as_os_str(),
+            &req_c,
+            &StopFlag::new(),
+            &fast_clock(),
+        );
+        let text_c = String::from_utf8(out).unwrap();
+        assert_eq!(code_c, 0, "{text_c}");
+        assert!(
+            text_c.contains(
+                "the acceptance command already passed on the carried-over work, so a pass does not show that the follow-up was done"
+            ),
+            "{text_c}"
+        );
+        let c = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["resumed_from"] == b_id.as_str())
+            .unwrap();
+        assert_eq!(c["followup_from"].as_str(), Some(followup_from.as_str()));
+
+        // A settled NOT CHECKED run with followup_from does not pass it to a later plain resume.
+        write_run_json(
+            logs.path(),
+            "relay-nc-done",
+            &json!({
+                "id": "relay-nc-done", "started": 2_000, "finished": true,
+                "not_checked": true, "unchecked": true, "followup_from": base,
+                "task": "task", "chain": ["agy"], "accept": null,
+                "repo": r.path().display().to_string(),
+                "base": base, "branch": b["branch"].as_str().unwrap(), "worktree": "",
+                "stages": [],
+            }),
+        );
+        let req_nc = resume_req("relay-nc-done", r.path(), logs.path());
+        let (_, plan_nc) = relay_resume::prepare(&req_nc, &fast_clock()).unwrap();
+        assert!(!plan_nc.is_followup);
+        assert!(plan_nc.followup_from.is_none());
     }
 }

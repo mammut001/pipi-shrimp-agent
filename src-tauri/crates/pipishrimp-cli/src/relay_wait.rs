@@ -17,9 +17,20 @@ const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STOP_SLICE: Duration = Duration::from_millis(100);
 const FINAL_PID_GRACE: Duration = Duration::from_secs(10);
 const STOP_WAIT: Duration = Duration::from_secs(15);
+const RECENT_RUN_SECS: u64 = 24 * 60 * 60;
 
 fn is_running(run: &Value) -> bool {
     run["finished"].as_bool() != Some(true) && !is_interrupted(run) && alive(run) == Some(true)
+}
+
+fn is_ended(run: &Value) -> bool {
+    run["finished"].as_bool() == Some(true) || is_interrupted(run) || alive(run) == Some(false)
+}
+
+fn is_recent(run: &Value, now: u64) -> bool {
+    run["started"]
+        .as_u64()
+        .is_some_and(|started| now.saturating_sub(started) < RECENT_RUN_SECS)
 }
 
 fn read_run_json(dir: &Path) -> Option<Value> {
@@ -28,8 +39,16 @@ fn read_run_json(dir: &Path) -> Option<Value> {
 }
 
 /// Select the target run for `relay-wait` or `relay-stop`.
+/// Returns `(run, is_recent_ended)` where `is_recent_ended` is true when `relay-wait` was called
+/// without a run, nothing is running, and the newest ended run started less than 24 hours ago.
 /// Returns exit code 2 on usage / missing / ambiguous selection.
-fn select_run(cmd_name: &str, root: &Path, cwd: &Path, which: Option<&str>) -> Result<Value, i32> {
+fn select_run(
+    cmd_name: &str,
+    root: &Path,
+    cwd: &Path,
+    which: Option<&str>,
+    allow_recent_ended: bool,
+) -> Result<(Value, bool), i32> {
     let all = match try_runs(root) {
         Ok(all) => all,
         Err(e) => {
@@ -39,7 +58,7 @@ fn select_run(cmd_name: &str, root: &Path, cwd: &Path, which: Option<&str>) -> R
     };
     if let Some(id) = which {
         return match pick_run(&all, id) {
-            RunPick::One(r) => Ok(r.clone()),
+            RunPick::One(r) => Ok((r.clone(), false)),
             RunPick::None => {
                 eprintln!("{cmd_name}: no run matches `{id}`");
                 Err(2)
@@ -58,9 +77,12 @@ fn select_run(cmd_name: &str, root: &Path, cwd: &Path, which: Option<&str>) -> R
     let mine: Vec<&Value> = all.iter().filter(|r| here.owns(r)).collect();
     let running: Vec<&Value> = mine.iter().copied().filter(|r| is_running(r)).collect();
     match running.as_slice() {
-        [one] => Ok((*one).clone()),
+        [one] => Ok(((*one).clone(), false)),
         [] => {
             if let Some(newest) = mine.first() {
+                if allow_recent_ended && is_ended(newest) && is_recent(newest, relay_log::now()) {
+                    return Ok(((*newest).clone(), true));
+                }
                 let id = newest["id"].as_str().unwrap_or("?");
                 let result = result_word(newest);
                 eprintln!(
@@ -157,11 +179,17 @@ fn wait_run_with<W: Write>(
     final_grace: Duration,
     stop: &StopFlag,
 ) -> i32 {
-    let mut run = match select_run("relay-wait", root, cwd, which) {
-        Ok(r) => r,
+    let (mut run, recent_ended) = match select_run("relay-wait", root, cwd, which, true) {
+        Ok(sel) => sel,
         Err(code) => return code,
     };
     let id = run["id"].as_str().unwrap_or("?").to_string();
+    if recent_ended {
+        let _ = writeln!(
+            w,
+            "no relay is running here now; this is the newest one, {id}:"
+        );
+    }
     let run_dir = root.join(&id);
     let max_dur = (max_secs > 0).then(|| Duration::from_secs(max_secs));
     let start = Instant::now();
@@ -258,8 +286,8 @@ fn stop_run_with<W: Write>(
     stop_wait: Duration,
 ) -> i32 {
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut run = match select_run("relay-stop", root, cwd, which) {
-        Ok(r) => r,
+    let (mut run, _) = match select_run("relay-stop", root, cwd, which, false) {
+        Ok(sel) => sel,
         Err(code) => return code,
     };
     let id = run["id"].as_str().unwrap_or("?").to_string();
@@ -590,5 +618,142 @@ mod tests {
             text.contains("Continue:  pipishrimp relay --resume relay-2-0-0 --detach"),
             "{text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_without_run_shows_recent_ended_only_and_stop_never_does() {
+        use serde_json::json;
+        let logs = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let stop = StopFlag::new();
+        let now = relay_log::now();
+        let write_run = |id: &str, mut val: Value, output: &str| {
+            let dir = logs.path().join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            val["id"] = json!(id);
+            val["repo"] = json!(repo.path().display().to_string());
+            std::fs::write(dir.join("run.json"), val.to_string()).unwrap();
+            std::fs::write(dir.join("output.log"), output).unwrap();
+        };
+
+        // Recent finished run: relay-wait without a run prints header + exact relay-wait <id> output.
+        write_run(
+            "relay-1-0-0",
+            json!({
+                "started": now.saturating_sub(60),
+                "finished": true,
+                "accepted": true,
+                "task": "recent",
+                "branch": "relay/1-0-0",
+                "worktree": "/no/such/wt",
+                "stages": [],
+            }),
+            "VERDICT: Accepted.\n",
+        );
+        let mut explicit_out = Vec::new();
+        let explicit_code = wait_run_with(
+            &mut explicit_out,
+            logs.path(),
+            repo.path(),
+            Some("relay-1-0-0"),
+            5,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            &stop,
+        );
+        let mut auto_out = Vec::new();
+        let auto_code = wait_run_with(
+            &mut auto_out,
+            logs.path(),
+            repo.path(),
+            None,
+            5,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+            &stop,
+        );
+        assert_eq!(auto_code, explicit_code);
+        assert_eq!(
+            String::from_utf8(auto_out).unwrap(),
+            format!(
+                "no relay is running here now; this is the newest one, relay-1-0-0:\n{}",
+                String::from_utf8(explicit_out).unwrap()
+            )
+        );
+
+        // relay-stop without a run still refuses (exit 2).
+        let mut stop_out = Vec::new();
+        assert_eq!(
+            stop_run_with(&mut stop_out, logs.path(), repo.path(), None, Duration::from_secs(1)),
+            2
+        );
+        assert!(stop_out.is_empty());
+
+        // Finished run older than 24 hours: exit 2 as before.
+        write_run(
+            "relay-1-0-0",
+            json!({
+                "started": now.saturating_sub(RECENT_RUN_SECS + 60),
+                "finished": true,
+                "accepted": true,
+                "task": "old",
+                "branch": "relay/1-0-0",
+                "worktree": "/no/such/wt",
+                "stages": [],
+            }),
+            "VERDICT: Accepted.\n",
+        );
+        let mut old_out = Vec::new();
+        assert_eq!(
+            wait_run_with(
+                &mut old_out,
+                logs.path(),
+                repo.path(),
+                None,
+                5,
+                Duration::from_millis(50),
+                Duration::from_secs(1),
+                &stop,
+            ),
+            2
+        );
+        assert!(old_out.is_empty());
+
+        // Recent run whose state is unknown (no pid, not finished, not interrupted): exit 2.
+        write_run(
+            "relay-2-0-0",
+            json!({
+                "started": now.saturating_sub(30),
+                "finished": false,
+                "task": "unknown",
+                "branch": "relay/2-0-0",
+                "worktree": "/no/such/wt",
+                "stages": [],
+            }),
+            "",
+        );
+        let mut unk_out = Vec::new();
+        assert_eq!(
+            wait_run_with(
+                &mut unk_out,
+                logs.path(),
+                repo.path(),
+                None,
+                5,
+                Duration::from_millis(50),
+                Duration::from_secs(1),
+                &stop,
+            ),
+            2
+        );
+        assert!(unk_out.is_empty());
     }
 }

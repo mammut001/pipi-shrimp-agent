@@ -54,8 +54,12 @@ pub(crate) struct ResumePlan {
     pub from_unchecked: bool,
     /// Branch of the user's checkout when the original run started.
     pub started_on: Option<String>,
-    /// True when the caller supplied follow-up text (`--resume <run> "<text>"`).
+    /// True when this run is a follow-up (either new text was supplied now, or inherited from an
+    /// unfinished follow-up run).
     pub is_followup: bool,
+    /// Commit an open follow-up started from when inherited by a plain resume. `None` for a fresh
+    /// follow-up (which records its own start commit) and for non-follow-ups.
+    pub followup_from: Option<String>,
 }
 
 const FOLLOWUP_HEADING: &str = "## Asked for after looking at the work so far";
@@ -472,16 +476,32 @@ fn can_accept_without_agent_base(old: &Value, effective_old: &Value, accept: &st
         && (under_review || (no_preflight && only_acceptance_unanswered(last)))
 }
 
+fn is_settled(run: &Value) -> bool {
+    run["finished"].as_bool() == Some(true)
+        && (run["accepted"].as_bool() == Some(true) || run["not_checked"].as_bool() == Some(true))
+}
+
+fn open_followup_from(run: &Value) -> Option<&str> {
+    (!is_settled(run))
+        .then(|| run["followup_from"].as_str())
+        .flatten()
+        .filter(|s| is_hex_sha(s))
+}
+
 /// Follow `resumed_from` while a resumed run has no stages of its own, reporting whether any
-/// intermediate run carried over uncommitted changes.
-fn effective_origin(root: &Path, old: &Value, old_id: &str) -> (Value, bool) {
+/// intermediate run carried over uncommitted changes or had an open follow-up.
+fn effective_origin(root: &Path, old: &Value, old_id: &str) -> (Value, bool, Option<String>) {
     let mut cur = old.clone();
     let mut carried_between = false;
+    let mut followup_between: Option<String> = None;
     let mut seen = HashSet::new();
     seen.insert(old_id.to_string());
     while cur["stages"].as_array().is_none_or(|s| s.is_empty()) {
         if cur["carried_over"].as_bool() == Some(true) {
             carried_between = true;
+        }
+        if followup_between.is_none() {
+            followup_between = open_followup_from(&cur).map(str::to_string);
         }
         let Some(parent_id) = cur["resumed_from"]
             .as_str()
@@ -500,7 +520,7 @@ fn effective_origin(root: &Path, old: &Value, old_id: &str) -> (Value, bool) {
         };
         cur = parent;
     }
-    (cur, carried_between)
+    (cur, carried_between, followup_between)
 }
 
 /// Walk all stages in order like the live relay loop: set by an out-of-usage stage, cleared by a
@@ -722,7 +742,7 @@ pub(crate) fn prepare(
     let Some(root) = req.log_root.as_deref() else {
         return Err("no data directory available (set PIPI_SHRIMP_DATA_DIR)".to_string());
     };
-    let is_followup = match &req.followup {
+    let req_is_followup = match &req.followup {
         Some(text) if text.trim().is_empty() => {
             return Err(
                 "the task is empty (give a prompt, or `-` with the task on stdin)".to_string(),
@@ -732,7 +752,7 @@ pub(crate) fn prepare(
         None => false,
     };
     let old = select_run(root, &req.cwd, &req.run)?;
-    let old_id = check_resumable(&old, is_followup)?;
+    let old_id = check_resumable(&old, req_is_followup)?;
     let all = relay_log::runs(root);
     let mut continued_as = None;
     if let Some(next) = relay_log::continuation(&all, &old_id) {
@@ -801,7 +821,16 @@ pub(crate) fn prepare(
         old_tip = commit.to_string();
         old_worktree = None;
     }
-    let (effective_old, carried_between) = effective_origin(root, &old, &old_id);
+    let (effective_old, carried_between, followup_between) =
+        effective_origin(root, &old, &old_id);
+    let followup_from = if req_is_followup {
+        None
+    } else {
+        open_followup_from(&old)
+            .map(str::to_string)
+            .or_else(|| (!is_settled(&old)).then_some(followup_between).flatten())
+    };
+    let is_followup = req_is_followup || followup_from.is_some();
     let effective_id = effective_old["id"].as_str().unwrap_or(&old_id);
     let effective_log_dir = root.join(effective_id);
     let stages = effective_old["stages"].as_array().map(Vec::as_slice);
@@ -866,6 +895,7 @@ pub(crate) fn prepare(
             || old["from_unchecked"].as_bool() == Some(true)
             || matches!(old.get("accept"), Some(Value::Null)),
         is_followup,
+        followup_from,
         started_on: old["started_on"]
             .as_str()
             .filter(|s| !s.is_empty())

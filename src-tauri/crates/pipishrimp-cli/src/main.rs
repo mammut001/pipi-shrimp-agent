@@ -474,7 +474,7 @@ enum Command {
     /// Wait for a running `relay` and print the end of its output (returns within `--max` seconds)
     #[command(name = "relay-wait")]
     RelayWait {
-        /// A run id, unique prefix, or `last`; omitted takes the only running relay of this repository
+        /// A run id, unique prefix, or `last`; omitted takes the only running relay of this repository, or the newest ended one from the last 24 hours
         run: Option<String>,
         /// Maximum seconds to wait before returning 4 (0 means no limit)
         #[arg(long, default_value_t = 100, value_name = "SECS")]
