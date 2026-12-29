@@ -4679,8 +4679,7 @@ fn run_inner_with_resume<W: Write>(
             let _ = writeln!(w, "{note}");
         }
         if !opts.unchecked {
-            let is_same = if files > 0
-                && !stage_accepted
+            let is_same = if !stage_accepted
                 && !accept_timed_out
                 && accept_start_error.is_none()
                 && matches!(accept_exit, Some(c) if c != 0 && c != 126 && c != 127)
@@ -4695,8 +4694,9 @@ fn run_inner_with_resume<W: Write>(
                 None
             };
             last_check_same = is_same;
+            // An agent that changed nothing cannot change what the check prints.
             if let Some(line) = &last_check_same {
-                if !same_check_noted {
+                if files > 0 && !same_check_noted {
                     same_check_noted = true;
                     let _ = writeln!(
                         w,
@@ -5402,7 +5402,7 @@ fn run_inner_with_resume<W: Write>(
                 let _ = writeln!(w, "  | {line}");
             }
         }
-        if let Some(line) = &last_check_same {
+        if let Some(line) = last_check_same.as_ref().filter(|_| same_check_noted) {
             let _ = writeln!(
                 w,
                 "note: the check printed the same as before any agent ran; if that is not the failure you expect, the command itself is wrong: {line}"
