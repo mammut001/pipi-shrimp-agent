@@ -15563,7 +15563,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         req.followup = Some("keep both changes".into());
         req.repair = Some(1);
         req.accept = Some(format!(
-            "grep -q fixed state.txt && touch '{}'",
+            "grep -q fixed state.txt && if [ -f note.txt ]; then touch '{}'; fi",
             accept_ran.display()
         ));
         let mut out = Vec::new();
@@ -15699,30 +15699,30 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
             (r, logs, b_id, b, text, prompt_path)
         };
 
-        // Leaving e/new.txt unchanged warns to check the place (never "relay had deleted it").
+        // git moves the file along with the renamed folder. Leaving it unchanged warns to check the place (never "relay had deleted it").
         let bin = tempfile::tempdir().unwrap();
         let rec = tempfile::tempdir().unwrap();
         let (r, logs, b_id, b, text, prompt_path) = setup(bin.path(), rec.path());
         let prompt = std::fs::read_to_string(&prompt_path).unwrap();
         assert!(
             prompt.contains(
-                "e/new.txt (new on one side; git could not decide where it belongs, keep it and check the place)"
+                "f/new.txt (new on one side; git could not decide where it belongs, keep it and check the place)"
             ),
             "{prompt}"
         );
         assert!(!prompt.contains("relay had deleted it"), "{prompt}");
         assert!(
-            text.contains("git could not decide where e/new.txt belongs: check the place"),
+            text.contains("git could not decide where f/new.txt belongs: check the place"),
             "{text}"
         );
-        assert_eq!(b["open_conflicts"][0]["path"], "e/new.txt");
+        assert_eq!(b["open_conflicts"][0]["path"], "f/new.txt");
         assert_eq!(b["open_conflicts"][0]["kind"], "unplaced");
         assert_eq!(b["open_conflicts"][0]["from_theirs"], true);
 
-        // Removing e/new.txt without placing its blob elsewhere warns it is missing.
-        script(bin.path(), "agy", "rm e/new.txt");
+        // Removing f/new.txt without placing its blob elsewhere warns it is missing.
+        script(bin.path(), "agy", "rm f/new.txt");
         let mut req_rm = resume_req(&b_id, r.path(), logs.path());
-        req_rm.followup = Some("remove e/new.txt".into());
+        req_rm.followup = Some("remove the new file".into());
         let mut out = Vec::new();
         let code_rm = run_resume_inner(
             &mut out,
@@ -15734,17 +15734,17 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let text_rm = String::from_utf8(out).unwrap();
         assert_eq!(code_rm, 0, "{text_rm}");
         assert!(
-            text_rm.contains("the new file e/new.txt of main is not on the relay branch"),
+            text_rm.contains("the new file f/new.txt of master is not on the relay branch"),
             "{text_rm}"
         );
 
-        // Moving e/new.txt to f/new.txt keeps the blob and clears the caution.
+        // Moving it keeps the blob and clears the caution.
         let bin2 = tempfile::tempdir().unwrap();
         let rec2 = tempfile::tempdir().unwrap();
         let (r2, logs2, b_id2, _, _, _) = setup(bin2.path(), rec2.path());
-        script(bin2.path(), "agy", "mv e/new.txt f/new.txt");
+        script(bin2.path(), "agy", "mv f/new.txt other.txt");
         let mut req_mv = resume_req(&b_id2, r2.path(), logs2.path());
-        req_mv.followup = Some("move e/new.txt".into());
+        req_mv.followup = Some("move the new file".into());
         let mut out = Vec::new();
         let code_mv = run_resume_inner(
             &mut out,
@@ -15755,7 +15755,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         );
         let text_mv = String::from_utf8(out).unwrap();
         assert_eq!(code_mv, 0, "{text_mv}");
-        assert!(!text_mv.contains("e/new.txt"), "{text_mv}");
+        assert!(!text_mv.contains("f/new.txt"), "{text_mv}");
         let moved = crate::relay_log::runs(logs2.path())
             .into_iter()
             .find(|v| v["resumed_from"] == b_id2.as_str())
@@ -15971,7 +15971,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let mut req2 = resume_req(&a_id2, r2.path(), logs2.path());
         req2.followup = Some("keep both changes".into());
         req2.accept = Some(format!(
-            "grep -q fixed state.txt && touch '{}'",
+            "grep -q fixed state.txt && if [ -f note.txt ]; then touch '{}'; fi",
             accept_ran.display()
         ));
         let mut out = Vec::new();

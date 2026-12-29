@@ -2666,6 +2666,7 @@ mod tests {
         let r = repo();
         let tmp = tempfile::tempdir().unwrap();
         let wb = tmp.path().join("wb");
+        let base = g(r.path(), &["rev-parse", "main"]).trim().to_string();
         g(
             r.path(),
             &[
@@ -2697,6 +2698,7 @@ mod tests {
             10,
         );
         patch(root.path(), "relay-3-3-0", "started_on", json!("main"));
+        patch(root.path(), "relay-3-3-0", "base", json!(base));
 
         let mut preview = Vec::new();
         assert_eq!(run(&mut preview, root.path(), 3, false), 0);
