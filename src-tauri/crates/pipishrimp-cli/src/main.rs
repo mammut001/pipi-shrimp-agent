@@ -1149,7 +1149,7 @@ async fn real_main(cli: Cli) -> i32 {
                     println!("{}", relay_detach::FOREGROUND_NOTE);
                 }
             }
-            let (picked_chain, chain_from, picked_note, codex_note) =
+            let (picked_chain, chain_from, picked_note, codex_note, agy_note) =
                 if resume.is_none() && chain.is_none() {
                     let now_secs = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1164,11 +1164,13 @@ async fn real_main(cli: Cli) -> i32 {
                             let specs = picked.agents.iter().map(|p| p.spec.clone()).collect();
                             let note = relay_defaults::format_picked(&picked.agents);
                             let codex_note = picked.codex_note().map(str::to_string);
+                            let agy_note = picked.agy_note().map(str::to_string);
                             (
                                 Some(specs),
                                 Some("picked".to_string()),
                                 Some(note),
                                 codex_note,
+                                agy_note,
                             )
                         }
                         Err(e) => {
@@ -1177,7 +1179,7 @@ async fn real_main(cli: Cli) -> i32 {
                         }
                     }
                 } else {
-                    (chain.clone(), Some("typed".to_string()), None, None)
+                    (chain.clone(), Some("typed".to_string()), None, None, None)
                 };
             let stop = std::sync::Arc::new(relay::StopFlag::new());
             spawn_relay_signal_handler(stop.clone());
@@ -1222,6 +1224,7 @@ async fn real_main(cli: Cli) -> i32 {
                     chain_from,
                     picked_note,
                     codex_note,
+                    agy_note,
                     accept_host,
                     accept_timeout: std::time::Duration::from_secs(
                         accept_timeout.unwrap_or(relay::DEFAULT_ACCEPT_TIMEOUT_SECS),

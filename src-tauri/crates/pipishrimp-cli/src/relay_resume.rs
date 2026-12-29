@@ -427,6 +427,7 @@ fn merge_options(
         chain_from,
         picked_note: None,
         codex_note: None,
+        agy_note: None,
         accept_host,
         accept_timeout,
         stage_timeout,

@@ -86,6 +86,8 @@ pub struct RelayOptions {
     pub picked_note: Option<String>,
     /// Printed right after `where:  ...` when Codex was left out or put last for sign-in.
     pub codex_note: Option<String>,
+    /// Printed next to `codex_note` (or in the header on `--resume`) when `agy` is not signed in.
+    pub agy_note: Option<String>,
     /// Run `accept` over ssh in `<PATH>-relay-check` on this `HOST:PATH` instead of locally.
     pub accept_host: Option<String>,
     /// Time limit of each run of `accept`, the one before the first agent included.
@@ -1342,6 +1344,14 @@ fn needs_sign_in(reason: &str, agent: &str) -> bool {
         .iter()
         .any(|mark| low.contains(mark))
         || (agent == "claude" && low.contains("please run /login"))
+        || (agent == "agy"
+            && [
+                "authentication timed out",
+                "authentication required",
+                "please sign in",
+            ]
+            .iter()
+            .any(|mark| low.contains(mark)))
         || (agent == "codex"
             && [
                 "401 unauthorized",
@@ -3839,13 +3849,27 @@ fn run_resume_inner<W: Write>(
     stop: &StopFlag,
     clock: &WaitClock<'_>,
 ) -> i32 {
-    let (opts, plan) = match relay_resume::prepare(req, clock) {
+    let (mut opts, plan) = match relay_resume::prepare(req, clock) {
         Ok(pair) => pair,
         Err(e) => {
             let _ = writeln!(w, "relay: {e}");
             return 2;
         }
     };
+    if stop.exit_code().is_none()
+        && req.chain.is_none()
+        && opts.chain_from.as_deref() == Some("picked")
+    {
+        let now = (clock.now_secs)();
+        if let Some(note) = crate::relay_defaults::reorder_resumed_chain(
+            &mut opts.chain,
+            path_var,
+            opts.log_root.as_deref(),
+            now,
+        ) {
+            opts.agy_note = Some(note);
+        }
+    }
     run_inner_with_resume(w, path_var, &opts, stop, clock, Some(plan))
 }
 
@@ -4634,6 +4658,11 @@ fn run_inner_with_resume<W: Write>(
         if let Some(codex_note) = &opts.codex_note {
             let _ = writeln!(w, "{codex_note}");
         }
+        if let Some(agy_note) = &opts.agy_note {
+            let _ = writeln!(w, "{agy_note}");
+        }
+    } else if let Some(agy_note) = &opts.agy_note {
+        let _ = writeln!(w, "{agy_note}");
     }
     if opts.unchecked {
         let _ = writeln!(
@@ -7628,6 +7657,7 @@ mod tests {
             chain_from: None,
             picked_note: None,
             codex_note: None,
+            agy_note: None,
             accept_host: None,
             accept_timeout: Duration::from_secs(600),
             stage_timeout: timeout,
@@ -18432,6 +18462,135 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
     }
 
     #[test]
+    fn resume_of_picked_chain_reorders_signed_out_agy_and_typed_chain_does_not() {
+        let bin = tempfile::tempdir().unwrap();
+        let rec = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let r = repo();
+        let agy_calls = rec.path().join("agy.calls");
+        script(
+            bin.path(),
+            "agy",
+            &format!(
+                "if [ \"$1\" = models ]; then\n\
+                   printf '%s\\n' \"$*\" >> '{}'\n\
+                   echo 'Error: Please sign in to view available models.' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 echo 'Error: authentication timed out.' >&2\n\
+                 exit 1",
+                agy_calls.display()
+            ),
+        );
+        script(bin.path(), "claude", "exit 1");
+
+        // Run 1: picked chain with agy (model preserved) and claude.
+        let mut o1 = opts(
+            r.path(),
+            &["agy:gemini-helium-high", "claude:sonnet"],
+            Duration::from_secs(60),
+        );
+        o1.chain_from = Some("picked".into());
+        o1.log_root = Some(logs.path().to_path_buf());
+        let mut out1 = Vec::new();
+        let code1 = run(&mut out1, bin.path().as_os_str(), &o1);
+        let text1 = String::from_utf8(out1).unwrap();
+        assert_eq!(code1, 1, "{text1}");
+        assert!(
+            text1.contains("(sign in to agy on this machine)"),
+            "{text1}"
+        );
+        let rec1 = crate::relay_log::runs(logs.path())
+            .into_iter()
+            .find(|v| v["chain_from"] == "picked")
+            .unwrap();
+        let id1 = rec1["id"].as_str().unwrap().to_string();
+        assert_eq!(rec1["stages"][0]["needs_sign_in"], true, "{rec1}");
+
+        let resume_req = |run_id: &str, chain: Option<Vec<String>>| ResumeOptions {
+            run: run_id.to_string(),
+            cwd: r.path().to_path_buf(),
+            log_root: Some(logs.path().to_path_buf()),
+            followup: None,
+            chain,
+            accept: None,
+            accept_host: None,
+            accept_timeout: None,
+            stage_timeout: None,
+            repair: None,
+            idle_timeout: None,
+            link: None,
+            wait_for_limit: None,
+            review: None,
+            review_rounds: None,
+            detached: false,
+        };
+
+        // Resume without --chain of a picked run: asks agy once, moves it to the end, keeps
+        // models, and prints the note.
+        let _ = std::fs::remove_file(&agy_calls);
+        let mut out2 = Vec::new();
+        let _ = run_resume(&mut out2, bin.path().as_os_str(), &resume_req(&id1, None));
+        let text2 = String::from_utf8(out2).unwrap();
+        assert_eq!(std::fs::read_to_string(&agy_calls).unwrap(), "models\n");
+        assert!(
+            text2.contains(crate::relay_defaults::AGY_NOT_SIGNED_IN_NOTE),
+            "{text2}"
+        );
+        let rec2 = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(
+            rec2["chain"],
+            json!(["claude:sonnet", "agy:gemini-helium-high"])
+        );
+        assert_eq!(rec2["stages"][0]["agent"], "claude");
+
+        // Resume WITH --chain: does not ask agy, keeps typed order, no note.
+        let _ = std::fs::remove_file(&agy_calls);
+        let mut out3 = Vec::new();
+        let _ = run_resume(
+            &mut out3,
+            bin.path().as_os_str(),
+            &resume_req(
+                &id1,
+                Some(vec![
+                    "agy:gemini-helium-high".into(),
+                    "claude:sonnet".into(),
+                ]),
+            ),
+        );
+        let text3 = String::from_utf8(out3).unwrap();
+        assert!(!agy_calls.exists(), "typed --chain must not call models");
+        assert!(
+            !text3.contains(crate::relay_defaults::AGY_NOT_SIGNED_IN_NOTE),
+            "{text3}"
+        );
+        let rec3 = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(
+            rec3["chain"],
+            json!(["agy:gemini-helium-high", "claude:sonnet"])
+        );
+        assert_eq!(rec3["chain_from"], "typed");
+
+        // Resume of a typed run without --chain: does not ask agy, keeps order, no note.
+        let id3 = rec3["id"].as_str().unwrap().to_string();
+        let _ = std::fs::remove_file(&agy_calls);
+        let mut out4 = Vec::new();
+        let _ = run_resume(&mut out4, bin.path().as_os_str(), &resume_req(&id3, None));
+        let text4 = String::from_utf8(out4).unwrap();
+        assert!(!agy_calls.exists(), "typed run resume must not call models");
+        assert!(
+            !text4.contains(crate::relay_defaults::AGY_NOT_SIGNED_IN_NOTE),
+            "{text4}"
+        );
+        let rec4 = &crate::relay_log::runs(logs.path())[0];
+        assert_eq!(
+            rec4["chain"],
+            json!(["agy:gemini-helium-high", "claude:sonnet"])
+        );
+        assert_eq!(rec4["stages"][0]["agent"], "agy");
+    }
+
+    #[test]
     fn early_stage_record_stopped_during_check_writes_needs_sign_in() {
         let bin = tempfile::tempdir().unwrap();
         let rec = tempfile::tempdir().unwrap();
@@ -18834,6 +18993,19 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
                 reason_hint_with(expired, "codex", 0, Some("1-2-0"), |_| false),
                 " (sign in to codex on this machine with `codex login`), then: pipishrimp relay --resume 1-2-0",
                 "{expired}"
+            );
+        }
+        for agy_msg in [
+            "Error: authentication timed out.",
+            "AUTHENTICATION REQUIRED to continue",
+            "Error: Please sign in to view available models.",
+        ] {
+            assert!(needs_sign_in(agy_msg, "agy"), "{agy_msg}");
+            assert!(!needs_sign_in(agy_msg, "claude"), "{agy_msg}");
+            assert_eq!(
+                reason_hint_with(agy_msg, "agy", 0, Some("1-2-0"), |_| false),
+                " (sign in to agy on this machine), then: pipishrimp relay --resume 1-2-0",
+                "{agy_msg}"
             );
         }
     }

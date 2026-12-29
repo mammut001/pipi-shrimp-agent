@@ -735,6 +735,7 @@ mod tests {
                 chain_from: None,
                 picked_note: None,
                 codex_note: None,
+                agy_note: None,
                 accept_host: None,
                 accept_timeout: Duration::from_secs(600),
                 stage_timeout: Duration::from_secs(120),
