@@ -25,6 +25,7 @@ pub(crate) struct LastStageInfo {
     pub how: Option<String>,
     pub changed: Option<String>,
     pub error_text: Option<String>,
+    pub worked: bool,
 }
 
 pub(crate) struct ResumePlan {
@@ -106,6 +107,7 @@ impl ResumePlan {
                 how: last.how.clone(),
                 changed: last.changed.clone(),
                 error_text: last.error_text.clone(),
+                worked: last.worked,
             },
             None => PreviousRun {
                 name: format!("previous run {}", self.old_id),
@@ -123,6 +125,7 @@ impl ResumePlan {
                 how: None,
                 changed: None,
                 error_text: None,
+                worked: true,
             },
         }
     }
@@ -526,6 +529,60 @@ fn effective_origin(root: &Path, old: &Value, old_id: &str) -> (Value, bool, Opt
     (cur, carried_between, followup_between)
 }
 
+fn is_empty_blocked_stage(stage: &Value) -> bool {
+    stage["files"].as_u64() == Some(0)
+        && (stage["out_of_usage"].as_bool() == Some(true)
+            || stage["needs_sign_in"].as_bool() == Some(true))
+}
+
+/// Last stage that is not an empty out-of-usage or needs-sign-in stage, walking back through
+/// `resumed_from` while a run has only such stages (or none). When every stage found is of that
+/// kind, falls back to the last stage of `effective_old`.
+///
+/// Returns `(stage, log_dir, carried_between, logs_pruned)`.
+fn find_previous_stage(
+    root: &Path,
+    effective_old: &Value,
+    effective_id: &str,
+) -> Option<(Value, PathBuf, bool, bool)> {
+    let mut cur = effective_old.clone();
+    let mut cur_id = effective_id.to_string();
+    let mut carried_between = false;
+    let mut seen = HashSet::new();
+    seen.insert(cur_id.clone());
+    loop {
+        if let Some(stages) = cur["stages"].as_array() {
+            if let Some(s) = stages.iter().rev().find(|s| !is_empty_blocked_stage(s)) {
+                let pruned = cur["logs_pruned"].as_bool() == Some(true);
+                return Some((s.clone(), root.join(&cur_id), carried_between, pruned));
+            }
+        }
+        if cur["carried_over"].as_bool() == Some(true) {
+            carried_between = true;
+        }
+        let Some(parent_id) = cur["resumed_from"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..")
+        else {
+            break;
+        };
+        if !seen.insert(parent_id.to_string()) || seen.len() > 32 {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(parent_id).join("run.json")) else {
+            break;
+        };
+        let Ok(parent) = serde_json::from_str::<Value>(&text) else {
+            break;
+        };
+        cur_id = parent_id.to_string();
+        cur = parent;
+    }
+    let last = effective_old["stages"].as_array().and_then(|s| s.last())?;
+    let pruned = effective_old["logs_pruned"].as_bool() == Some(true);
+    Some((last.clone(), root.join(effective_id), false, pruned))
+}
+
 /// Walk all stages in order like the live relay loop: set by an out-of-usage stage, cleared by a
 /// clean finish. A resumed run starts from the `usage_guard` it recorded.
 fn replay_out_of_usage(
@@ -926,14 +983,16 @@ pub(crate) fn prepare(
     };
     let is_followup = req_is_followup || followup_from.is_some();
     let effective_id = effective_old["id"].as_str().unwrap_or(&old_id);
-    let effective_log_dir = root.join(effective_id);
     let stages = effective_old["stages"].as_array().map(Vec::as_slice);
     let has_stage = stages.is_some_and(|s| !s.is_empty());
-    let last_stage = stages.and_then(|s| s.last()).map(|s| {
+    let prev_stage = find_previous_stage(root, &effective_old, effective_id);
+    let report_gone = prev_stage.as_ref().is_some_and(|(_, _, _, pruned)| *pruned);
+    let last_stage = prev_stage.map(|(s, log_dir, carried_since, _)| {
         let name = s["agent"].as_str().unwrap_or("previous agent").to_string();
-        let (stdout, stderr) = read_old_stage_log(&effective_log_dir, s);
-        let clean_finish = is_clean_normal_stage(s);
+        let (stdout, stderr) = read_old_stage_log(&log_dir, &s);
+        let clean_finish = is_clean_normal_stage(&s);
         let out_of_usage = s["out_of_usage"].as_bool() == Some(true);
+        let empty_blocked = is_empty_blocked_stage(&s);
         LastStageInfo {
             name,
             stdout,
@@ -944,8 +1003,11 @@ pub(crate) fn prepare(
                 .as_str()
                 .filter(|h| !clean_finish && *h != "finished")
                 .map(str::to_string),
-            changed: s["changed_paths"].as_str().map(str::to_string),
+            changed: (!carried_since)
+                .then(|| s["changed_paths"].as_str().map(str::to_string))
+                .flatten(),
             error_text: s["error_text"].as_str().map(str::to_string),
+            worked: !empty_blocked,
         }
     });
     let (ended_out_of_usage, replayed_passed) = replay_out_of_usage(
@@ -982,7 +1044,7 @@ pub(crate) fn prepare(
         out_of_usage_passed,
         base_passes,
         adopted_candidates: adopted,
-        report_gone: has_stage && effective_old["logs_pruned"].as_bool() == Some(true),
+        report_gone,
         from_review: super::relay_review::pending_findings(root, [&old, &effective_old]),
         continued_as,
         from_unchecked: old["unchecked"].as_bool() == Some(true)
@@ -1421,6 +1483,7 @@ pub(crate) enum ConflictKind {
     DeletedThere,
     DeletedHere,
     Unplaced,
+    BothRenamed,
 }
 
 impl ConflictKind {
@@ -1431,6 +1494,7 @@ impl ConflictKind {
             ConflictKind::DeletedThere => "deleted_there",
             ConflictKind::DeletedHere => "deleted_here",
             ConflictKind::Unplaced => "unplaced",
+            ConflictKind::BothRenamed => "both_renamed",
         }
     }
 
@@ -1441,6 +1505,7 @@ impl ConflictKind {
             "deleted_there" => Some(ConflictKind::DeletedThere),
             "deleted_here" => Some(ConflictKind::DeletedHere),
             "unplaced" => Some(ConflictKind::Unplaced),
+            "both_renamed" => Some(ConflictKind::BothRenamed),
             _ => None,
         }
     }
@@ -1457,6 +1522,10 @@ pub(crate) struct OpenConflict {
     pub own_markers: usize,
     /// For `Unplaced`: true when the file came from the user's branch (stage 3).
     pub from_theirs: bool,
+    /// Merge commit that recorded this conflict, when known.
+    pub merge: Option<String>,
+    /// For `BothRenamed`: `[ours_name, theirs_name]`.
+    pub names: Vec<String>,
 }
 
 pub(crate) fn open_conflicts_json(conflicts: &[OpenConflict]) -> Value {
@@ -1475,6 +1544,12 @@ pub(crate) fn open_conflicts_json(conflicts: &[OpenConflict]) -> Value {
                 }
                 if c.kind == ConflictKind::Unplaced && c.from_theirs {
                     obj["from_theirs"] = serde_json::json!(true);
+                }
+                if let Some(merge) = &c.merge {
+                    obj["merge"] = serde_json::json!(merge);
+                }
+                if c.kind == ConflictKind::BothRenamed && !c.names.is_empty() {
+                    obj["names"] = serde_json::json!(c.names);
                 }
                 obj
             })
@@ -1504,6 +1579,24 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                 };
                 let from_theirs =
                     kind == ConflictKind::Unplaced && v["from_theirs"].as_bool() == Some(true);
+                let merge = match v.get("merge") {
+                    Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+                    _ => None,
+                };
+                let names = if kind == ConflictKind::BothRenamed {
+                    v["names"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 Some(OpenConflict {
                     path,
                     kind,
@@ -1511,6 +1604,8 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                     left,
                     own_markers,
                     from_theirs,
+                    merge,
+                    names,
                 })
             })
             .collect();
@@ -1534,6 +1629,8 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                     left: None,
                     own_markers: 0,
                     from_theirs: false,
+                    merge: None,
+                    names: Vec::new(),
                 })
                 .collect()
         })
@@ -1661,22 +1758,65 @@ fn path_oid_state(repo: &Path, rev: &str, rel: &str) -> Option<Option<String>> {
     Some(is_hex_sha(oid).then(|| oid.to_string()))
 }
 
-/// True when `conflict` is an `Unplaced` file from the user's branch whose blob is no longer at
-/// any path in `rev`.
+/// True when `git diff --name-status --find-renames=30% -z <merge> <rev>` lists `target` as
+/// deleted (`D`), rather than renamed (`R`) or changed.
+fn path_deleted_since(repo: &Path, merge: &str, rev: &str, target: &str) -> bool {
+    let Some(out) = git_ok_no_optional_locks(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--name-status",
+            "--find-renames=30%",
+            "-z",
+            merge,
+            rev,
+        ],
+    ) else {
+        return false;
+    };
+    let mut iter = out.split('\0');
+    while let Some(status) = iter.next() {
+        if status.is_empty() {
+            continue;
+        }
+        if status.starts_with('R') || status.starts_with('C') {
+            let _old = iter.next();
+            let _new = iter.next();
+            continue;
+        }
+        let Some(path) = iter.next() else {
+            break;
+        };
+        if status == "D" && path == target {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `conflict` is an `Unplaced` file from the user's branch that is missing on `rev`.
 pub(crate) fn new_file_missing(repo: &Path, rev: &str, conflict: &OpenConflict) -> bool {
     if conflict.kind != ConflictKind::Unplaced || !conflict.from_theirs {
         return false;
     }
+    if let Some(merge) = conflict.merge.as_deref() {
+        return path_deleted_since(repo, merge, rev, &conflict.path);
+    }
     let Some(oid) = conflict.left.as_deref() else {
         return false;
     };
-    tree_has_oid(repo, rev, oid) == Some(false)
+    path_oid_state(repo, rev, &conflict.path) == Some(None)
+        && tree_has_oid(repo, rev, oid) == Some(false)
 }
 
 /// True when the user has settled `conflict` on their branch: it contains `relay_rev` (relay's
 /// work was merged), or has the same file (or none) at that path. Equal files say nothing when
-/// relay had deleted the file: the user's version was put back for the agent. Markers are never
-/// settled this way, they are still in the file.
+/// relay had deleted the file: the user's version was put back for the agent. For `Unplaced`
+/// files the path is not compared (the user may have it under another path); one from the user's
+/// branch is settled when that branch no longer holds its blob anywhere. Markers and `BothRenamed`
+/// are never settled by path comparison.
 pub(crate) fn settled_with_branch(repo: &Path, relay_rev: &str, conflict: &OpenConflict) -> bool {
     if conflict.kind == ConflictKind::Markers {
         return false;
@@ -1690,7 +1830,16 @@ pub(crate) fn settled_with_branch(repo: &Path, relay_rev: &str, conflict: &OpenC
     {
         return true;
     }
-    if conflict.kind == ConflictKind::DeletedHere {
+    if conflict.kind == ConflictKind::Unplaced {
+        if !conflict.from_theirs {
+            return false;
+        }
+        let Some(oid) = conflict.left.as_deref() else {
+            return false;
+        };
+        return tree_has_oid(repo, &branch_ref, oid) == Some(false);
+    }
+    if conflict.kind == ConflictKind::DeletedHere || conflict.kind == ConflictKind::BothRenamed {
         return false;
     }
     let Some(user_state) = path_oid_state(repo, &branch_ref, &conflict.path) else {
@@ -1712,6 +1861,13 @@ pub(crate) fn conflict_still_open(repo: &Path, rev: &str, conflict: &OpenConflic
             Some(current) => current == conflict.left,
             None => true,
         },
+        ConflictKind::BothRenamed => {
+            conflict.names.len() == 2
+                && conflict
+                    .names
+                    .iter()
+                    .all(|n| !matches!(path_oid_state(repo, rev, n), Some(None)))
+        }
     }
 }
 
@@ -1723,6 +1879,20 @@ pub(crate) fn filter_open_conflicts(
     conflicts
         .iter()
         .filter(|c| conflict_still_open(repo, rev, c))
+        .cloned()
+        .collect()
+}
+
+/// Like [`filter_open_conflicts`], but also keeps missing `Unplaced` files from the user's
+/// branch so their caution survives resumes until settled.
+pub(crate) fn keep_open_conflicts(
+    repo: &Path,
+    rev: &str,
+    conflicts: &[OpenConflict],
+) -> Vec<OpenConflict> {
+    conflicts
+        .iter()
+        .filter(|c| conflict_still_open(repo, rev, c) || new_file_missing(repo, rev, c))
         .cloned()
         .collect()
 }
@@ -1831,6 +2001,90 @@ fn unmerged_info(wt_path: &Path) -> Option<(BTreeMap<String, UnmergedSides>, boo
         }
     }
     Some((stages, has_gitlink))
+}
+
+/// Detect rename/rename conflicts from `ls-files --unmerged`: `orig` (stage 1 only),
+/// `ours_name` (stage 2 only), `theirs_name` (stage 3 only), with the same blob in stages 2 and 3.
+fn find_both_renamed(
+    stages: &BTreeMap<String, UnmergedSides>,
+) -> (Vec<(String, String, String)>, HashSet<String>) {
+    let mut base_only: Vec<(&str, &str)> = Vec::new();
+    let mut ours_only: Vec<(&str, &str)> = Vec::new();
+    let mut theirs_only: Vec<(&str, &str)> = Vec::new();
+    for (path, s) in stages {
+        match (s.base.as_deref(), s.ours.as_deref(), s.theirs.as_deref()) {
+            (Some(b), None, None) => base_only.push((path.as_str(), b)),
+            (None, Some(o), None) => ours_only.push((path.as_str(), o)),
+            (None, None, Some(t)) => theirs_only.push((path.as_str(), t)),
+            _ => {}
+        }
+    }
+    if base_only.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+    let mut used_base = HashSet::new();
+    let mut used_ours = HashSet::new();
+    let mut used_theirs = HashSet::new();
+    let mut out = Vec::new();
+    let mut renamed_names = HashSet::new();
+    // Unmodified rename/rename: all three stages carry the same blob.
+    for (bi, &(orig, boid)) in base_only.iter().enumerate() {
+        let Some(oi) = ours_only
+            .iter()
+            .enumerate()
+            .find(|(i, &(_, ooid))| !used_ours.contains(i) && ooid == boid)
+            .map(|(i, _)| i)
+        else {
+            continue;
+        };
+        let Some(ti) = theirs_only
+            .iter()
+            .enumerate()
+            .find(|(i, &(_, toid))| !used_theirs.contains(i) && toid == boid)
+            .map(|(i, _)| i)
+        else {
+            continue;
+        };
+        used_base.insert(bi);
+        used_ours.insert(oi);
+        used_theirs.insert(ti);
+        let ours_name = ours_only[oi].0.to_string();
+        let theirs_name = theirs_only[ti].0.to_string();
+        renamed_names.insert(ours_name.clone());
+        renamed_names.insert(theirs_name.clone());
+        out.push((orig.to_string(), ours_name, theirs_name));
+    }
+    // Edited rename/rename: stages 2 and 3 share the merged blob (which differs from stage 1).
+    let mut remaining_pairs = Vec::new();
+    for (oi, &(_, ooid)) in ours_only.iter().enumerate() {
+        if used_ours.contains(&oi) {
+            continue;
+        }
+        if let Some(ti) = theirs_only
+            .iter()
+            .enumerate()
+            .find(|(i, &(_, toid))| !used_theirs.contains(i) && toid == ooid)
+            .map(|(i, _)| i)
+        {
+            used_ours.insert(oi);
+            used_theirs.insert(ti);
+            remaining_pairs.push((oi, ti));
+        }
+    }
+    let remaining_bases: Vec<usize> = (0..base_only.len())
+        .filter(|i| !used_base.contains(i))
+        .collect();
+    if remaining_bases.len() == remaining_pairs.len() {
+        for (bi, (oi, ti)) in remaining_bases.into_iter().zip(remaining_pairs) {
+            let orig = base_only[bi].0.to_string();
+            let ours_name = ours_only[oi].0.to_string();
+            let theirs_name = theirs_only[ti].0.to_string();
+            renamed_names.insert(ours_name.clone());
+            renamed_names.insert(theirs_name.clone());
+            out.push((orig, ours_name, theirs_name));
+        }
+    }
+    (out, renamed_names)
 }
 
 fn classify_conflict(
@@ -2052,25 +2306,37 @@ pub(crate) fn bring_in_branch(
                 reason: "submodule conflict".to_string(),
             };
         }
-        let classified: Vec<(String, ConflictKind, usize, bool)> = conflicts
-            .iter()
-            .filter_map(|p| {
-                let sides = stages.get(p).cloned().unwrap_or_default();
-                let own_markers = [
-                    (start_commit, sides.ours.as_deref()),
-                    (target.as_str(), sides.theirs.as_deref()),
-                ]
-                .into_iter()
-                .filter_map(|(side, oid)| Some(own_marker_count(wt_path, side, p, oid?)))
-                .max()
-                .unwrap_or(0);
-                let kind = classify_conflict(wt_path, p, &sides, own_markers)?;
-                let from_theirs = kind == ConflictKind::Unplaced
-                    && sides.theirs.is_some()
-                    && sides.ours.is_none();
-                Some((p.clone(), kind, own_markers, from_theirs))
+        let (both_renamed, renamed_names) = find_both_renamed(&stages);
+        let mut classified: Vec<(String, ConflictKind, usize, bool, Vec<String>)> = both_renamed
+            .into_iter()
+            .map(|(orig, ours_name, theirs_name)| {
+                (
+                    orig,
+                    ConflictKind::BothRenamed,
+                    0,
+                    false,
+                    vec![ours_name, theirs_name],
+                )
             })
             .collect();
+        classified.extend(conflicts.iter().filter_map(|p| {
+            let sides = stages.get(p).cloned().unwrap_or_default();
+            let own_markers = [
+                (start_commit, sides.ours.as_deref()),
+                (target.as_str(), sides.theirs.as_deref()),
+            ]
+            .into_iter()
+            .filter_map(|(side, oid)| Some(own_marker_count(wt_path, side, p, oid?)))
+            .max()
+            .unwrap_or(0);
+            let kind = classify_conflict(wt_path, p, &sides, own_markers)?;
+            if renamed_names.contains(p) && kind != ConflictKind::Markers {
+                return None;
+            }
+            let from_theirs =
+                kind == ConflictKind::Unplaced && sides.theirs.is_some() && sides.ours.is_none();
+            Some((p.clone(), kind, own_markers, from_theirs, Vec::new()))
+        }));
         if let Err(reason) = stage_merge_paths(wt_path, &conflicts) {
             abort_and_restore(wt_path, start_commit);
             return BringInResult::Failed {
@@ -2126,7 +2392,7 @@ pub(crate) fn bring_in_branch(
     };
     let open_conflicts = classified
         .into_iter()
-        .map(|(path, kind, own_markers, from_theirs)| {
+        .map(|(path, kind, own_markers, from_theirs, names)| {
             let left = path_oid_state(wt_path, &merge_sha, &path).flatten();
             let own_markers = if kind == ConflictKind::Markers {
                 own_markers
@@ -2140,6 +2406,8 @@ pub(crate) fn bring_in_branch(
                 left,
                 own_markers,
                 from_theirs,
+                merge: Some(merge_sha.clone()),
+                names,
             }
         })
         .collect();
@@ -2224,6 +2492,8 @@ mod tests {
             left: None,
             own_markers: 0,
             from_theirs: false,
+            merge: None,
+            names: Vec::new(),
         };
         // `a.txt` is the same on both branches, `main` does not have relay's commit.
         let settled = |kind| settled_with_branch(repo, "relay/x", &conflict(kind));
@@ -2280,5 +2550,114 @@ mod tests {
         let marked = b.open_conflicts.iter().find(|c| c.path == "b.txt").unwrap();
         assert_eq!(marked.kind, ConflictKind::Markers);
         assert_eq!(marked.own_markers, 0);
+        let renamed = b.open_conflicts.iter().find(|c| c.path == "f.txt").unwrap();
+        assert_eq!(renamed.kind, ConflictKind::BothRenamed);
+        assert_eq!(
+            renamed.names,
+            vec!["b.txt".to_string(), "c.txt".to_string()]
+        );
+    }
+
+    #[test]
+    fn unplaced_file_is_not_settled_by_path_equality_when_user_moved_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("moved.txt"), "user-new-content\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "main"]);
+        let blob = git(&["rev-parse", "main:moved.txt"]);
+
+        git(&["checkout", "-q", "--orphan", "relay/x"]);
+        git(&["rm", "-rfq", "."]);
+        std::fs::write(repo.join("other.txt"), "relay\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "relay"]);
+
+        let unplaced = OpenConflict {
+            path: "e/new.txt".into(),
+            kind: ConflictKind::Unplaced,
+            branch: "main".into(),
+            left: Some(blob),
+            own_markers: 0,
+            from_theirs: true,
+            merge: None,
+            names: Vec::new(),
+        };
+        // Neither branch has e/new.txt, but main still has the blob under moved.txt.
+        assert!(!settled_with_branch(repo, "relay/x", &unplaced));
+
+        // Removing the blob from main settles it.
+        git(&["checkout", "-q", "main"]);
+        git(&["rm", "-q", "moved.txt"]);
+        git(&["commit", "-qm", "drop moved"]);
+        assert!(settled_with_branch(repo, "relay/x", &unplaced));
+
+        // Putting the blob back and merging relay/x also settles it.
+        std::fs::write(repo.join("moved.txt"), "user-new-content\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "restore moved"]);
+        assert!(!settled_with_branch(repo, "relay/x", &unplaced));
+        git(&[
+            "merge",
+            "-q",
+            "--allow-unrelated-histories",
+            "--no-edit",
+            "relay/x",
+        ]);
+        assert!(settled_with_branch(repo, "relay/x", &unplaced));
+    }
+
+    #[test]
+    fn unmodified_rename_on_both_sides_is_both_renamed_without_unplaced_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("orig.txt"), "same content\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        git(&["mv", "orig.txt", "B.txt"]);
+        git(&["commit", "-qm", "main renames"]);
+        git(&["checkout", "-qb", "relay/x", "main~1"]);
+        git(&["mv", "orig.txt", "A.txt"]);
+        git(&["commit", "-qm", "relay renames"]);
+
+        let start = git(&["rev-parse", "HEAD"]);
+        let BringInResult::Done(b) = bring_in_branch(repo, &start, "main") else {
+            panic!("the branch was not brought in");
+        };
+        assert_eq!(b.open_conflicts.len(), 1, "{:?}", b.open_conflicts);
+        let c = &b.open_conflicts[0];
+        assert_eq!(c.kind, ConflictKind::BothRenamed);
+        assert_eq!(c.path, "orig.txt");
+        assert_eq!(c.names, vec!["A.txt".to_string(), "B.txt".to_string()]);
+        assert_eq!(c.merge.as_deref(), Some(b.start_commit.as_str()));
+        assert!(conflict_still_open(repo, &b.start_commit, c));
+
+        // Removing one of the two names closes the conflict.
+        git(&["rm", "-q", "B.txt"]);
+        git(&["commit", "-qm", "keep A"]);
+        let after = git(&["rev-parse", "HEAD"]);
+        assert!(!conflict_still_open(repo, &after, c));
     }
 }
