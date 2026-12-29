@@ -2396,9 +2396,109 @@ fn unfinished_checkout_op(repo: &std::path::Path) -> Option<(&'static str, &'sta
     None
 }
 
-/// Caution and compare line when `started_on` exists but no longer contains `origin_base` and
-/// merging `target_ref` would bring back at least one file changed between the merge-base and
-/// `origin_base`.
+enum MergedState {
+    Oid(Option<String>),
+    Bytes(Vec<u8>),
+}
+
+fn git_blob_bytes(repo: &std::path::Path, oid: &str) -> Option<Vec<u8>> {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .args(["--no-optional-locks", "cat-file", "blob", oid])
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// Run `git merge-file -p` on `(user, base, relay)` blobs in temporary files.
+/// Returns `None` if `git merge-file` fails (`exit < 0`, i.e. > 127 on Unix).
+fn merge_file_bytes(
+    repo: &std::path::Path,
+    user_oid: &str,
+    base_oid: &str,
+    relay_oid: &str,
+) -> Option<Vec<u8>> {
+    let user_bytes = git_blob_bytes(repo, user_oid)?;
+    let base_bytes = git_blob_bytes(repo, base_oid)?;
+    let relay_bytes = git_blob_bytes(repo, relay_oid)?;
+    let dir = tempfile::tempdir().ok()?;
+    let user_path = dir.path().join("user");
+    let base_path = dir.path().join("base");
+    let relay_path = dir.path().join("relay");
+    std::fs::write(&user_path, &user_bytes).ok()?;
+    std::fs::write(&base_path, &base_bytes).ok()?;
+    std::fs::write(&relay_path, &relay_bytes).ok()?;
+    let out = Command::new("git")
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .args(["merge-file", "-p"])
+        .arg(&user_path)
+        .arg(&base_path)
+        .arg(&relay_path)
+        .output()
+        .ok()?;
+    match out.status.code() {
+        Some(code) if (0..=127).contains(&code) => Some(out.stdout),
+        _ => None,
+    }
+}
+
+fn diff_added_lines(repo: &std::path::Path, from: &str, to: &str, path: &str) -> Vec<Vec<u8>> {
+    let Ok(out) = Command::new("git")
+        .current_dir(repo)
+        .stdin(std::process::Stdio::null())
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.quotepath=false",
+            "--literal-pathspecs",
+            "diff",
+            "--no-renames",
+            "-U0",
+            from,
+            to,
+            "--",
+            path,
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut in_hunk = false;
+    let mut added = Vec::new();
+    for line in out.stdout.split(|&b| b == b'\n') {
+        if line.starts_with(b"@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(b"+") {
+            added.push(rest.to_vec());
+        }
+    }
+    added
+}
+
+fn blob_lines(bytes: &[u8]) -> std::collections::HashSet<&[u8]> {
+    if bytes.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    bytes
+        .strip_suffix(b"\n")
+        .unwrap_or(bytes)
+        .split(|&b| b == b'\n')
+        .collect()
+}
+
+/// Caution and compare line when the user's branch no longer contains `origin_base` and merging
+/// `target_ref` into it would bring back or delete at least one path changed between the
+/// merge-base and `origin_base`.
 fn origin_base_gone_caution(
     repo: &std::path::Path,
     started_on: Option<&str>,
@@ -2406,10 +2506,10 @@ fn origin_base_gone_caution(
     relay_branch: &str,
     target_ref: &str,
 ) -> Option<(String, String)> {
-    let branch = started_on?;
-    if !relay_resume::branch_exists(repo, branch) {
-        return None;
-    }
+    let branch = match started_on.filter(|b| relay_resume::branch_exists(repo, b)) {
+        Some(b) => b.to_string(),
+        None => checkout_branch(repo).filter(|b| !b.starts_with("relay/"))?,
+    };
     let branch_ref = format!("refs/heads/{branch}");
     if git_checked(
         repo,
@@ -2438,6 +2538,14 @@ fn origin_base_gone_caution(
     if mb.is_empty() {
         return None;
     }
+    let merge_m = git_checked(
+        repo,
+        &["--no-optional-locks", "merge-base", &branch_ref, target_ref],
+    )?;
+    let merge_m = merge_m.trim();
+    if merge_m.is_empty() {
+        return None;
+    }
     let diff_out = git_checked(
         repo,
         &[
@@ -2445,31 +2553,89 @@ fn origin_base_gone_caution(
             "-c",
             "core.quotepath=false",
             "diff",
+            "--no-renames",
             "--name-only",
             "-z",
             mb,
             origin_base,
         ],
     )?;
-    let mut dropped: Vec<String> = Vec::new();
+    let mut brings_back: Vec<String> = Vec::new();
+    let mut deletes: Vec<String> = Vec::new();
     for path in diff_out.split('\0').filter(|p| !p.is_empty()) {
-        let relay_oid = relay_resume::path_oid_state(repo, target_ref, path);
-        let main_oid = relay_resume::path_oid_state(repo, &branch_ref, path);
-        if let (Some(Some(r)), Some(m)) = (relay_oid, main_oid) {
-            if m.as_deref() != Some(r.as_str()) {
-                dropped.push(printable(path));
+        let Some(origin_state) = relay_resume::path_oid_state(repo, origin_base, path) else {
+            continue;
+        };
+        let Some(user_state) = relay_resume::path_oid_state(repo, &branch_ref, path) else {
+            continue;
+        };
+        if user_state == origin_state {
+            continue;
+        }
+        let Some(relay_state) = relay_resume::path_oid_state(repo, target_ref, path) else {
+            continue;
+        };
+        let Some(m_state) = relay_resume::path_oid_state(repo, merge_m, path) else {
+            continue;
+        };
+        let result = if relay_state == m_state {
+            MergedState::Oid(user_state.clone())
+        } else if user_state == m_state {
+            MergedState::Oid(relay_state.clone())
+        } else if let (Some(u), Some(m), Some(r)) = (
+            user_state.as_deref(),
+            m_state.as_deref(),
+            relay_state.as_deref(),
+        ) {
+            match merge_file_bytes(repo, u, m, r) {
+                Some(bytes) => MergedState::Bytes(bytes),
+                None => MergedState::Oid(relay_state.clone()),
+            }
+        } else {
+            MergedState::Oid(relay_state.clone())
+        };
+        match result {
+            MergedState::Oid(ref res_oid) if res_oid == &user_state => continue,
+            MergedState::Bytes(ref res_bytes) => {
+                let user_bytes = user_state.as_deref().and_then(|u| git_blob_bytes(repo, u));
+                if user_bytes.as_ref() == Some(res_bytes) {
+                    continue;
+                }
+                let o_added = diff_added_lines(repo, mb, origin_base, path);
+                let res_lines = blob_lines(res_bytes);
+                let user_lines = user_bytes.as_deref().map(blob_lines).unwrap_or_default();
+                if o_added
+                    .iter()
+                    .any(|l| res_lines.contains(l.as_slice()) && !user_lines.contains(l.as_slice()))
+                {
+                    brings_back.push(printable(path));
+                }
+            }
+            MergedState::Oid(None) if user_state.is_some() => {
+                deletes.push(printable(path));
+            }
+            MergedState::Oid(_) => {
+                brings_back.push(printable(path));
             }
         }
     }
-    if dropped.is_empty() {
+    if brings_back.is_empty() && deletes.is_empty() {
         return None;
     }
-    dropped.sort();
+    brings_back.sort();
+    deletes.sort();
+    let mut parts = Vec::new();
+    if !brings_back.is_empty() {
+        parts.push(format!("merging brings it back: {}", some_of(&brings_back)));
+    }
+    if !deletes.is_empty() {
+        parts.push(format!("merging deletes: {}", some_of(&deletes)));
+    }
     let short: String = origin_base.chars().take(7).collect();
-    let shown_branch = printable(branch);
+    let shown_branch = printable(&branch);
     let caution = format!(
-        "{shown_branch} no longer contains {short}, the commit relay started from (amended, rebased or reset); merging brings it back: {}",
-        some_of(&dropped)
+        "{shown_branch} no longer contains {short}, the commit relay started from (amended, rebased or reset); {}",
+        parts.join("; ")
     );
     let compare = format!("Compare with {shown_branch}:  git diff {shown_branch}..{relay_branch}");
     Some((caution, compare))
@@ -3615,40 +3781,70 @@ fn run_inner_with_resume<W: Write>(
     if let (Some(plan), Some(c)) = (&resume, &carry) {
         // Only for a text given now: a plain resume of an open follow-up goes on where it was.
         if plan.is_followup && plan.followup_from.is_none() && !wt.bare {
+            let is_ancestor = |anc: &str, desc: &str| {
+                git_checked(
+                    &wt.repo,
+                    &[
+                        "--no-optional-locks",
+                        "merge-base",
+                        "--is-ancestor",
+                        anc,
+                        desc,
+                    ],
+                )
+                .is_some()
+            };
+            let has_merge_base = |a: &str, b: &str| {
+                git_checked(&wt.repo, &["--no-optional-locks", "merge-base", a, b])
+                    .is_some_and(|s| !s.trim().is_empty())
+            };
+            let now_branch = checkout_branch(&wt.repo);
+            let started_has_old_tip = started_on.as_deref().is_some_and(|s| {
+                relay_resume::branch_exists(&wt.repo, s)
+                    && is_ancestor(&plan.old_tip, &format!("refs/heads/{s}"))
+            });
+            let moved_to = now_branch
+                .as_deref()
+                .filter(|b| {
+                    !b.starts_with("relay/")
+                        && started_on.as_deref() != Some(*b)
+                        && !started_has_old_tip
+                        && is_ancestor(&plan.old_tip, &format!("refs/heads/{b}"))
+                })
+                .map(str::to_string);
             let existing_branch = started_on
                 .as_deref()
                 .filter(|b| relay_resume::branch_exists(&wt.repo, b))
                 .map(str::to_string);
-            let res = if let Some(branch) = existing_branch {
+            let res = if let Some(branch) = moved_to {
+                started_on = Some(branch.clone());
                 Some(relay_resume::bring_in_branch_from(
                     &wt.path,
                     &c.start_commit,
                     &branch,
                     Some(origin_base.as_str()),
                 ))
-            } else if let Some(now_branch) = checkout_branch(&wt.repo).filter(|b| {
-                let now_ref = format!("refs/heads/{b}");
-                !b.starts_with("relay/")
-                    && git_checked(
-                        &wt.repo,
-                        &[
-                            "--no-optional-locks",
-                            "merge-base",
-                            "--is-ancestor",
-                            &origin_base,
-                            &now_ref,
-                        ],
-                    )
-                    .is_some()
-            }) {
-                started_on = Some(now_branch.clone());
+            } else if let Some(branch) = existing_branch {
                 Some(relay_resume::bring_in_branch_from(
                     &wt.path,
                     &c.start_commit,
-                    &now_branch,
+                    &branch,
                     Some(origin_base.as_str()),
                 ))
-            } else if checkout_branch(&wt.repo).is_none() {
+            } else if let Some(branch) = now_branch.as_deref().filter(|b| {
+                let now_ref = format!("refs/heads/{b}");
+                !b.starts_with("relay/")
+                    && (is_ancestor(&origin_base, &now_ref)
+                        || (started_on.is_some() && has_merge_base(&origin_base, &now_ref)))
+            }) {
+                started_on = Some(branch.to_string());
+                Some(relay_resume::bring_in_branch_from(
+                    &wt.path,
+                    &c.start_commit,
+                    branch,
+                    Some(origin_base.as_str()),
+                ))
+            } else if now_branch.is_none() {
                 let head_sha = git_checked(
                     &wt.repo,
                     &[
