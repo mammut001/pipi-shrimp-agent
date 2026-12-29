@@ -645,13 +645,102 @@ fn chain_binary_name(entry: &str) -> &str {
     }
 }
 
+fn record_usage_messages(run: &Value, msgs: &mut HashMap<String, String>) {
+    let mut record = |key: &str, msg: &str| {
+        let msg = msg.trim();
+        if !key.is_empty() && !msg.is_empty() {
+            msgs.entry(key.to_string())
+                .or_insert_with(|| msg.to_string());
+        }
+    };
+    // Newest stage first so the latest recorded message wins.
+    for s in run["stages"].as_array().into_iter().flatten().rev() {
+        if s["out_of_usage"].as_bool() != Some(true) {
+            continue;
+        }
+        let Some(msg) = s["usage_limit"].as_str().filter(|m| !m.trim().is_empty()) else {
+            continue;
+        };
+        let Some(agent) = s["agent"].as_str().filter(|a| !a.is_empty()) else {
+            continue;
+        };
+        if let Some(model) = s["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            record(&format!("{agent}:{model}"), msg);
+        }
+        record(agent, msg);
+    }
+    for field in ["out_of_usage", "usage_guard"] {
+        if let Some(obj) = run.get(field).filter(|v| v.is_object()) {
+            if let (Some(agent), Some(msg)) = (obj["agent"].as_str(), obj["message"].as_str()) {
+                record(agent, msg);
+            }
+        }
+    }
+}
+
+fn collect_usage_messages(
+    root: &Path,
+    old: &Value,
+    effective_old: &Value,
+) -> HashMap<String, String> {
+    let mut msgs = HashMap::new();
+    record_usage_messages(old, &mut msgs);
+    if effective_old.get("id") != old.get("id") {
+        record_usage_messages(effective_old, &mut msgs);
+    }
+    let mut seen = HashSet::new();
+    if let Some(id) = old["id"].as_str() {
+        seen.insert(id.to_string());
+    }
+    if let Some(id) = effective_old["id"].as_str() {
+        seen.insert(id.to_string());
+    }
+    let mut next = effective_old["resumed_from"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..")
+        .map(str::to_string);
+    while let Some(parent_id) = next {
+        if !seen.insert(parent_id.clone()) || seen.len() > 32 {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(&parent_id).join("run.json")) else {
+            break;
+        };
+        let Ok(parent) = serde_json::from_str::<Value>(&text) else {
+            break;
+        };
+        record_usage_messages(&parent, &mut msgs);
+        next = parent["resumed_from"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..")
+            .map(str::to_string);
+    }
+    msgs
+}
+
+fn lookup_usage_message(msgs: &HashMap<String, String>, key: &str) -> Option<String> {
+    if let Some(m) = msgs.get(key) {
+        return Some(m.clone());
+    }
+    if let Some((binary, _)) = key.split_once(':') {
+        return msgs.get(binary).cloned();
+    }
+    None
+}
+
 fn seed_exhausted(
+    root: &Path,
     old: &Value,
     effective_old: &Value,
     chain: &[String],
     now: i64,
 ) -> HashMap<String, ExhaustedAgent> {
     let mut out = HashMap::new();
+    let messages = collect_usage_messages(root, old, effective_old);
     let source = if old.get("exhausted").is_some_and(Value::is_object) {
         old["exhausted"].as_object()
     } else if effective_old.get("exhausted").is_some_and(Value::is_object) {
@@ -674,6 +763,7 @@ fn seed_exhausted(
                 ExhaustedAgent {
                     chain_index,
                     resets_at: Some(resets_at),
+                    message: lookup_usage_message(&messages, binary),
                 },
             );
         }
@@ -693,11 +783,17 @@ fn seed_exhausted(
             continue;
         };
         let chain_index = chain.iter().position(|e| chain_binary_name(e) == binary);
+        let message = stage["usage_limit"]
+            .as_str()
+            .filter(|m| !m.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| lookup_usage_message(&messages, binary));
         out.insert(
             binary.to_string(),
             ExhaustedAgent {
                 chain_index,
                 resets_at: Some(resets_at),
+                message,
             },
         );
     }
@@ -868,7 +964,7 @@ pub(crate) fn prepare(
     let base_passes = (!opts.unchecked && same_check(&old, &opts))
         .then(|| old["base_passes"].as_bool().or_else(|| base_answer(&old)))
         .flatten();
-    let exhausted = seed_exhausted(&old, &effective_old, &opts.chain, (clock.now_secs)());
+    let exhausted = seed_exhausted(root, &old, &effective_old, &opts.chain, (clock.now_secs)());
     let can_accept = !is_followup
         && !opts.unchecked
         && !carried_between
@@ -1328,6 +1424,7 @@ pub(crate) enum ConflictKind {
     BothChanged,
     DeletedThere,
     DeletedHere,
+    Unplaced,
 }
 
 impl ConflictKind {
@@ -1337,6 +1434,7 @@ impl ConflictKind {
             ConflictKind::BothChanged => "both_changed",
             ConflictKind::DeletedThere => "deleted_there",
             ConflictKind::DeletedHere => "deleted_here",
+            ConflictKind::Unplaced => "unplaced",
         }
     }
 
@@ -1346,6 +1444,7 @@ impl ConflictKind {
             "both_changed" => Some(ConflictKind::BothChanged),
             "deleted_there" => Some(ConflictKind::DeletedThere),
             "deleted_here" => Some(ConflictKind::DeletedHere),
+            "unplaced" => Some(ConflictKind::Unplaced),
             _ => None,
         }
     }
@@ -1358,8 +1457,10 @@ pub(crate) struct OpenConflict {
     pub branch: String,
     /// Object id the merge commit holds for `path`, or `None` when absent there.
     pub left: Option<String>,
-    /// Marker lines (`<<<<<<< ` or `>>>>>>> `) that belong to the file itself.
+    /// Marker lines (7+ `<` or `>`, followed by a space) that belong to the file itself.
     pub own_markers: usize,
+    /// For `Unplaced`: true when the file came from the user's branch (stage 3).
+    pub from_theirs: bool,
 }
 
 pub(crate) fn open_conflicts_json(conflicts: &[OpenConflict]) -> Value {
@@ -1375,6 +1476,9 @@ pub(crate) fn open_conflicts_json(conflicts: &[OpenConflict]) -> Value {
                 });
                 if c.kind == ConflictKind::Markers {
                     obj["own_markers"] = serde_json::json!(c.own_markers);
+                }
+                if c.kind == ConflictKind::Unplaced && c.from_theirs {
+                    obj["from_theirs"] = serde_json::json!(true);
                 }
                 obj
             })
@@ -1402,12 +1506,15 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                 } else {
                     0
                 };
+                let from_theirs =
+                    kind == ConflictKind::Unplaced && v["from_theirs"].as_bool() == Some(true);
                 Some(OpenConflict {
                     path,
                     kind,
                     branch,
                     left,
                     own_markers,
+                    from_theirs,
                 })
             })
             .collect();
@@ -1430,6 +1537,7 @@ fn read_open_conflicts(old: &Value) -> Vec<OpenConflict> {
                     branch: branch.to_string(),
                     left: None,
                     own_markers: 0,
+                    from_theirs: false,
                 })
                 .collect()
         })
@@ -1457,13 +1565,21 @@ pub(crate) enum BringInResult {
     Failed { branch: String, reason: String },
 }
 
+fn is_marker_line(line: &[u8]) -> bool {
+    let Some(&ch @ (b'<' | b'>')) = line.first() else {
+        return false;
+    };
+    let n = line.iter().take_while(|&&b| b == ch).count();
+    n >= 7 && line.get(n) == Some(&b' ')
+}
+
 fn count_conflict_markers(bytes: &[u8]) -> usize {
     if bytes.contains(&0) {
         return 0;
     }
     bytes
         .split(|&b| b == b'\n')
-        .filter(|line| line.starts_with(b"<<<<<<< ") || line.starts_with(b">>>>>>> "))
+        .filter(|line| is_marker_line(line))
         .count()
 }
 
@@ -1487,6 +1603,26 @@ fn ref_marker_count(repo: &Path, rev: &str, rel: &str) -> usize {
         return 0;
     };
     count_conflict_markers(out.as_bytes())
+}
+
+fn oid_marker_count(repo: &Path, oid: &str) -> usize {
+    let Some(out) = git_ok_no_optional_locks(repo, &["cat-file", "blob", oid]) else {
+        return 0;
+    };
+    count_conflict_markers(out.as_bytes())
+}
+
+fn tree_has_oid(repo: &Path, rev: &str, oid: &str) -> Option<bool> {
+    let out = git_ok_no_optional_locks(
+        repo,
+        &["-c", "core.quotepath=false", "ls-tree", "-r", "-z", rev],
+    )?;
+    Some(out.split('\0').any(|entry| {
+        entry
+            .split_once('\t')
+            .and_then(|(meta, _)| meta.split(' ').nth(2))
+            == Some(oid)
+    }))
 }
 
 /// Look up the object id of `rel` in `rev`.
@@ -1519,15 +1655,41 @@ fn path_oid_state(repo: &Path, rev: &str, rel: &str) -> Option<Option<String>> {
     Some(is_hex_sha(oid).then(|| oid.to_string()))
 }
 
+/// True when `conflict` is an `Unplaced` file from the user's branch whose blob is no longer at
+/// any path in `rev`.
+pub(crate) fn new_file_missing(repo: &Path, rev: &str, conflict: &OpenConflict) -> bool {
+    if conflict.kind != ConflictKind::Unplaced || !conflict.from_theirs {
+        return false;
+    }
+    let Some(oid) = conflict.left.as_deref() else {
+        return false;
+    };
+    tree_has_oid(repo, rev, oid) == Some(false)
+}
+
+/// True when `conflict.path` has the same blob (or is absent) on both `refs/heads/<branch>` and
+/// `relay_rev`.
+pub(crate) fn settled_with_branch(repo: &Path, relay_rev: &str, conflict: &OpenConflict) -> bool {
+    let branch_ref = format!("refs/heads/{}", conflict.branch);
+    let Some(user_state) = path_oid_state(repo, &branch_ref, &conflict.path) else {
+        return false;
+    };
+    let Some(relay_state) = path_oid_state(repo, relay_rev, &conflict.path) else {
+        return false;
+    };
+    user_state == relay_state
+}
+
 pub(crate) fn conflict_still_open(repo: &Path, rev: &str, conflict: &OpenConflict) -> bool {
     match conflict.kind {
         ConflictKind::Markers => ref_marker_count(repo, rev, &conflict.path) > conflict.own_markers,
-        ConflictKind::BothChanged | ConflictKind::DeletedThere | ConflictKind::DeletedHere => {
-            match path_oid_state(repo, rev, &conflict.path) {
-                Some(current) => current == conflict.left,
-                None => true,
-            }
-        }
+        ConflictKind::BothChanged
+        | ConflictKind::DeletedThere
+        | ConflictKind::DeletedHere
+        | ConflictKind::Unplaced => match path_oid_state(repo, rev, &conflict.path) {
+            Some(current) => current == conflict.left,
+            None => true,
+        },
     }
 }
 
@@ -1605,16 +1767,21 @@ fn unmerged_paths(wt_path: &Path) -> Option<Vec<String>> {
     Some(set.into_iter().collect())
 }
 
-/// For each unmerged path: whether our side has it, and whether theirs has it.
-type UnmergedSides = BTreeMap<String, (bool, bool)>;
+/// Object id recorded for each stage of an unmerged path.
+#[derive(Clone, Debug, Default)]
+struct UnmergedSides {
+    base: Option<String>,
+    ours: Option<String>,
+    theirs: Option<String>,
+}
 
-/// The unmerged paths, and whether one of them is a submodule.
-fn unmerged_info(wt_path: &Path) -> Option<(UnmergedSides, bool)> {
+/// The unmerged paths (with stage 1/2/3 object ids), and whether one of them is a submodule.
+fn unmerged_info(wt_path: &Path) -> Option<(BTreeMap<String, UnmergedSides>, bool)> {
     let out = git_ok_no_optional_locks(
         wt_path,
         &["-c", "core.quotepath=false", "ls-files", "--unmerged", "-z"],
     )?;
-    let mut stages = UnmergedSides::new();
+    let mut stages: BTreeMap<String, UnmergedSides> = BTreeMap::new();
     let mut has_gitlink = false;
     for entry in out.split('\0') {
         if entry.is_empty() {
@@ -1629,11 +1796,15 @@ fn unmerged_info(wt_path: &Path) -> Option<(UnmergedSides, bool)> {
         if path.is_empty() {
             continue;
         }
-        let stage = meta.rsplit(' ').next();
-        let pair = stages.entry(path.to_string()).or_insert((false, false));
+        let mut parts = meta.split_whitespace();
+        let _mode = parts.next();
+        let oid = parts.next().filter(|s| is_hex_sha(s)).map(str::to_string);
+        let stage = parts.next();
+        let sides = stages.entry(path.to_string()).or_default();
         match stage {
-            Some("2") => pair.0 = true,
-            Some("3") => pair.1 = true,
+            Some("1") => sides.base = oid,
+            Some("2") => sides.ours = oid,
+            Some("3") => sides.theirs = oid,
             _ => {}
         }
     }
@@ -1643,22 +1814,22 @@ fn unmerged_info(wt_path: &Path) -> Option<(UnmergedSides, bool)> {
 fn classify_conflict(
     wt_path: &Path,
     path: &str,
-    ours: bool,
-    theirs: bool,
+    sides: &UnmergedSides,
     own_markers: usize,
 ) -> Option<ConflictKind> {
-    let has_markers = file_marker_count(wt_path, path) > own_markers;
-    match (ours, theirs) {
-        (true, true) => {
-            if has_markers {
-                Some(ConflictKind::Markers)
-            } else {
-                Some(ConflictKind::BothChanged)
-            }
-        }
-        (true, false) => Some(ConflictKind::DeletedThere),
-        (false, true) => Some(ConflictKind::DeletedHere),
-        (false, false) => has_markers.then_some(ConflictKind::Markers),
+    if file_marker_count(wt_path, path) > own_markers {
+        return Some(ConflictKind::Markers);
+    }
+    match (
+        sides.base.is_some(),
+        sides.ours.is_some(),
+        sides.theirs.is_some(),
+    ) {
+        (_, true, true) => Some(ConflictKind::BothChanged),
+        (true, true, false) => Some(ConflictKind::DeletedThere),
+        (true, false, true) => Some(ConflictKind::DeletedHere),
+        (false, true, false) | (false, false, true) => Some(ConflictKind::Unplaced),
+        (_, false, false) => None,
     }
 }
 
@@ -1859,18 +2030,21 @@ pub(crate) fn bring_in_branch(
                 reason: "submodule conflict".to_string(),
             };
         }
-        let classified: Vec<(String, ConflictKind, usize)> = conflicts
+        let classified: Vec<(String, ConflictKind, usize, bool)> = conflicts
             .iter()
             .filter_map(|p| {
-                let (ours, theirs) = stages.get(p).copied().unwrap_or((false, false));
-                let own_markers = if ours && theirs {
-                    ref_marker_count(wt_path, start_commit, p)
-                        .max(ref_marker_count(wt_path, &target, p))
-                } else {
-                    0
-                };
-                classify_conflict(wt_path, p, ours, theirs, own_markers)
-                    .map(|kind| (p.clone(), kind, own_markers))
+                let sides = stages.get(p).cloned().unwrap_or_default();
+                let own_markers = [sides.ours.as_deref(), sides.theirs.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|oid| oid_marker_count(wt_path, oid))
+                    .max()
+                    .unwrap_or(0);
+                let kind = classify_conflict(wt_path, p, &sides, own_markers)?;
+                let from_theirs = kind == ConflictKind::Unplaced
+                    && sides.theirs.is_some()
+                    && sides.ours.is_none();
+                Some((p.clone(), kind, own_markers, from_theirs))
             })
             .collect();
         if let Err(reason) = stage_merge_paths(wt_path, &conflicts) {
@@ -1928,7 +2102,7 @@ pub(crate) fn bring_in_branch(
     };
     let open_conflicts = classified
         .into_iter()
-        .map(|(path, kind, own_markers)| {
+        .map(|(path, kind, own_markers, from_theirs)| {
             let left = path_oid_state(wt_path, &merge_sha, &path).flatten();
             let own_markers = if kind == ConflictKind::Markers {
                 own_markers
@@ -1941,6 +2115,7 @@ pub(crate) fn bring_in_branch(
                 branch: started_on.to_string(),
                 left,
                 own_markers,
+                from_theirs,
             }
         })
         .collect();
@@ -1952,4 +2127,47 @@ pub(crate) fn bring_in_branch(
         open_conflicts,
         start_commit: merge_sha,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_detection_accepts_seven_or_more_angle_brackets_and_one_sided_conflicts() {
+        assert_eq!(count_conflict_markers(b"<<<<<<< HEAD\n"), 1);
+        assert_eq!(count_conflict_markers(b"<<<<<<<< HEAD\n"), 1);
+        assert_eq!(count_conflict_markers(b">>>>>>>> main\n"), 1);
+        assert_eq!(count_conflict_markers(b"<<<<<<<<<<< ours\n"), 1);
+        assert_eq!(count_conflict_markers(b"<<<<<< HEAD\n"), 0);
+        assert_eq!(count_conflict_markers(b"<<<<<<<HEAD\n"), 0);
+        assert_eq!(count_conflict_markers(b"<<<<<<<\n"), 0);
+        assert_eq!(count_conflict_markers(b"=======\n"), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.txt");
+        std::fs::write(&path, "<<<<<<<< ours\nx\n>>>>>>>> theirs\n").unwrap();
+        let one_sided = UnmergedSides {
+            base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            ours: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+            theirs: None,
+        };
+        assert_eq!(
+            classify_conflict(dir.path(), "one.txt", &one_sided, 0),
+            Some(ConflictKind::Markers)
+        );
+        assert_eq!(
+            classify_conflict(dir.path(), "one.txt", &one_sided, 2),
+            Some(ConflictKind::DeletedThere)
+        );
+        let new_one_sided = UnmergedSides {
+            base: None,
+            ours: None,
+            theirs: Some("cccccccccccccccccccccccccccccccccccccccc".into()),
+        };
+        assert_eq!(
+            classify_conflict(dir.path(), "one.txt", &new_one_sided, 2),
+            Some(ConflictKind::Unplaced)
+        );
+    }
 }

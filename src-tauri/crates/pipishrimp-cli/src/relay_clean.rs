@@ -410,6 +410,55 @@ fn is_other_branch(name: &str) -> bool {
     short.is_some_and(|b| !b.starts_with("relay/"))
 }
 
+/// The user's branch to compare `relay_branch` against: `started_on` if it exists, else HEAD's
+/// branch. Never `relay_branch` itself or another `relay/` branch.
+fn user_branch(repo: &Path, r: &Value, relay_branch: &str) -> Option<String> {
+    let valid = |name: &str| {
+        let full = format!("refs/heads/{name}");
+        name != relay_branch
+            && is_other_branch(&full)
+            && git_ok(repo, &["rev-parse", "--verify", "-q", &full])
+                .is_some_and(|rev| !rev.trim().is_empty())
+    };
+    if let Some(s) = r["started_on"].as_str().filter(|s| !s.is_empty()) {
+        if valid(s) {
+            return Some(s.to_string());
+        }
+    }
+    let head = git_ok(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    let head = head.trim();
+    (!head.is_empty() && valid(head)).then(|| head.to_string())
+}
+
+/// True when every file `branch` changed relative to `base` has the same content (and mode) on
+/// `target`.
+fn changes_already_in(repo: &Path, base: &str, branch: &str, target: &str) -> bool {
+    if base.is_empty() {
+        return false;
+    }
+    let Some(relay_changed) = git_ok(
+        repo,
+        &["diff", "--no-renames", "--name-only", "-z", base, branch],
+    ) else {
+        return false;
+    };
+    let changed: std::collections::HashSet<&str> =
+        relay_changed.split('\0').filter(|s| !s.is_empty()).collect();
+    if changed.is_empty() {
+        return false;
+    }
+    let Some(still_diff) = git_ok(
+        repo,
+        &["diff", "--no-renames", "--name-only", "-z", branch, target],
+    ) else {
+        return false;
+    };
+    !still_diff
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .any(|p| changed.contains(p))
+}
+
 /// Why `branch` can be deleted without losing commits, if git answers cleanly.
 /// Any git error or unclear output keeps the branch.
 fn branch_delete_reason(repo: &Path, base: &str, branch: &str) -> Option<&'static str> {
@@ -1083,10 +1132,34 @@ fn report<W: Write>(
                 let exists = git_ok(&repo, &["rev-parse", "--verify", "-q", &full])
                     .is_some_and(|rev| !rev.trim().is_empty());
                 if exists && branch_delete_reason(&repo, base, branch).is_none() {
-                    let _ = writeln!(
-                        w,
-                        "  branch    {branch} kept: it has work that is not merged (to throw it away: git branch -D {branch})"
-                    );
+                    let already_in = user_branch(&repo, r, branch)
+                        .filter(|target| changes_already_in(&repo, base, branch, target));
+                    match (already_in, yes) {
+                        (Some(target), true) => {
+                            let _ = writeln!(
+                                w,
+                                "  branch    {branch} kept: its changes are already in {target} (to delete it: git branch -D {branch})"
+                            );
+                        }
+                        (Some(target), false) => {
+                            let _ = writeln!(
+                                w,
+                                "  branch    {branch} kept: its changes are already in {target}"
+                            );
+                        }
+                        (None, true) => {
+                            let _ = writeln!(
+                                w,
+                                "  branch    {branch} kept: it has work that is not merged (to throw it away: git branch -D {branch})"
+                            );
+                        }
+                        (None, false) => {
+                            let _ = writeln!(
+                                w,
+                                "  branch    {branch} kept: it has work that is not merged"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2566,20 +2639,82 @@ mod tests {
             wb.to_str().unwrap(),
             10,
         );
-        let expected =
+        let preview_expected = "  branch    relay/2-2-0 kept: it has work that is not merged";
+        let yes_expected =
             "  branch    relay/2-2-0 kept: it has work that is not merged (to throw it away: git branch -D relay/2-2-0)";
 
         let mut preview = Vec::new();
         assert_eq!(run(&mut preview, root.path(), 3, false), 0);
         let preview_text = String::from_utf8(preview).unwrap();
-        assert!(preview_text.contains(expected), "{preview_text}");
+        assert!(preview_text.contains(preview_expected), "{preview_text}");
+        assert!(!preview_text.contains("git branch -D"), "{preview_text}");
         assert!(wb.exists());
 
         let mut cleaned = Vec::new();
         assert_eq!(run(&mut cleaned, root.path(), 3, true), 0);
         let cleaned_text = String::from_utf8(cleaned).unwrap();
-        assert!(cleaned_text.contains(expected), "{cleaned_text}");
+        assert!(cleaned_text.contains(yes_expected), "{cleaned_text}");
         assert!(!wb.exists());
         assert!(g(r.path(), &["branch", "--list", "relay/*"]).contains("relay/2-2-0"));
+    }
+
+    #[test]
+    fn squash_merged_branch_reports_changes_already_in_main() {
+        let root = tempfile::tempdir().unwrap();
+        let r = repo();
+        let tmp = tempfile::tempdir().unwrap();
+        let wb = tmp.path().join("wb");
+        g(
+            r.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "relay/3-3-0",
+                wb.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(wb.join("b"), "work").unwrap();
+        g(&wb, &["add", "-A"]);
+        g(&wb, &["commit", "-q", "-m", "agent work"]);
+
+        // Squash-merge into main and add another unrelated commit.
+        g(r.path(), &["merge", "--squash", "relay/3-3-0"]);
+        g(r.path(), &["commit", "-q", "-m", "squash"]);
+        std::fs::write(r.path().join("c"), "other").unwrap();
+        g(r.path(), &["add", "c"]);
+        g(r.path(), &["commit", "-q", "-m", "other"]);
+
+        record(
+            root.path(),
+            r.path(),
+            "relay/3-3-0",
+            wb.to_str().unwrap(),
+            10,
+        );
+        patch(root.path(), "relay-3-3-0", "started_on", json!("main"));
+
+        let mut preview = Vec::new();
+        assert_eq!(run(&mut preview, root.path(), 3, false), 0);
+        let preview_text = String::from_utf8(preview).unwrap();
+        assert!(
+            preview_text.contains("  branch    relay/3-3-0 kept: its changes are already in main"),
+            "{preview_text}"
+        );
+        assert!(!preview_text.contains("git branch -D"), "{preview_text}");
+        assert!(wb.exists());
+
+        let mut cleaned = Vec::new();
+        assert_eq!(run(&mut cleaned, root.path(), 3, true), 0);
+        let cleaned_text = String::from_utf8(cleaned).unwrap();
+        assert!(
+            cleaned_text.contains(
+                "  branch    relay/3-3-0 kept: its changes are already in main (to delete it: git branch -D relay/3-3-0)"
+            ),
+            "{cleaned_text}"
+        );
+        assert!(!wb.exists());
     }
 }
