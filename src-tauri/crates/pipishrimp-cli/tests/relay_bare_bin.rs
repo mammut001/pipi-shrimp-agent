@@ -399,7 +399,7 @@ fn bare_call_exits_1_when_no_file_changed_or_agent_cut_off() {
         "{out}"
     );
     assert!(
-        out.contains("Continue:  pipishrimp relay --resume "),
+        out.contains("Ask again, more exactly:  pipishrimp relay --resume "),
         "{out}"
     );
 
@@ -2104,7 +2104,7 @@ fn followup_conflict_persists_across_plain_resumes_b_c_d() {
     assert_eq!(open_c[0]["kind"], "markers");
     assert_eq!(open_c[0]["branch"], branch);
 
-    // Run D: plain resume, still names state.txt in prompt and keeps the caution at the end.
+    // Run D: plain resume, still names state.txt in the prompt; the markers left there fail it.
     e.stand_in(
         "agy",
         &format!(
@@ -2119,11 +2119,8 @@ fn followup_conflict_persists_across_plain_resumes_b_c_d() {
         "--accept",
         "grep -q relay state.txt",
     ]);
-    assert_eq!(code_d, 0, "stdout:\n{out_d}\nstderr:\n{err_d}");
-    assert!(
-        out_d.contains("Accepted, but check these first:"),
-        "{out_d}"
-    );
+    assert_eq!(code_d, 1, "stdout:\n{out_d}\nstderr:\n{err_d}");
+    assert!(!out_d.contains("Accepted"), "{out_d}");
     assert!(
         out_d.contains("conflict markers are still in state.txt"),
         "{out_d}"

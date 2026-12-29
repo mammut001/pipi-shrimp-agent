@@ -16450,7 +16450,7 @@ while [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) shift 2 ;;\n    --) shift; bre
         let prompt = std::fs::read_to_string(&prompt_path).unwrap();
         assert!(
             prompt.contains(
-                "orig.txt (renamed on both sides: A.txt here, B.txt on main; keep one of the two and remove the other)"
+                "orig.txt (renamed on both sides: A.txt here, B.txt on master; keep one of the two and remove the other)"
             ),
             "{prompt}"
         );
